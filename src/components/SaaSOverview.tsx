@@ -1,0 +1,408 @@
+import React, { useMemo, useState } from "react";
+import type { ComputedRow, ReconciliationResult, UploadedPhoto } from "../types";
+import { formatCurrencyAmount } from "../utils/engine";
+
+interface SaaSOverviewProps {
+  photos: UploadedPhoto[];
+  computedRows: ComputedRow[];
+  allRowsCount: number;
+  reconciliation: ReconciliationResult;
+  selectedTaxYear: string;
+  localParsedCount: number;
+  aiParsedCount: number;
+  allowAiFallback: boolean;
+  onSelectTab: (
+    tab: "overview" | "receipts" | "categories" | "schedule_c" | "reports"
+  ) => void;
+  onSnapReceiptClick: () => void;
+  onCameraClick: () => void;
+  onSelectReceipt: (rowNum: number) => void;
+  onDeletePhoto?: (photoId: string) => void;
+}
+
+export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
+  photos,
+  computedRows,
+  allRowsCount,
+  reconciliation,
+  selectedTaxYear,
+  localParsedCount,
+  aiParsedCount,
+  allowAiFallback,
+  onSelectTab,
+  onSnapReceiptClick,
+  onCameraClick,
+  onSelectReceipt,
+  onDeletePhoto,
+}) => {
+  const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
+  const activeRows = useMemo(
+    () => computedRows.filter((r) => !r.excluded),
+    [computedRows]
+  );
+
+  const totalAmount = useMemo(
+    () =>
+      activeRows.reduce(
+        (sum, r) =>
+          sum +
+          (r.converted_main_total !== null
+            ? r.converted_main_total
+            : r.code_calculated_total),
+        0
+      ),
+    [activeRows]
+  );
+
+  const toCheckCount = useMemo(
+    () => activeRows.filter((r) => r.needs_check).length,
+    [activeRows]
+  );
+
+  const categoryTotals = useMemo(() => {
+    const totals: Record<string, number> = {
+      Meals: 0,
+      Travel: 0,
+      Lodging: 0,
+      Office: 0,
+      Other: 0,
+    };
+    for (const r of activeRows) {
+      const amt =
+        r.converted_main_total !== null
+          ? r.converted_main_total
+          : r.code_calculated_total;
+      totals[r.category] = (totals[r.category] || 0) + amt;
+    }
+    return totals;
+  }, [activeRows]);
+
+  const yearLabel =
+    selectedTaxYear === "all" ? "All Tax Years (2020–2026)" : `Tax Year ${selectedTaxYear}`;
+
+  return (
+    <div className="space-y-6 pb-12">
+      {/* Welcome Banner / Quick Upload Action */}
+      <div className="bg-gradient-to-r from-[#006EFF] to-[#3389FF] text-white rounded-[16px] p-6 shadow-md flex flex-col lg:flex-row items-start lg:items-center justify-between gap-5">
+        <div>
+          <span className="font-mono-badge bg-white/20 px-2.5 py-1 rounded text-white text-[12px] uppercase">
+            {yearLabel}
+          </span>
+          <h2 className="text-[26px] font-medium tracking-tight m-0 mt-2">
+            SnapTax Dashboard Home
+          </h2>
+          <p className="m-0 text-white/90 text-[14px] mt-1 max-w-xl">
+            Drop receipt photos or PDFs below. SnapTax parses PDFs and receipts{" "}
+            <strong>locally first (0 AI tokens)</strong>
+            {allowAiFallback
+              ? " and only falls back to Google Gemini Free Tier when a receipt is blurry or handwritten."
+              : " in 100% Local-Only Mode (zero AI calls)."}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={onSnapReceiptClick}
+            className="bg-white text-[#006EFF] px-5 py-2.5 rounded-[10px] font-medium text-[14.5px] shadow-sm hover:bg-white/90 transition cursor-pointer"
+          >
+            Upload Photos / PDFs
+          </button>
+          <button
+            type="button"
+            onClick={onCameraClick}
+            className="bg-white/15 text-white border border-white/30 px-4 py-2.5 rounded-[10px] font-medium text-[14.5px] hover:bg-white/25 transition cursor-pointer"
+          >
+            Take Photo
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectTab("schedule_c")}
+            className="bg-white/15 text-white border border-white/30 px-4 py-2.5 rounded-[10px] font-medium text-[14.5px] hover:bg-white/25 transition cursor-pointer"
+          >
+            Schedule C Form
+          </button>
+        </div>
+      </div>
+
+      {/* Metric Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
+          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
+            Total Business Expenses
+          </span>
+          <div className="text-[30px] font-medium text-[#006EFF] mt-1 tabular-nums">
+            {formatCurrencyAmount(totalAmount, reconciliation.mainCurrency)}
+          </div>
+          <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
+            {activeRows.length} {activeRows.length === 1 ? "receipt" : "receipts"} in{" "}
+            {selectedTaxYear === "all" ? "all years" : selectedTaxYear}
+          </span>
+        </div>
+
+        <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
+          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
+            Parsed Locally (0 Tokens)
+          </span>
+          <div className="text-[30px] font-medium text-emerald-700 mt-1 tabular-nums">
+            {localParsedCount}
+            <span className="text-[16px] text-[#006EFF]/60 font-normal">
+              {" "}
+              / {allRowsCount}
+            </span>
+          </div>
+          <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
+            {aiParsedCount === 0
+              ? "Zero Gemini tokens used"
+              : `${aiParsedCount} used Gemini Free Tier fallback`}
+          </span>
+        </div>
+
+        <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
+          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
+            Items to Check
+          </span>
+          <div className="text-[30px] font-medium text-[#006EFF] mt-1 tabular-nums">
+            {toCheckCount}
+          </div>
+          <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
+            {toCheckCount === 0 ? "All receipts verified" : "Click receipt to verify"}
+          </span>
+        </div>
+
+        <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
+          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
+            Files Imported
+          </span>
+          <div className="text-[30px] font-medium text-[#006EFF] mt-1 tabular-nums">
+            {photos.length}
+          </div>
+          <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
+            Photos &amp; PDFs ready for Schedule C
+          </span>
+        </div>
+      </div>
+
+      {/* Main Grid: Imported Receipts Gallery (Left) & Category Breakdown (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left: Imported Receipts Gallery */}
+        <div className="lg:col-span-7 bg-white p-6 rounded-[16px] border border-[#006EFF]/15 shadow-sm flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-[18px] font-medium text-[#006EFF] m-0">
+              Imported Receipts Gallery ({photos.length})
+            </h3>
+            <button
+              type="button"
+              onClick={() => onSelectTab("receipts")}
+              className="shoebox-link text-[13.5px] text-[#006EFF] cursor-pointer"
+            >
+              View all receipts →
+            </button>
+          </div>
+
+          {photos.length === 0 ? (
+            <div
+              onClick={onSnapReceiptClick}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") onSnapReceiptClick();
+              }}
+              className="border-2 border-dashed border-[#006EFF]/30 rounded-[14px] bg-[#F2F7FF]/50 hover:bg-[#F2F7FF] transition p-10 text-center cursor-pointer flex flex-col items-center justify-center gap-3"
+            >
+              <div className="text-[17px] font-medium text-[#006EFF]">
+                Drop receipt photos or PDFs here, or click to upload
+              </div>
+              <p className="m-0 text-[13.5px] text-[#006EFF]/70 max-w-md">
+                Supports JPG, PNG, HEIC phone photos, and PDF invoices. Automatically
+                sorted into tax years 2020–2026 for IRS Schedule C.
+              </p>
+              <span className="mt-1 inline-block bg-[#006EFF] text-white px-5 py-2 rounded-[8px] text-[14px] font-medium">
+                Choose Files or Photos
+              </span>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-[380px] overflow-y-auto pr-1">
+              {photos.map((photo) => {
+                const matchedRows = computedRows.filter(
+                  (r) => r.photo_index === photo.globalIndex
+                );
+                const photoTotal = matchedRows.reduce(
+                  (acc, r) => acc + (r.code_calculated_total || 0),
+                  0
+                );
+                const isPdf =
+                  photo.mimeType === "application/pdf" ||
+                  photo.name.toLowerCase().endsWith(".pdf");
+                const firstMethod = matchedRows[0]?.parse_method;
+
+                return (
+                  <div
+                    key={photo.id}
+                    onClick={() => {
+                      if (matchedRows[0]) {
+                        onSelectReceipt(matchedRows[0].row);
+                      } else {
+                        onSelectTab("receipts");
+                      }
+                    }}
+                    className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col"
+                  >
+                    <div className="w-full h-28 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                      {isPdf ? (
+                        <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
+                          <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
+                            PDF
+                          </span>
+                          <span className="text-[11px] mt-1.5 truncate max-w-full">
+                            {photo.displayName}
+                          </span>
+                        </div>
+                      ) : photo.objectUrl ? (
+                        <img
+                          src={photo.objectUrl}
+                          alt={photo.displayName}
+                          className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
+                        />
+                      ) : (
+                        <span className="text-[12px] text-[#006EFF]/60">
+                          Receipt #{photo.globalIndex}
+                        </span>
+                      )}
+                      <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
+                        #{photo.globalIndex}
+                      </span>
+                      {firstMethod && (
+                        <span
+                          className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
+                            firstMethod === "ai_fallback"
+                              ? "bg-blue-600 text-white"
+                              : "bg-emerald-600 text-white"
+                          }`}
+                        >
+                          {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-2.5 flex flex-col justify-between flex-1">
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-[12px] font-medium text-[#006EFF] truncate block">
+                          {matchedRows[0]?.merchant || photo.displayName}
+                        </span>
+                        {onDeletePhoto &&
+                          (confirmDeletePhotoId === photo.id ? (
+                            <div
+                              className="flex items-center gap-1 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeletePhoto(photo.id);
+                                  setConfirmDeletePhotoId(null);
+                                }}
+                                className="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded font-medium hover:bg-red-700 cursor-pointer"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePhotoId(null)}
+                                className="text-[10px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Delete receipt"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeletePhotoId(photo.id);
+                              }}
+                              className="text-[11px] text-red-600/80 hover:text-red-700 font-medium shrink-0 cursor-pointer px-1"
+                            >
+                              Delete
+                            </button>
+                          ))}
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[#006EFF]/75 mt-1 tabular-nums">
+                        <span>
+                          {photo.status === "reading"
+                            ? "Parsing…"
+                            : `${matchedRows.length} ${
+                                matchedRows.length === 1 ? "item" : "items"
+                              }`}
+                        </span>
+                        <span className="font-medium text-[#006EFF]">
+                          {formatCurrencyAmount(
+                            photoTotal,
+                            reconciliation.mainCurrency
+                          )}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Right: Smart Categorization Breakdown */}
+        <div className="lg:col-span-5 bg-white p-6 rounded-[16px] border border-[#006EFF]/15 shadow-sm flex flex-col">
+          <div className="flex items-center justify-between mb-4">
+            <h3 className="text-[18px] font-medium text-[#006EFF] m-0">
+              Smart Expense Categories
+            </h3>
+            <button
+              type="button"
+              onClick={() => onSelectTab("categories")}
+              className="shoebox-link text-[13.5px] text-[#006EFF] cursor-pointer"
+            >
+              View breakdown →
+            </button>
+          </div>
+
+          <div className="space-y-3.5 flex-1 flex flex-col justify-center">
+            {Object.entries(categoryTotals).map(([cat, amount]) => {
+              const pct = totalAmount > 0 ? (amount / totalAmount) * 100 : 0;
+              return (
+                <div key={cat} className="space-y-1">
+                  <div className="flex items-center justify-between text-[13.5px]">
+                    <span className="font-medium text-[#006EFF]">{cat}</span>
+                    <span className="tabular-nums font-medium text-[#006EFF]">
+                      {formatCurrencyAmount(amount, reconciliation.mainCurrency)}{" "}
+                      ({pct.toFixed(0)}%)
+                    </span>
+                  </div>
+                  <div className="w-full h-2.5 bg-[#F2F7FF] rounded-full overflow-hidden border border-[#006EFF]/10">
+                    <div
+                      className="h-full bg-[#006EFF] rounded-full transition-all duration-300"
+                      style={{
+                        width: `${amount > 0 ? Math.min(100, Math.max(3, pct)) : 0}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="mt-6 pt-4 border-t border-[#006EFF]/15 flex items-center justify-between">
+            <span className="text-[13px] text-[#006EFF]/75">
+              Ready to fill the yearly P&amp;L form?
+            </span>
+            <button
+              type="button"
+              onClick={() => onSelectTab("schedule_c")}
+              className="shoebox-link text-[13.5px] text-[#006EFF] font-medium cursor-pointer"
+            >
+              Open Schedule C Form →
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

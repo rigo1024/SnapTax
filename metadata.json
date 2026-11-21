@@ -1,0 +1,15 @@
+{
+  "name": "Remix SnapTax",
+  "description": "A simple, mobile-friendly tax expense tracker where you snap or upload receipt photos, and it automatically organizes your business expenses for taxes and generates clean reports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ],
+  "oauthScopes": [
+    "https://www.googleapis.com/auth/drive.file",
+    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/userinfo.email"
+  ]
+}
