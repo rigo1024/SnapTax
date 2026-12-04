@@ -52,6 +52,7 @@ interface ResultsViewProps {
   onOpenWorkspaceModal?: () => void;
   onNewPile: () => void;
   onLogout?: () => void;
+  loggedInUsername?: string | null;
 }
 
 const CATEGORIES: ReceiptCategory[] = [
@@ -90,6 +91,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onAddFiles,
   onNewPile,
   onLogout,
+  loggedInUsername,
 }) => {
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -375,7 +377,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onClick={onLogout}
               className="w-full mt-2 text-white/60 hover:text-white text-[12.5px] text-center block py-1 cursor-pointer transition"
             >
-              Log Out (admin)
+              Log Out ({loggedInUsername || "admin"})
             </button>
           )}
         </div>

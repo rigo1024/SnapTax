@@ -7,6 +7,7 @@ import {
   ShieldCheck,
   AlertTriangle,
 } from "lucide-react";
+import { authorizedFetch } from "../utils/authSession";
 import {
   DAILY_FREE_QUOTA_LIMIT,
   type FreeGeminiModel,
@@ -64,7 +65,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await fetch("/api/test-gemini", {
+      const res = await authorizedFetch("/api/test-gemini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preferredModel }),

@@ -16,6 +16,11 @@ import {
   computeShoeboxEngine,
 } from "./utils/engine";
 import {
+  authorizedFetch,
+  setAuthSession,
+  setUnauthorizedHandler,
+} from "./utils/authSession";
+import {
   buildPhotoBatches,
   isSupportedImageFile,
   processPhotoInBrowser,
@@ -23,14 +28,24 @@ import {
   stripFileExtension,
 } from "./utils/imageProcessor";
 import {
+  clearServerStorage,
+  fetchAuthStatus,
+  loadHydratedStateFromServer,
+  loginAdminAccount,
+  logoutServerSession,
+  saveStateToServerStorage,
+  setupAdminAccount,
+  uploadPhotoToServerStorage,
+} from "./utils/serverStorage";
+import {
   type FreeGeminiModel,
   type TokenMeterState,
   type TokenUsageDelta,
   getPreferredGeminiModel,
   getTokenMeterState,
+  normalizeTokenMeterState,
   recordTokenUsage,
   resetTokenMeter,
-  savePreferredGeminiModel,
 } from "./utils/tokenMeter";
 import {
   type IngestedWorkspaceFile,
@@ -132,14 +147,7 @@ function sanitizeRawReceipt(
 export default function App() {
   const reducedMotion = usePrefersReducedMotion();
   const [screen, setScreen] = useState<"landing" | "results">("results");
-  const [allowAiFallback, setAllowAiFallback] = useState<boolean>(() => {
-    try {
-      const saved = window.localStorage.getItem("snaptax_allow_ai_fallback");
-      return saved === null ? true : saved === "true";
-    } catch {
-      return true;
-    }
-  });
+  const [allowAiFallback, setAllowAiFallback] = useState<boolean>(true);
   const [preferredModel, setPreferredModel] = useState<FreeGeminiModel>(() =>
     getPreferredGeminiModel()
   );
@@ -160,51 +168,18 @@ export default function App() {
   const [connectedEmail, setConnectedEmail] = useState<string | null>(
     () => getSavedWorkspaceSession()?.accountEmail ?? null
   );
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => {
-    try {
-      return window.sessionStorage.getItem("snaptax_is_logged_in") === "true";
-    } catch {
-      return false;
-    }
-  });
-  const [loginUsername, setLoginUsername] = useState("");
-  const [loginPassword, setLoginPassword] = useState("");
+
+  // Server-side authentication & storage hydration state (token kept strictly in JS memory)
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
+  const [authConfigured, setAuthConfigured] = useState<boolean>(true);
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
+  const [loggedInUsername, setLoggedInUsername] = useState<string | null>(null);
+  const [isHydratingStorage, setIsHydratingStorage] = useState<boolean>(false);
+  const [authSubmitting, setAuthSubmitting] = useState<boolean>(false);
+  const [loginUsername, setLoginUsername] = useState<string>("admin");
+  const [loginPassword, setLoginPassword] = useState<string>("");
+  const [confirmPassword, setConfirmPassword] = useState<string>("");
   const [loginError, setLoginError] = useState<string | null>(null);
-
-  const handleLoginSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (loginUsername === "admin" && loginPassword === "SnapTax2026!") {
-      try {
-        window.sessionStorage.setItem("snaptax_is_logged_in", "true");
-      } catch {}
-      setIsLoggedIn(true);
-      setLoginError(null);
-    } else {
-      setLoginError("Invalid username or password. (admin / SnapTax2026!)");
-    }
-  };
-
-  const handleLogout = () => {
-    try {
-      window.sessionStorage.removeItem("snaptax_is_logged_in");
-    } catch {}
-    setIsLoggedIn(false);
-    setLoginUsername("");
-    setLoginPassword("");
-    setLoginError(null);
-  };
-
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (user) => {
-        setConnectedEmail(user.email || "Google Workspace User");
-      },
-      () => {
-        setConnectedEmail(null);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
 
   const screenRef = useRef<"landing" | "results">(screen);
   useEffect(() => {
@@ -222,6 +197,8 @@ export default function App() {
   }, [rows]);
 
   const pipelineRunIdRef = useRef<number>(0);
+  const isHydratedRef = useRef<boolean>(false);
+  const syncTimerRef = useRef<number | null>(null);
 
   // Store raw receipts by photo.id so adding/removing/re-indexing photos or retrying failed batches merges cleanly
   const receiptsByPhotoIdRef = useRef<Map<string, RawReceiptFromModel[]>>(
@@ -231,21 +208,219 @@ export default function App() {
   const allowAiFallbackRef = useRef<boolean>(allowAiFallback);
   useEffect(() => {
     allowAiFallbackRef.current = allowAiFallback;
-    try {
-      window.localStorage.setItem(
-        "snaptax_allow_ai_fallback",
-        String(allowAiFallback)
-      );
-    } catch {
-      // ignore storage errors
-    }
   }, [allowAiFallback]);
 
   const preferredModelRef = useRef<FreeGeminiModel>(preferredModel);
   useEffect(() => {
     preferredModelRef.current = preferredModel;
-    savePreferredGeminiModel(preferredModel);
   }, [preferredModel]);
+
+  const tokenMeterRef = useRef<TokenMeterState>(tokenMeter);
+  useEffect(() => {
+    tokenMeterRef.current = tokenMeter;
+  }, [tokenMeter]);
+
+  const clearInMemoryReceiptState = useCallback(() => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    pipelineRunIdRef.current++;
+    photosRef.current.forEach((p) => {
+      if (p.objectUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(p.objectUrl);
+      }
+    });
+    receiptsByPhotoIdRef.current.clear();
+    photosRef.current = [];
+    rowsRef.current = [];
+    isHydratedRef.current = false;
+    setPhotos([]);
+    setRows([]);
+    setTotalReceiptsFound(0);
+    setRecentDiscoveries([]);
+    setFailedBatches([]);
+    setReadingPhase("idle");
+  }, []);
+
+  const syncStateToServerNow = useCallback(async () => {
+    if (!isHydratedRef.current) return;
+    try {
+      await saveStateToServerStorage({
+        photos: photosRef.current,
+        rows: rowsRef.current,
+        receiptsByPhotoId: receiptsByPhotoIdRef.current,
+        settings: {
+          allowAiFallback: allowAiFallbackRef.current,
+          preferredModel: preferredModelRef.current,
+        },
+        tokenMeter: tokenMeterRef.current,
+      });
+    } catch (err) {
+      console.error("Failed to sync receipts to server storage:", err);
+    }
+  }, []);
+
+  const scheduleServerSync = useCallback(
+    (immediate = false) => {
+      if (!isHydratedRef.current) return;
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      if (immediate) {
+        void syncStateToServerNow();
+        return;
+      }
+      syncTimerRef.current = window.setTimeout(() => {
+        syncTimerRef.current = null;
+        void syncStateToServerNow();
+      }, 350);
+    },
+    [syncStateToServerNow]
+  );
+
+  const hydrateAppFromServer = useCallback(async () => {
+    setIsHydratingStorage(true);
+    try {
+      const loaded = await loadHydratedStateFromServer();
+      photosRef.current.forEach((p) => {
+        if (p.objectUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(p.objectUrl);
+        }
+      });
+      receiptsByPhotoIdRef.current = loaded.receiptsByPhotoId;
+      photosRef.current = loaded.photos;
+      rowsRef.current = loaded.rows;
+      allowAiFallbackRef.current = loaded.settings.allowAiFallback;
+      preferredModelRef.current = loaded.settings.preferredModel;
+      const normalizedMeter = normalizeTokenMeterState(loaded.tokenMeter);
+      tokenMeterRef.current = normalizedMeter;
+
+      setPhotos(loaded.photos);
+      setRows(loaded.rows);
+      setTotalReceiptsFound(loaded.rows.length);
+      setAllowAiFallback(loaded.settings.allowAiFallback);
+      setPreferredModel(loaded.settings.preferredModel);
+      setTokenMeter(normalizedMeter);
+      isHydratedRef.current = true;
+    } catch (err) {
+      console.error("Failed to hydrate state from server:", err);
+      isHydratedRef.current = true;
+    } finally {
+      setIsHydratingStorage(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearInMemoryReceiptState();
+      setIsLoggedIn(false);
+      setLoggedInUsername(null);
+      setLoginPassword("");
+      setLoginError("Your session expired. Please sign in again.");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearInMemoryReceiptState]);
+
+  useEffect(() => {
+    let active = true;
+    fetchAuthStatus()
+      .then((status) => {
+        if (!active) return;
+        setAuthConfigured(status.configured);
+        setLoginUsername(status.defaultUsername || "admin");
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthConfigured(true);
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    setAuthSubmitting(true);
+    try {
+      const { token, username } = await loginAdminAccount(
+        loginUsername,
+        loginPassword
+      );
+      setAuthSession(token, username);
+      setLoggedInUsername(username);
+      setIsLoggedIn(true);
+      setLoginPassword("");
+      await hydrateAppFromServer();
+    } catch (err: unknown) {
+      setLoginError(
+        err instanceof Error ? err.message : "Invalid username or password."
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleSetupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoginError(null);
+    if (loginPassword.length < 8) {
+      setLoginError("Password must be at least 8 characters long.");
+      return;
+    }
+    if (loginPassword !== confirmPassword) {
+      setLoginError("Passwords do not match.");
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      const { token, username } = await setupAdminAccount(
+        loginUsername,
+        loginPassword
+      );
+      setAuthConfigured(true);
+      setAuthSession(token, username);
+      setLoggedInUsername(username);
+      setIsLoggedIn(true);
+      setLoginPassword("");
+      setConfirmPassword("");
+      await hydrateAppFromServer();
+    } catch (err: unknown) {
+      setLoginError(
+        err instanceof Error ? err.message : "Failed to create admin account."
+      );
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLogout = useCallback(() => {
+    void logoutServerSession();
+    setAuthSession(null, null);
+    clearInMemoryReceiptState();
+    setIsLoggedIn(false);
+    setLoggedInUsername(null);
+    setLoginPassword("");
+    setConfirmPassword("");
+    setLoginError(null);
+  }, [clearInMemoryReceiptState]);
+
+  useEffect(() => {
+    const unsubscribe = initAuth(
+      (user) => {
+        setConnectedEmail(user.email || "Google Workspace User");
+      },
+      () => {
+        setConnectedEmail(null);
+      }
+    );
+    return () => unsubscribe();
+  }, []);
 
   const handleRecordTokenUsage = useCallback(
     (
@@ -253,15 +428,25 @@ export default function App() {
       modelUsed?: string | null,
       latencyMs?: number | null
     ) => {
-      const updated = recordTokenUsage(delta, modelUsed, latencyMs);
+      const updated = recordTokenUsage(
+        delta,
+        modelUsed,
+        latencyMs,
+        tokenMeterRef.current
+      );
+      tokenMeterRef.current = updated;
       setTokenMeter(updated);
+      scheduleServerSync(false);
     },
-    []
+    [scheduleServerSync]
   );
 
   const handleResetTokenMeter = useCallback(() => {
-    setTokenMeter(resetTokenMeter());
-  }, []);
+    const fresh = resetTokenMeter();
+    tokenMeterRef.current = fresh;
+    setTokenMeter(fresh);
+    scheduleServerSync(true);
+  }, [scheduleServerSync]);
 
   // Sends a single batch to /api/read-receipts (local PDF/OCR first, optional Gemini free-tier fallback)
   const requestReadBatchWithRetry = async (
@@ -280,7 +465,7 @@ export default function App() {
     };
 
     const attemptCall = async (): Promise<RawReceiptFromModel[]> => {
-      const res = await fetch("/api/read-receipts", {
+      const res = await authorizedFetch("/api/read-receipts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -397,6 +582,7 @@ export default function App() {
     );
     rowsRef.current = verifiedRows;
     setRows(verifiedRows);
+    scheduleServerSync(true);
 
     if (screenRef.current === "results") {
       setReadingPhase("idle");
@@ -452,6 +638,7 @@ export default function App() {
             status: "reading" as const,
             errorText: undefined,
           });
+          await uploadPhotoToServerStorage(ready);
           return { ok: true as const, photo: ready };
         } catch (err: unknown) {
           const message =
@@ -631,6 +818,7 @@ export default function App() {
       if (screenRef.current === "results") {
         await finalizeMergedReceiptsAndTransition(runId, allPhotosSnapshot);
       } else {
+        scheduleServerSync(true);
         setReadingPhase("idle");
       }
       return;
@@ -823,10 +1011,11 @@ export default function App() {
       const verifiedRemaining = applyCodeVerifiedDuplicates(remainingRows, []);
       rowsRef.current = verifiedRemaining;
       setRows(verifiedRemaining);
+      scheduleServerSync(true);
 
       return next;
     });
-  }, []);
+  }, [scheduleServerSync]);
 
   const handleDeleteRow = useCallback(
     (rowId: string) => {
@@ -872,8 +1061,9 @@ export default function App() {
       rowsRef.current = verified;
       setRows(verified);
       setTotalReceiptsFound(verified.length);
+      scheduleServerSync(true);
     },
-    [handleRemovePhoto]
+    [handleRemovePhoto, scheduleServerSync]
   );
 
   const handleStartVisualise = () => {
@@ -911,6 +1101,7 @@ export default function App() {
   const handleSwitchToLocalAndRetry = () => {
     allowAiFallbackRef.current = false;
     setAllowAiFallback(false);
+    scheduleServerSync(true);
     if (failedBatches.length === 0 || readingPhase !== "idle") return;
     const failedIds = new Set(failedBatches.flatMap((b) => b.photoIds));
     const toRetry = photos.filter((p) => failedIds.has(p.id));
@@ -924,10 +1115,11 @@ export default function App() {
       setRows((prevRows) => {
         const next = prevRows.map((r) => (r.row === rowNumber ? updater(r) : r));
         rowsRef.current = next;
+        scheduleServerSync(false);
         return next;
       });
     },
-    []
+    [scheduleServerSync]
   );
 
   const handleChangeCostCenter = useCallback(
@@ -937,10 +1129,29 @@ export default function App() {
           r.id === rowId ? { ...r, cost_center: newCostCenter } : r
         );
         rowsRef.current = next;
+        scheduleServerSync(true);
         return next;
       });
     },
-    []
+    [scheduleServerSync]
+  );
+
+  const handleToggleAiFallback = useCallback(() => {
+    setAllowAiFallback((prev) => {
+      const next = !prev;
+      allowAiFallbackRef.current = next;
+      scheduleServerSync(true);
+      return next;
+    });
+  }, [scheduleServerSync]);
+
+  const handleChangePreferredModel = useCallback(
+    (model: FreeGeminiModel) => {
+      preferredModelRef.current = model;
+      setPreferredModel(model);
+      scheduleServerSync(true);
+    },
+    [scheduleServerSync]
   );
 
   const handleNewPile = useCallback(() => {
@@ -959,6 +1170,9 @@ export default function App() {
     setRecentDiscoveries([]);
     setFailedBatches([]);
     setReadingPhase("idle");
+    void clearServerStorage().catch((err) =>
+      console.error("Failed to clear server storage:", err)
+    );
   }, []);
 
   const engineOutput = useMemo(
@@ -968,7 +1182,13 @@ export default function App() {
 
   return (
     <>
-      {!isLoggedIn ? (
+      {authLoading ? (
+        <div className="w-full min-h-screen bg-[#006EFF] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[20px] shadow-2xl px-8 py-6 text-[#006EFF] font-medium text-[15px]">
+            Connecting to SnapTax storage…
+          </div>
+        </div>
+      ) : !isLoggedIn ? (
         <div className="w-full min-h-screen bg-[#006EFF] flex items-center justify-center p-4">
           <div className="w-full max-w-md bg-white rounded-[20px] shadow-2xl p-8 text-gray-900 border border-white/20">
             <div className="flex items-center gap-3 mb-6">
@@ -977,62 +1197,133 @@ export default function App() {
               </span>
               <div>
                 <h1 className="text-[22px] font-bold tracking-tight m-0 text-[#006EFF]">
-                  SnapTax Security
+                  {authConfigured ? "SnapTax Sign In" : "SnapTax First-Time Setup"}
                 </h1>
                 <span className="text-[13px] text-gray-500 font-medium">
-                  Please sign in to access your tax &amp; expense receipts
+                  {authConfigured
+                    ? "Sign in to view and manage shared receipts"
+                    : "Claim your admin account to secure shared app storage"}
                 </span>
               </div>
             </div>
 
-            <form onSubmit={handleLoginSubmit} className="space-y-4">
-              <div>
-                <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
-                  Username
-                </label>
-                <input
-                  type="text"
-                  value={loginUsername}
-                  onChange={(e) => setLoginUsername(e.target.value)}
-                  placeholder="Enter username (admin)"
-                  required
-                  className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
-                  Password
-                </label>
-                <input
-                  type="password"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  placeholder="Enter password"
-                  required
-                  className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
-                />
-              </div>
-
-              {loginError && (
-                <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-[13px] rounded-[10px] font-medium">
-                  {loginError}
+            {!authConfigured ? (
+              <form onSubmit={handleSetupSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
+                    Admin Username
+                  </label>
+                  <input
+                    type="text"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="admin"
+                    required
+                    className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
+                  />
                 </div>
-              )}
 
-              <button
-                type="submit"
-                className="w-full bg-[#006EFF] text-white py-3 px-4 rounded-[10px] font-semibold text-[15px] hover:bg-[#0056cc] transition shadow-md cursor-pointer mt-2"
-              >
-                Sign In to SnapTax
-              </button>
-            </form>
+                <div>
+                  <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
+                    Choose Admin Password (min 8 chars)
+                  </label>
+                  <input
+                    type="password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter a strong password"
+                    minLength={8}
+                    required
+                    className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter password"
+                    minLength={8}
+                    required
+                    className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
+                  />
+                </div>
+
+                {loginError && (
+                  <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-[13px] rounded-[10px] font-medium">
+                    {loginError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full bg-[#006EFF] text-white py-3 px-4 rounded-[10px] font-semibold text-[15px] hover:bg-[#0056cc] disabled:opacity-60 transition shadow-md cursor-pointer mt-2"
+                >
+                  {authSubmitting ? "Saving Account…" : "Create Admin Account & Sign In"}
+                </button>
+              </form>
+            ) : (
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
+                <div>
+                  <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    value={loginUsername}
+                    onChange={(e) => setLoginUsername(e.target.value)}
+                    placeholder="Enter username"
+                    required
+                    className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[13px] font-semibold text-gray-700 mb-1.5">
+                    Password
+                  </label>
+                  <input
+                    type="password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter password"
+                    required
+                    className="w-full px-4 py-3 rounded-[10px] border border-gray-300 text-[14.5px] focus:outline-none focus:ring-2 focus:ring-[#006EFF] focus:border-transparent transition text-gray-900 bg-white"
+                  />
+                </div>
+
+                {loginError && (
+                  <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-[13px] rounded-[10px] font-medium">
+                    {loginError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full bg-[#006EFF] text-white py-3 px-4 rounded-[10px] font-semibold text-[15px] hover:bg-[#0056cc] disabled:opacity-60 transition shadow-md cursor-pointer mt-2"
+                >
+                  {authSubmitting ? "Signing In…" : "Sign In to SnapTax"}
+                </button>
+              </form>
+            )}
 
             <div className="mt-6 pt-5 border-t border-gray-100 text-center">
               <p className="m-0 text-[12px] text-gray-400">
-                Protected workspace • Authorized personnel only
+                Receipts are stored on the app server disk across all logins
               </p>
             </div>
+          </div>
+        </div>
+      ) : isHydratingStorage ? (
+        <div className="w-full min-h-screen bg-[#006EFF] flex items-center justify-center p-4">
+          <div className="bg-white rounded-[20px] shadow-2xl px-8 py-6 text-[#006EFF] font-medium text-[15px]">
+            Loading saved receipts from app storage…
           </div>
         </div>
       ) : (
@@ -1048,10 +1339,10 @@ export default function App() {
               allowAiFallback={allowAiFallback}
               preferredModel={preferredModel}
               tokenMeter={tokenMeter}
-              onChangePreferredModel={setPreferredModel}
+              onChangePreferredModel={handleChangePreferredModel}
               onRecordTokenUsage={handleRecordTokenUsage}
               onResetTokenMeter={handleResetTokenMeter}
-              onToggleAiFallback={() => setAllowAiFallback((v) => !v)}
+              onToggleAiFallback={handleToggleAiFallback}
               onRetryFailedBatches={handleRetryFailedBatches}
               onSwitchToLocalAndRetry={handleSwitchToLocalAndRetry}
               onUpdateRow={handleUpdateRow}
@@ -1062,6 +1353,7 @@ export default function App() {
               onOpenWorkspaceModal={() => setIsWorkspaceModalOpen(true)}
               onNewPile={handleNewPile}
               onLogout={handleLogout}
+              loggedInUsername={loggedInUsername}
             />
           ) : (
             <LandingView

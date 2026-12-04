@@ -1,5 +1,6 @@
 import "dotenv/config";
-import express from "express";
+import crypto from "crypto";
+import express, { type NextFunction, type Request, type Response } from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -44,6 +45,346 @@ function stripHttpOptions(val: any): any {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+// Persistent Disk Storage (Render mounts persistent disk at /opt/render/project/src/data)
+const DATA_DIR = path.resolve(
+  process.env.DATA_DIR?.trim() ||
+    (fs.existsSync("/opt/render/project/src/data")
+      ? "/opt/render/project/src/data"
+      : path.join(__dirname, "data"))
+);
+const FILES_DIR = path.join(DATA_DIR, "files");
+const STATE_FILE = path.join(DATA_DIR, "receipts.json");
+const AUTH_FILE = path.join(DATA_DIR, "auth.json");
+
+function ensureStorageDirs() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  fs.mkdirSync(FILES_DIR, { recursive: true });
+}
+
+interface PersistedPhotoMeta {
+  id: string;
+  globalIndex: number;
+  name: string;
+  displayName: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  byteSize?: number;
+  status: "idle" | "reading" | "done" | "error";
+  receiptsCount: number;
+  errorText?: string;
+  sourceMeta?: Record<string, unknown>;
+  storedFileName?: string;
+}
+
+interface PersistedAppState {
+  version: number;
+  updatedAt: string;
+  photos: PersistedPhotoMeta[];
+  rows: unknown[];
+  receiptsByPhotoId: Record<string, unknown[]>;
+  settings: {
+    allowAiFallback: boolean;
+    preferredModel: "gemini-3.1-flash-lite" | "gemini-4-hydrogen";
+  };
+  tokenMeter?: Record<string, unknown> | null;
+}
+
+interface StoredAuthRecord {
+  username: string;
+  salt: string;
+  hash: string;
+  createdAt: string;
+}
+
+function createDefaultPersistedState(): PersistedAppState {
+  return {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    photos: [],
+    rows: [],
+    receiptsByPhotoId: {},
+    settings: {
+      allowAiFallback: true,
+      preferredModel: "gemini-3.1-flash-lite",
+    },
+    tokenMeter: null,
+  };
+}
+
+let storageQueue: Promise<unknown> = Promise.resolve();
+function withStorageLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = storageQueue.then(() => fn());
+  storageQueue = next.catch(() => undefined);
+  return next;
+}
+
+function writeFileAtomicSync(targetPath: string, content: string | Buffer) {
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, content);
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function readPersistedStateSync(): PersistedAppState {
+  ensureStorageDirs();
+  if (!fs.existsSync(STATE_FILE)) {
+    return createDefaultPersistedState();
+  }
+  try {
+    const raw = fs.readFileSync(STATE_FILE, "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedAppState>;
+    return {
+      version: 1,
+      updatedAt:
+        typeof parsed.updatedAt === "string"
+          ? parsed.updatedAt
+          : new Date().toISOString(),
+      photos: Array.isArray(parsed.photos) ? parsed.photos : [],
+      rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+      receiptsByPhotoId:
+        parsed.receiptsByPhotoId && typeof parsed.receiptsByPhotoId === "object"
+          ? parsed.receiptsByPhotoId
+          : {},
+      settings: {
+        allowAiFallback:
+          typeof parsed.settings?.allowAiFallback === "boolean"
+            ? parsed.settings.allowAiFallback
+            : true,
+        preferredModel:
+          parsed.settings?.preferredModel === "gemini-4-hydrogen"
+            ? "gemini-4-hydrogen"
+            : "gemini-3.1-flash-lite",
+      },
+      tokenMeter:
+        parsed.tokenMeter && typeof parsed.tokenMeter === "object"
+          ? parsed.tokenMeter
+          : null,
+    };
+  } catch {
+    return createDefaultPersistedState();
+  }
+}
+
+function isSafeStorageId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    /^[a-zA-Z0-9._-]{1,160}$/.test(id) &&
+    id !== "." &&
+    id !== ".." &&
+    !id.includes("..")
+  );
+}
+
+function extensionForMime(mimeType?: string): string {
+  const normalized = (mimeType || "").toLowerCase().trim();
+  if (normalized === "application/pdf") return ".pdf";
+  if (normalized === "image/png") return ".png";
+  if (normalized === "image/webp") return ".webp";
+  if (normalized === "image/heic") return ".heic";
+  if (normalized === "image/heif") return ".heif";
+  return ".jpg";
+}
+
+function resolveContainedFilePath(fileName: string): string | null {
+  const safeBase = path.basename(fileName);
+  if (!safeBase || safeBase === "." || safeBase === "..") return null;
+  const resolved = path.resolve(FILES_DIR, safeBase);
+  if (!resolved.startsWith(FILES_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function cleanupOrphanedFilesSync(activePhotos: PersistedPhotoMeta[]) {
+  ensureStorageDirs();
+  const activeNames = new Set(
+    activePhotos
+      .map((p) => (p.storedFileName ? path.basename(p.storedFileName) : ""))
+      .filter(Boolean)
+  );
+  try {
+    const entries = fs.readdirSync(FILES_DIR);
+    for (const entry of entries) {
+      if (!activeNames.has(entry)) {
+        const target = resolveContainedFilePath(entry);
+        if (target && fs.existsSync(target)) {
+          fs.unlinkSync(target);
+        }
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+// Server-side Session & Password Authentication
+const SESSION_SECRET =
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const revokedTokens = new Map<string, number>();
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function hashPasswordScrypt(password: string, saltHex: string): string {
+  return crypto.scryptSync(password, saltHex, 64).toString("hex");
+}
+
+function readStoredAuthRecordSync(): StoredAuthRecord | null {
+  ensureStorageDirs();
+  if (!fs.existsSync(AUTH_FILE)) return null;
+  try {
+    const raw = fs.readFileSync(AUTH_FILE, "utf8");
+    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
+    if (
+      typeof parsed.username === "string" &&
+      typeof parsed.salt === "string" &&
+      typeof parsed.hash === "string"
+    ) {
+      return parsed as StoredAuthRecord;
+    }
+  } catch {
+    // ignore malformed auth file
+  }
+  return null;
+}
+
+function getAuthStatus(): {
+  configured: boolean;
+  envManaged: boolean;
+  defaultUsername: string;
+} {
+  const envPassword = process.env.ADMIN_PASSWORD?.trim();
+  const envUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
+  if (envPassword) {
+    return {
+      configured: true,
+      envManaged: true,
+      defaultUsername: envUsername,
+    };
+  }
+  const stored = readStoredAuthRecordSync();
+  if (stored) {
+    return {
+      configured: true,
+      envManaged: false,
+      defaultUsername: stored.username,
+    };
+  }
+  return {
+    configured: false,
+    envManaged: false,
+    defaultUsername: envUsername,
+  };
+}
+
+function issueSessionToken(username: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({
+      sub: username,
+      jti: crypto.randomBytes(12).toString("hex"),
+      exp: Date.now() + SESSION_TTL_MS,
+    }),
+    "utf8"
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(
+  token: string
+): { username: string; exp: number } | null {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(payloadB64)
+    .digest("base64url");
+  if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
+
+  const now = Date.now();
+  const revokedExpiry = revokedTokens.get(token);
+  if (revokedExpiry !== undefined) {
+    if (revokedExpiry > now) return null;
+    revokedTokens.delete(token);
+  }
+
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8")
+    ) as { sub?: unknown; exp?: unknown };
+    if (
+      typeof parsed.sub !== "string" ||
+      typeof parsed.exp !== "number" ||
+      parsed.exp <= now
+    ) {
+      return null;
+    }
+    return { username: parsed.sub, exp: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+const loginAttemptsByIp = new Map<
+  string,
+  { count: number; resetAt: number }
+>();
+
+function checkLoginRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginAttemptsByIp.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return true;
+  }
+  return entry.count < 15;
+}
+
+function recordFailedLoginAttempt(ip: string) {
+  const now = Date.now();
+  const existing = loginAttemptsByIp.get(ip);
+  if (!existing || existing.resetAt <= now) {
+    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+  } else {
+    existing.count += 1;
+  }
+}
+
+function clearLoginAttempts(ip: string) {
+  loginAttemptsByIp.delete(ip);
+}
+
+interface AuthenticatedRequest extends Request {
+  authUser?: string;
+  authToken?: string;
+}
+
+function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const authHeader = req.headers.authorization || "";
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  const token = match?.[1]?.trim() || "";
+  const verified = verifySessionToken(token);
+  if (!verified) {
+    res.status(401).json({ error: "Authentication required. Please sign in." });
+    return;
+  }
+  req.authUser = verified.username;
+  req.authToken = token;
+  next();
+}
 
 // Free-tier Gemini models (used ONLY as fallback when local non-AI parsing cannot read a receipt)
 export const MODEL_ID = "gemini-3.1-flash-lite";
@@ -523,11 +864,12 @@ const DUPLICATES_RESPONSE_SCHEMA = {
 };
 
 async function startServer() {
+  ensureStorageDirs();
   const app = express();
   app.set("trust proxy", 2);
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Support batches up to 20MB inline payload
+  // Support batches up to 25MB inline payload
   app.use(express.json({ limit: "25mb" }));
   app.use((req, _res, next) => {
     if (req.body && typeof req.body === "object") {
@@ -536,7 +878,396 @@ async function startServer() {
     next();
   });
 
-  app.get("/api/workspace-config", (_req, res) => {
+  // --- Server-Side Authentication Routes ---
+  app.get("/api/auth/status", (_req, res) => {
+    res.json(getAuthStatus());
+  });
+
+  app.post("/api/auth/setup", async (req, res) => {
+    const ip = req.ip || "unknown";
+    if (!checkLoginRateLimit(ip)) {
+      res
+        .status(429)
+        .json({ error: "Too many attempts. Please wait 15 minutes and try again." });
+      return;
+    }
+
+    const { username, password } = (req.body || {}) as {
+      username?: unknown;
+      password?: unknown;
+    };
+    const cleanUser =
+      typeof username === "string" ? username.trim() : "";
+    const cleanPass = typeof password === "string" ? password : "";
+
+    if (!cleanUser || cleanUser.length > 64) {
+      res.status(400).json({ error: "Please enter a valid username." });
+      return;
+    }
+    if (cleanPass.length < 8 || cleanPass.length > 128) {
+      res
+        .status(400)
+        .json({ error: "Password must be between 8 and 128 characters." });
+      return;
+    }
+
+    const result = await withStorageLock(() => {
+      if (process.env.ADMIN_PASSWORD?.trim() || readStoredAuthRecordSync()) {
+        return { conflict: true as const };
+      }
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hash = hashPasswordScrypt(cleanPass, salt);
+      const record: StoredAuthRecord = {
+        username: cleanUser,
+        salt,
+        hash,
+        createdAt: new Date().toISOString(),
+      };
+      writeFileAtomicSync(AUTH_FILE, JSON.stringify(record, null, 2));
+      return { conflict: false as const, username: cleanUser };
+    });
+
+    if (result.conflict) {
+      res.status(409).json({
+        error: "Admin account is already configured. Please sign in instead.",
+      });
+      return;
+    }
+
+    clearLoginAttempts(ip);
+    const token = issueSessionToken(result.username);
+    logEvent("Admin account claimed on server storage", {
+      username: result.username,
+    });
+    res.json({ token, username: result.username });
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const ip = req.ip || "unknown";
+    if (!checkLoginRateLimit(ip)) {
+      res
+        .status(429)
+        .json({ error: "Too many failed login attempts. Please wait 15 minutes." });
+      return;
+    }
+
+    const { username, password } = (req.body || {}) as {
+      username?: unknown;
+      password?: unknown;
+    };
+    const cleanUser =
+      typeof username === "string" ? username.trim() : "";
+    const cleanPass = typeof password === "string" ? password : "";
+
+    const envPassword = process.env.ADMIN_PASSWORD?.trim();
+    const envUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
+
+    if (envPassword) {
+      const valid =
+        timingSafeStringEqual(cleanUser, envUsername) &&
+        timingSafeStringEqual(cleanPass, envPassword);
+      if (!valid) {
+        recordFailedLoginAttempt(ip);
+        res.status(401).json({ error: "Invalid username or password." });
+        return;
+      }
+      clearLoginAttempts(ip);
+      const token = issueSessionToken(envUsername);
+      res.json({ token, username: envUsername });
+      return;
+    }
+
+    const stored = readStoredAuthRecordSync();
+    if (!stored) {
+      res.status(400).json({
+        error: "Admin account has not been set up yet. Complete first-time setup.",
+      });
+      return;
+    }
+
+    const candidateHash = hashPasswordScrypt(cleanPass, stored.salt);
+    const valid =
+      timingSafeStringEqual(cleanUser, stored.username) &&
+      timingSafeStringEqual(candidateHash, stored.hash);
+
+    if (!valid) {
+      recordFailedLoginAttempt(ip);
+      res.status(401).json({ error: "Invalid username or password." });
+      return;
+    }
+
+    clearLoginAttempts(ip);
+    const token = issueSessionToken(stored.username);
+    res.json({ token, username: stored.username });
+  });
+
+  app.post("/api/auth/logout", requireAuth, (req: AuthenticatedRequest, res) => {
+    if (req.authToken) {
+      revokedTokens.set(req.authToken, Date.now() + SESSION_TTL_MS);
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Server-Side Persistent Receipt & File Storage Routes ---
+  app.get("/api/storage/state", requireAuth, async (_req, res) => {
+    const state = await withStorageLock(() => readPersistedStateSync());
+    res.json(state);
+  });
+
+  app.post("/api/storage/photos", requireAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        id?: unknown;
+        globalIndex?: unknown;
+        name?: unknown;
+        displayName?: unknown;
+        mimeType?: unknown;
+        width?: unknown;
+        height?: unknown;
+        byteSize?: unknown;
+        status?: unknown;
+        receiptsCount?: unknown;
+        errorText?: unknown;
+        sourceMeta?: unknown;
+        base64Data?: unknown;
+      };
+
+      if (!isSafeStorageId(body.id)) {
+        res.status(400).json({ error: "Invalid photo ID." });
+        return;
+      }
+      if (typeof body.base64Data !== "string" || !body.base64Data) {
+        res.status(400).json({ error: "Missing base64Data for uploaded file." });
+        return;
+      }
+
+      const mimeType =
+        typeof body.mimeType === "string" && body.mimeType.trim()
+          ? body.mimeType.trim().toLowerCase()
+          : "image/jpeg";
+      const ext = extensionForMime(mimeType);
+      const storedFileName = `${body.id}${ext}`;
+      const targetPath = resolveContainedFilePath(storedFileName);
+      if (!targetPath) {
+        res.status(400).json({ error: "Invalid storage file path." });
+        return;
+      }
+
+      const fileBuffer = Buffer.from(body.base64Data, "base64");
+      if (fileBuffer.length === 0 || fileBuffer.length > 25 * 1024 * 1024) {
+        res.status(400).json({ error: "Uploaded file size is invalid or exceeds 25MB." });
+        return;
+      }
+
+      const savedMeta = await withStorageLock(() => {
+        ensureStorageDirs();
+        writeFileAtomicSync(targetPath, fileBuffer);
+
+        const state = readPersistedStateSync();
+        const photoMeta: PersistedPhotoMeta = {
+          id: body.id as string,
+          globalIndex:
+            typeof body.globalIndex === "number" ? body.globalIndex : state.photos.length + 1,
+          name:
+            typeof body.name === "string" && body.name.trim()
+              ? body.name.trim().slice(0, 260)
+              : storedFileName,
+          displayName:
+            typeof body.displayName === "string" && body.displayName.trim()
+              ? body.displayName.trim().slice(0, 260)
+              : storedFileName,
+          mimeType,
+          width: typeof body.width === "number" ? body.width : undefined,
+          height: typeof body.height === "number" ? body.height : undefined,
+          byteSize: fileBuffer.length,
+          status:
+            body.status === "idle" ||
+            body.status === "reading" ||
+            body.status === "done" ||
+            body.status === "error"
+              ? body.status
+              : "done",
+          receiptsCount:
+            typeof body.receiptsCount === "number" ? body.receiptsCount : 0,
+          errorText:
+            typeof body.errorText === "string" ? body.errorText : undefined,
+          sourceMeta:
+            body.sourceMeta && typeof body.sourceMeta === "object"
+              ? (body.sourceMeta as Record<string, unknown>)
+              : undefined,
+          storedFileName,
+        };
+
+        const idx = state.photos.findIndex((p) => p.id === photoMeta.id);
+        if (idx >= 0) {
+          state.photos[idx] = photoMeta;
+        } else {
+          state.photos.push(photoMeta);
+        }
+        state.photos.sort((a, b) => a.globalIndex - b.globalIndex);
+        state.updatedAt = new Date().toISOString();
+        writeFileAtomicSync(STATE_FILE, JSON.stringify(state, null, 2));
+        return photoMeta;
+      });
+
+      res.json({ ok: true, photo: savedMeta });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to store photo";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put("/api/storage/state", requireAuth, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        photos?: unknown;
+        rows?: unknown;
+        receiptsByPhotoId?: unknown;
+        settings?: {
+          allowAiFallback?: unknown;
+          preferredModel?: unknown;
+        };
+        tokenMeter?: unknown;
+      };
+
+      const saved = await withStorageLock(() => {
+        const current = readPersistedStateSync();
+        const existingStoredNames = new Map<string, string>();
+        for (const p of current.photos) {
+          if (p.id && p.storedFileName) {
+            existingStoredNames.set(p.id, p.storedFileName);
+          }
+        }
+
+        const nextPhotos: PersistedPhotoMeta[] = Array.isArray(body.photos)
+          ? (body.photos as Array<Record<string, unknown>>)
+              .filter((p) => isSafeStorageId(p?.id))
+              .map((p, idx) => {
+                const id = p.id as string;
+                const mimeType =
+                  typeof p.mimeType === "string" && p.mimeType.trim()
+                    ? p.mimeType.trim().toLowerCase()
+                    : "image/jpeg";
+                const candidateStored = existingStoredNames.get(id);
+                return {
+                  id,
+                  globalIndex:
+                    typeof p.globalIndex === "number" ? p.globalIndex : idx + 1,
+                  name:
+                    typeof p.name === "string"
+                      ? p.name.slice(0, 260)
+                      : `${id}${extensionForMime(mimeType)}`,
+                  displayName:
+                    typeof p.displayName === "string"
+                      ? p.displayName.slice(0, 260)
+                      : id,
+                  mimeType,
+                  width: typeof p.width === "number" ? p.width : undefined,
+                  height: typeof p.height === "number" ? p.height : undefined,
+                  byteSize:
+                    typeof p.byteSize === "number" ? p.byteSize : undefined,
+                  status:
+                    p.status === "idle" ||
+                    p.status === "reading" ||
+                    p.status === "done" ||
+                    p.status === "error"
+                      ? p.status
+                      : "done",
+                  receiptsCount:
+                    typeof p.receiptsCount === "number" ? p.receiptsCount : 0,
+                  errorText:
+                    typeof p.errorText === "string" ? p.errorText : undefined,
+                  sourceMeta:
+                    p.sourceMeta && typeof p.sourceMeta === "object"
+                      ? (p.sourceMeta as Record<string, unknown>)
+                      : undefined,
+                  storedFileName: candidateStored,
+                };
+              })
+          : current.photos;
+
+        const nextState: PersistedAppState = {
+          version: 1,
+          updatedAt: new Date().toISOString(),
+          photos: nextPhotos,
+          rows: Array.isArray(body.rows) ? body.rows : current.rows,
+          receiptsByPhotoId:
+            body.receiptsByPhotoId && typeof body.receiptsByPhotoId === "object"
+              ? (body.receiptsByPhotoId as Record<string, unknown[]>)
+              : current.receiptsByPhotoId,
+          settings: {
+            allowAiFallback:
+              typeof body.settings?.allowAiFallback === "boolean"
+                ? body.settings.allowAiFallback
+                : current.settings.allowAiFallback,
+            preferredModel:
+              body.settings?.preferredModel === "gemini-4-hydrogen"
+                ? "gemini-4-hydrogen"
+                : body.settings?.preferredModel === "gemini-3.1-flash-lite"
+                ? "gemini-3.1-flash-lite"
+                : current.settings.preferredModel,
+          },
+          tokenMeter:
+            body.tokenMeter !== undefined
+              ? (body.tokenMeter as Record<string, unknown> | null)
+              : current.tokenMeter ?? null,
+        };
+
+        writeFileAtomicSync(STATE_FILE, JSON.stringify(nextState, null, 2));
+        cleanupOrphanedFilesSync(nextState.photos);
+        return nextState;
+      });
+
+      res.json({ ok: true, updatedAt: saved.updatedAt });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to save state";
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.delete("/api/storage/state", requireAuth, async (_req, res) => {
+    await withStorageLock(() => {
+      const current = readPersistedStateSync();
+      const cleared: PersistedAppState = {
+        ...createDefaultPersistedState(),
+        settings: current.settings,
+        tokenMeter: current.tokenMeter ?? null,
+      };
+      writeFileAtomicSync(STATE_FILE, JSON.stringify(cleared, null, 2));
+      cleanupOrphanedFilesSync([]);
+    });
+    res.json({ ok: true });
+  });
+
+  app.get("/api/storage/files/:photoId", requireAuth, async (req, res) => {
+    const { photoId } = req.params;
+    if (!isSafeStorageId(photoId)) {
+      res.status(400).json({ error: "Invalid photo ID." });
+      return;
+    }
+
+    const state = await withStorageLock(() => readPersistedStateSync());
+    const photo = state.photos.find((p) => p.id === photoId);
+    if (!photo || !photo.storedFileName) {
+      res.status(404).json({ error: "Stored receipt file not found." });
+      return;
+    }
+
+    const filePath = resolveContainedFilePath(photo.storedFileName);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({ error: "Stored receipt file missing on disk." });
+      return;
+    }
+
+    res.sendFile(filePath, {
+      headers: {
+        "Content-Type": photo.mimeType || "application/octet-stream",
+        "Cache-Control": "private, max-age=3600",
+      },
+    });
+  });
+
+  app.get("/api/workspace-config", requireAuth, (_req, res) => {
     const devEnv = readDevEnvJson();
     let firebaseConfig: Record<string, unknown> | null = null;
     const configCandidates = [
@@ -618,7 +1349,7 @@ async function startServer() {
     res.status(404).json({ error: "Not found" });
   });
 
-  app.post("/api/test-gemini", async (req, res) => {
+  app.post("/api/test-gemini", requireAuth, async (req, res) => {
     const startTime = Date.now();
     try {
       const { preferredModel } = (req.body || {}) as {
@@ -654,7 +1385,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/read-receipts", async (req, res) => {
+  app.post("/api/read-receipts", requireAuth, async (req, res) => {
     const startTime = Date.now();
     try {
       const { photos, allowAiFallback = true, preferredModel } = req.body as {
@@ -874,7 +1605,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/check-duplicates", async (req, res) => {
+  app.post("/api/check-duplicates", requireAuth, async (req, res) => {
     const startTime = Date.now();
     try {
       const { rows } = req.body as {

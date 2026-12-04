@@ -20,8 +20,6 @@ export interface TokenMeterState {
   lastCallLatencyMs: number | null;
 }
 
-const STORAGE_KEY = "snaptax_gemini_token_meter_v1";
-const MODEL_STORAGE_KEY = "snaptax_preferred_gemini_model_v1";
 export const DAILY_FREE_QUOTA_LIMIT = 1500;
 
 function getTodayKey(): string {
@@ -36,7 +34,7 @@ function getMonthKey(): string {
   return getTodayKey().slice(0, 7);
 }
 
-function createEmptyState(): TokenMeterState {
+export function createEmptyState(): TokenMeterState {
   return {
     todayDate: getTodayKey(),
     todayRequests: 0,
@@ -51,42 +49,41 @@ function createEmptyState(): TokenMeterState {
   };
 }
 
-export function getTokenMeterState(): TokenMeterState {
+export function normalizeTokenMeterState(
+  raw?: Partial<TokenMeterState> | null
+): TokenMeterState {
   const today = getTodayKey();
   const month = getMonthKey();
-  try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createEmptyState();
-    const parsed = JSON.parse(raw) as Partial<TokenMeterState>;
-    const sameDay = parsed.todayDate === today;
-    const sameMonth = parsed.monthKey === month;
+  if (!raw) return createEmptyState();
+  const sameDay = raw.todayDate === today;
+  const sameMonth = raw.monthKey === month;
 
-    return {
-      todayDate: today,
-      todayRequests: sameDay ? Number(parsed.todayRequests) || 0 : 0,
-      todayInputTokens: sameDay ? Number(parsed.todayInputTokens) || 0 : 0,
-      todayOutputTokens: sameDay ? Number(parsed.todayOutputTokens) || 0 : 0,
-      todayTotalTokens: sameDay ? Number(parsed.todayTotalTokens) || 0 : 0,
-      monthKey: month,
-      monthlyRequests: sameMonth ? Number(parsed.monthlyRequests) || 0 : 0,
-      monthlyTotalTokens: sameMonth ? Number(parsed.monthlyTotalTokens) || 0 : 0,
-      lastModelUsed: parsed.lastModelUsed ?? null,
-      lastCallLatencyMs:
-        typeof parsed.lastCallLatencyMs === "number"
-          ? parsed.lastCallLatencyMs
-          : null,
-    };
-  } catch {
-    return createEmptyState();
-  }
+  return {
+    todayDate: today,
+    todayRequests: sameDay ? Number(raw.todayRequests) || 0 : 0,
+    todayInputTokens: sameDay ? Number(raw.todayInputTokens) || 0 : 0,
+    todayOutputTokens: sameDay ? Number(raw.todayOutputTokens) || 0 : 0,
+    todayTotalTokens: sameDay ? Number(raw.todayTotalTokens) || 0 : 0,
+    monthKey: month,
+    monthlyRequests: sameMonth ? Number(raw.monthlyRequests) || 0 : 0,
+    monthlyTotalTokens: sameMonth ? Number(raw.monthlyTotalTokens) || 0 : 0,
+    lastModelUsed: raw.lastModelUsed ?? null,
+    lastCallLatencyMs:
+      typeof raw.lastCallLatencyMs === "number" ? raw.lastCallLatencyMs : null,
+  };
+}
+
+export function getTokenMeterState(): TokenMeterState {
+  return createEmptyState();
 }
 
 export function recordTokenUsage(
   delta: TokenUsageDelta,
   modelUsed?: string | null,
-  latencyMs?: number | null
+  latencyMs?: number | null,
+  currentState?: TokenMeterState
 ): TokenMeterState {
-  const current = getTokenMeterState();
+  const current = normalizeTokenMeterState(currentState);
   if (
     delta.requestsMade <= 0 &&
     delta.totalTokens <= 0 &&
@@ -96,7 +93,7 @@ export function recordTokenUsage(
     return current;
   }
 
-  const next: TokenMeterState = {
+  return {
     ...current,
     todayRequests: current.todayRequests + (delta.requestsMade || 0),
     todayInputTokens: current.todayInputTokens + (delta.promptTokens || 0),
@@ -108,41 +105,17 @@ export function recordTokenUsage(
     lastCallLatencyMs:
       typeof latencyMs === "number" ? latencyMs : current.lastCallLatencyMs,
   };
-
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
-  return next;
 }
 
 export function resetTokenMeter(): TokenMeterState {
-  const fresh = createEmptyState();
-  try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
-  } catch {
-    // ignore storage errors
-  }
-  return fresh;
+  return createEmptyState();
 }
 
 export function getPreferredGeminiModel(): FreeGeminiModel {
-  try {
-    const saved = window.localStorage.getItem(MODEL_STORAGE_KEY);
-    if (saved === "gemini-3.1-flash-lite" || saved === "gemini-4-hydrogen") {
-      return saved;
-    }
-  } catch {
-    // ignore
-  }
   return "gemini-3.1-flash-lite";
 }
 
-export function savePreferredGeminiModel(model: FreeGeminiModel): void {
-  try {
-    window.localStorage.setItem(MODEL_STORAGE_KEY, model);
-  } catch {
-    // ignore
-  }
+export function savePreferredGeminiModel(_model: FreeGeminiModel): void {
+  // Persisted on the server via /api/storage/state
 }
+

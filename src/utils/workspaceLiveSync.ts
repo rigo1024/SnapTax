@@ -8,6 +8,7 @@ import {
 } from "firebase/auth";
 import firebaseConfig from "../../firebase-applet-config.json";
 import type { WorkspaceSourceMeta } from "../types";
+import { authorizedFetch } from "./authSession";
 
 export interface DriveFolderItem {
   id: string;
@@ -267,7 +268,7 @@ export interface ServerWorkspaceConfig {
 
 export async function fetchServerWorkspaceConfig(): Promise<ServerWorkspaceConfig> {
   try {
-    const res = await fetch("/api/workspace-config");
+    const res = await authorizedFetch("/api/workspace-config");
     if (!res.ok) return {};
     return (await res.json()) as ServerWorkspaceConfig;
   } catch {
