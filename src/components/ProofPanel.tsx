@@ -10,6 +10,7 @@ import {
   formatCurrencyAmount,
   getCurrencySymbol,
 } from "../utils/engine";
+import { authorizedFetch } from "../utils/authSession";
 import { RollingNumber, usePrefersReducedMotion } from "./MotionPrimitives";
 import { COST_CENTER_OPTIONS } from "./WorkspaceSyncModal";
 
@@ -64,6 +65,48 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     panX: number;
     panY: number;
   } | null>(null);
+  const [fallbackPreviewUrl, setFallbackPreviewUrl] = useState<string | null>(
+    null
+  );
+  const [imageLoadFailed, setImageLoadFailed] = useState<boolean>(false);
+
+  useEffect(() => {
+    setImageLoadFailed(false);
+    setFallbackPreviewUrl((prev) => {
+      if (prev && prev.startsWith("blob:")) {
+        URL.revokeObjectURL(prev);
+      }
+      return null;
+    });
+  }, [photo?.id, photo?.objectUrl]);
+
+  useEffect(() => {
+    if (!photo?.id) return;
+    if (photo.objectUrl && !imageLoadFailed) return;
+
+    let cancelled = false;
+    let createdBlobUrl: string | null = null;
+    void authorizedFetch(`/api/storage/files/${encodeURIComponent(photo.id)}`)
+      .then(async (res) => {
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (cancelled || blob.size === 0) return;
+        createdBlobUrl = URL.createObjectURL(blob);
+        setFallbackPreviewUrl(createdBlobUrl);
+      })
+      .catch(() => {
+        // ignore fallback load failure
+      });
+
+    return () => {
+      cancelled = true;
+      if (createdBlobUrl) {
+        URL.revokeObjectURL(createdBlobUrl);
+      }
+    };
+  }, [photo?.id, photo?.objectUrl, imageLoadFailed]);
+
+  const effectivePreviewUrl = fallbackPreviewUrl || photo?.objectUrl || "";
 
   const orderedNavRows = useMemo(
     () =>
@@ -408,7 +451,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
 
       {/* Photo viewport with receipt bounding boxes */}
       <div className="relative flex-1 min-h-[150px] w-full overflow-hidden flex items-center justify-center bg-[#B0D2FC]">
-        {photo?.objectUrl ? (
+        {effectivePreviewUrl ? (
           <div
             className="relative max-w-full max-h-full flex items-center justify-center"
             style={{
@@ -422,16 +465,16 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             }}
           >
             <div ref={imageContainerRef} className="relative inline-block">
-              {photo.mimeType === "application/pdf" ||
-              photo.name.toLowerCase().endsWith(".pdf") ? (
+              {photo?.mimeType === "application/pdf" ||
+              photo?.name.toLowerCase().endsWith(".pdf") ? (
                 <div className="w-[340px] sm:w-[440px] h-[30vh] lg:h-[36vh] bg-white border border-[#006EFF] flex flex-col overflow-hidden">
                   <div className="px-3 py-1.5 bg-[#F5F9FF] border-b border-[#006EFF]/30 flex items-center justify-between gap-2 text-[12px] text-[#006EFF] shrink-0">
                     <span className="font-mono-badge px-1.5 py-0.5 bg-[#006EFF] text-white">
                       PDF RECEIPT
                     </span>
-                    <span className="truncate flex-1">{photo.name}</span>
+                    <span className="truncate flex-1">{photo?.name}</span>
                     <a
-                      href={photo.objectUrl}
+                      href={effectivePreviewUrl}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="shoebox-link text-[12px] shrink-0"
@@ -440,16 +483,21 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                     </a>
                   </div>
                   <iframe
-                    src={photo.objectUrl}
+                    src={effectivePreviewUrl}
                     title={`Receipt PDF ${row.photo_index}`}
                     className="w-full flex-1 border-0 bg-white"
                   />
                 </div>
               ) : (
                 <img
-                  src={photo.objectUrl}
+                  src={effectivePreviewUrl}
                   alt={`Receipt photo ${row.photo_index}`}
                   referrerPolicy="no-referrer"
+                  onError={() => {
+                    if (!imageLoadFailed) {
+                      setImageLoadFailed(true);
+                    }
+                  }}
                   className="block max-h-[32vh] lg:max-h-[38vh] w-auto max-w-full object-contain select-none pointer-events-none"
                 />
               )}

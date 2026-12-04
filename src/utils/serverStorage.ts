@@ -4,7 +4,7 @@ import type {
   UploadedPhoto,
   WorkspaceSourceMeta,
 } from "../types";
-import { authorizedFetch } from "./authSession";
+import { authorizedFetch, getAuthUsername, setAuthSession } from "./authSession";
 import type { FreeGeminiModel, TokenMeterState } from "./tokenMeter";
 
 export interface PersistedPhotoMeta {
@@ -36,20 +36,24 @@ export interface PersistedAppStateResponse {
   tokenMeter: TokenMeterState | null;
 }
 
-export async function fetchAuthStatus(): Promise<{
+export interface AuthStatusResponse {
   configured: boolean;
   envManaged: boolean;
   defaultUsername: string;
-}> {
-  const res = await fetch("/api/auth/status");
+  authenticated: boolean;
+  username: string | null;
+  expiresAt: number | null;
+}
+
+export async function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  const res = await fetch("/api/auth/status", {
+    credentials: "include",
+    headers: { "X-Requested-With": "SnapTax" },
+  });
   if (!res.ok) {
     throw new Error("Could not check server authentication status.");
   }
-  return (await res.json()) as {
-    configured: boolean;
-    envManaged: boolean;
-    defaultUsername: string;
-  };
+  return (await res.json()) as AuthStatusResponse;
 }
 
 export async function setupAdminAccount(
@@ -58,7 +62,11 @@ export async function setupAdminAccount(
 ): Promise<{ token: string; username: string }> {
   const res = await fetch("/api/auth/setup", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "SnapTax",
+    },
     body: JSON.stringify({ username, password }),
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -78,7 +86,11 @@ export async function loginAdminAccount(
 ): Promise<{ token: string; username: string }> {
   const res = await fetch("/api/auth/login", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "SnapTax",
+    },
     body: JSON.stringify({ username, password }),
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -90,6 +102,22 @@ export async function loginAdminAccount(
     throw new Error(data.error || "Invalid username or password.");
   }
   return { token: data.token, username: data.username };
+}
+
+export async function pingServerSession(): Promise<boolean> {
+  try {
+    const res = await authorizedFetch("/api/auth/ping", { method: "POST" });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => ({}))) as {
+      token?: string;
+    };
+    if (data.token) {
+      setAuthSession(data.token, getAuthUsername(), true);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function logoutServerSession(): Promise<void> {
@@ -221,23 +249,27 @@ export async function loadHydratedStateFromServer(): Promise<{
     while (nextIdx < photoMetas.length) {
       const idx = nextIdx++;
       const meta = photoMetas[idx];
-      let objectUrl = "";
+      const fileUrl = meta.storedFileName
+        ? `/api/storage/files/${encodeURIComponent(meta.id)}`
+        : "";
+      let objectUrl = fileUrl;
       let file = new File([], meta.name, {
         type: meta.mimeType || "image/jpeg",
       });
 
-      try {
-        const fileRes = await authorizedFetch(
-          `/api/storage/files/${encodeURIComponent(meta.id)}`
-        );
-        if (fileRes.ok) {
-          const blob = await fileRes.blob();
-          const mime = meta.mimeType || blob.type || "image/jpeg";
-          file = new File([blob], meta.name, { type: mime });
-          objectUrl = URL.createObjectURL(file);
+      // Only eagerly download raw binary blob if the photo is not done yet (e.g., pending retry)
+      if (meta.storedFileName && meta.status !== "done") {
+        try {
+          const fileRes = await authorizedFetch(fileUrl);
+          if (fileRes.ok) {
+            const blob = await fileRes.blob();
+            const mime = meta.mimeType || blob.type || "image/jpeg";
+            file = new File([blob], meta.name, { type: mime });
+            objectUrl = URL.createObjectURL(file);
+          }
+        } catch {
+          // keep fileUrl fallback
         }
-      } catch {
-        // leave empty preview if file missing on disk
       }
 
       hydratedPhotos[idx] = {

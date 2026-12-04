@@ -5,6 +5,7 @@ import { formatCurrencyAmount } from "../utils/engine";
 interface SaaSOverviewProps {
   photos: UploadedPhoto[];
   computedRows: ComputedRow[];
+  allComputedRows?: ComputedRow[];
   allRowsCount: number;
   reconciliation: ReconciliationResult;
   selectedTaxYear: string;
@@ -23,6 +24,7 @@ interface SaaSOverviewProps {
 export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   photos,
   computedRows,
+  allComputedRows,
   allRowsCount,
   reconciliation,
   selectedTaxYear,
@@ -221,130 +223,136 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
               </span>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-[380px] overflow-y-auto pr-1">
-              {photos.map((photo) => {
-                const matchedRows = computedRows.filter(
-                  (r) => r.photo_index === photo.globalIndex
-                );
-                const photoTotal = matchedRows.reduce(
-                  (acc, r) => acc + (r.code_calculated_total || 0),
-                  0
-                );
-                const isPdf =
-                  photo.mimeType === "application/pdf" ||
-                  photo.name.toLowerCase().endsWith(".pdf");
-                const firstMethod = matchedRows[0]?.parse_method;
+            <div className="max-h-[420px] overflow-y-auto pr-1">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {photos.map((photo) => {
+                  const rowPool = allComputedRows ?? computedRows;
+                  const matchedRows = rowPool.filter(
+                    (r) =>
+                      (r.source_photo_id && r.source_photo_id === photo.id) ||
+                      r.photo_index === photo.globalIndex
+                  );
+                  const photoTotal = matchedRows.reduce(
+                    (acc, r) => acc + (r.code_calculated_total || 0),
+                    0
+                  );
+                  const isPdf =
+                    photo.mimeType === "application/pdf" ||
+                    photo.name.toLowerCase().endsWith(".pdf");
+                  const firstMethod = matchedRows[0]?.parse_method;
 
-                return (
-                  <div
-                    key={photo.id}
-                    onClick={() => {
-                      if (matchedRows[0]) {
-                        onSelectReceipt(matchedRows[0].row);
-                      } else {
-                        onSelectTab("receipts");
-                      }
-                    }}
-                    className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col"
-                  >
-                    <div className="w-full h-28 bg-black/5 relative overflow-hidden flex items-center justify-center">
-                      {isPdf ? (
-                        <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
-                          <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
-                            PDF
+                  return (
+                    <div
+                      key={photo.id}
+                      onClick={() => {
+                        if (matchedRows[0]) {
+                          onSelectReceipt(matchedRows[0].row);
+                        } else {
+                          onSelectTab("receipts");
+                        }
+                      }}
+                      className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col min-h-[172px]"
+                    >
+                      <div className="w-full h-28 shrink-0 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                        {isPdf ? (
+                          <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
+                            <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
+                              PDF
+                            </span>
+                            <span className="text-[11px] mt-1.5 truncate max-w-full">
+                              {photo.displayName}
+                            </span>
+                          </div>
+                        ) : photo.objectUrl ? (
+                          <img
+                            src={photo.objectUrl}
+                            alt={photo.displayName}
+                            loading="lazy"
+                            className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
+                          />
+                        ) : (
+                          <span className="text-[12px] text-[#006EFF]/60">
+                            Receipt #{photo.globalIndex}
                           </span>
-                          <span className="text-[11px] mt-1.5 truncate max-w-full">
-                            {photo.displayName}
+                        )}
+                        <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
+                          #{photo.globalIndex}
+                        </span>
+                        {firstMethod && (
+                          <span
+                            className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
+                              firstMethod === "ai_fallback"
+                                ? "bg-blue-600 text-white"
+                                : "bg-emerald-600 text-white"
+                            }`}
+                          >
+                            {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
                           </span>
-                        </div>
-                      ) : photo.objectUrl ? (
-                        <img
-                          src={photo.objectUrl}
-                          alt={photo.displayName}
-                          className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
-                        />
-                      ) : (
-                        <span className="text-[12px] text-[#006EFF]/60">
-                          Receipt #{photo.globalIndex}
-                        </span>
-                      )}
-                      <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
-                        #{photo.globalIndex}
-                      </span>
-                      {firstMethod && (
-                        <span
-                          className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
-                            firstMethod === "ai_fallback"
-                              ? "bg-blue-600 text-white"
-                              : "bg-emerald-600 text-white"
-                          }`}
-                        >
-                          {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
-                        </span>
-                      )}
-                    </div>
-                    <div className="p-2.5 flex flex-col justify-between flex-1">
-                      <div className="flex items-start justify-between gap-1.5">
-                        <span className="text-[12px] font-medium text-[#006EFF] truncate block">
-                          {matchedRows[0]?.merchant || photo.displayName}
-                        </span>
-                        {onDeletePhoto &&
-                          (confirmDeletePhotoId === photo.id ? (
-                            <div
-                              className="flex items-center gap-1 shrink-0"
-                              onClick={(e) => e.stopPropagation()}
-                            >
+                        )}
+                      </div>
+                      <div className="p-2.5 flex flex-col justify-between flex-1">
+                        <div className="flex items-start justify-between gap-1.5">
+                          <span className="text-[12px] font-medium text-[#006EFF] truncate block">
+                            {matchedRows[0]?.merchant || photo.displayName}
+                          </span>
+                          {onDeletePhoto &&
+                            (confirmDeletePhotoId === photo.id ? (
+                              <div
+                                className="flex items-center gap-1 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeletePhoto(photo.id);
+                                    setConfirmDeletePhotoId(null);
+                                  }}
+                                  className="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded font-medium hover:bg-red-700 cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeletePhotoId(null)}
+                                  className="text-[10px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
+                                >
+                                  No
+                                </button>
+                              </div>
+                            ) : (
                               <button
                                 type="button"
-                                onClick={() => {
-                                  onDeletePhoto(photo.id);
-                                  setConfirmDeletePhotoId(null);
+                                title="Delete receipt"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeletePhotoId(photo.id);
                                 }}
-                                className="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded font-medium hover:bg-red-700 cursor-pointer"
+                                className="text-[11px] text-red-600/80 hover:text-red-700 font-medium shrink-0 cursor-pointer px-1"
                               >
                                 Delete
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeletePhotoId(null)}
-                                className="text-[10px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
-                              >
-                                No
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              title="Delete receipt"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setConfirmDeletePhotoId(photo.id);
-                              }}
-                              className="text-[11px] text-red-600/80 hover:text-red-700 font-medium shrink-0 cursor-pointer px-1"
-                            >
-                              Delete
-                            </button>
-                          ))}
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-[#006EFF]/75 mt-1 tabular-nums">
-                        <span>
-                          {photo.status === "reading"
-                            ? "Parsing…"
-                            : `${matchedRows.length} ${
-                                matchedRows.length === 1 ? "item" : "items"
-                              }`}
-                        </span>
-                        <span className="font-medium text-[#006EFF]">
-                          {formatCurrencyAmount(
-                            photoTotal,
-                            reconciliation.mainCurrency
-                          )}
-                        </span>
+                            ))}
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-[#006EFF]/75 mt-1 tabular-nums">
+                          <span>
+                            {photo.status === "reading"
+                              ? "Parsing…"
+                              : `${matchedRows.length} ${
+                                  matchedRows.length === 1 ? "item" : "items"
+                                }`}
+                          </span>
+                          <span className="font-medium text-[#006EFF]">
+                            {formatCurrencyAmount(
+                              photoTotal,
+                              reconciliation.mainCurrency
+                            )}
+                          </span>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

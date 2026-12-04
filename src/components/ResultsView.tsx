@@ -46,6 +46,7 @@ interface ResultsViewProps {
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
   onDeleteRow?: (rowId: string) => void;
+  onDeleteRows?: (rowIds: string[]) => void;
   onDeletePhoto?: (photoId: string) => void;
   onChangeCostCenter?: (rowId: string, newCostCenter: string) => void;
   onAddFiles?: (files: FileList | File[]) => void;
@@ -87,6 +88,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onSwitchToLocalAndRetry,
   onUpdateRow,
   onDeleteRow,
+  onDeleteRows,
   onDeletePhoto,
   onAddFiles,
   onNewPile,
@@ -103,6 +105,11 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const [isScheduleCModalOpen, setIsScheduleCModalOpen] = useState(false);
   const [selectedRowNumber, setSelectedRowNumber] = useState<number | null>(null);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
+  const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
+  const [showDuplicatesOnly, setShowDuplicatesOnly] = useState<boolean>(false);
+  const [confirmBulkAction, setConfirmBulkAction] = useState<
+    "flagged" | "selected" | null
+  >(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const isReading = readingPhase !== "idle";
@@ -116,6 +123,67 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     });
   }, [computedRows, selectedTaxYear]);
 
+  // Identify flagged duplicates AND rows sharing the same date & total (helps catch OCR-garbled duplicates)
+  const flaggedDuplicateIds = useMemo(
+    () =>
+      filteredRows
+        .filter((r) => Boolean(r.duplicate_of))
+        .map((r) => r.id),
+    [filteredRows]
+  );
+
+  const potentialDuplicateIdSet = useMemo(() => {
+    const ids = new Set<string>(flaggedDuplicateIds);
+    const byDateTotal = new Map<string, ComputedRow[]>();
+    for (const r of filteredRows) {
+      if (!r.date || r.code_calculated_total <= 0) continue;
+      const key = `${r.date.trim()}__${r.code_calculated_total.toFixed(2)}__${r.effective_currency}`;
+      const list = byDateTotal.get(key) || [];
+      list.push(r);
+      byDateTotal.set(key, list);
+    }
+    for (const group of byDateTotal.values()) {
+      if (group.length > 1) {
+        for (const item of group) {
+          ids.add(item.id);
+        }
+      }
+    }
+    return ids;
+  }, [filteredRows, flaggedDuplicateIds]);
+
+  const displayedReceiptRows = useMemo(() => {
+    if (!showDuplicatesOnly) return filteredRows;
+    return filteredRows.filter((r) => potentialDuplicateIdSet.has(r.id));
+  }, [filteredRows, showDuplicatesOnly, potentialDuplicateIdSet]);
+
+  const validSelectedIdSet = useMemo(() => {
+    const validIds = new Set(filteredRows.map((r) => r.id));
+    return new Set(selectedRowIds.filter((id) => validIds.has(id)));
+  }, [filteredRows, selectedRowIds]);
+
+  const allDisplayedSelected =
+    displayedReceiptRows.length > 0 &&
+    displayedReceiptRows.every((r) => validSelectedIdSet.has(r.id));
+
+  const executeBulkDelete = (targetIds: string[]) => {
+    if (targetIds.length === 0) return;
+    if (onDeleteRows) {
+      onDeleteRows(targetIds);
+    } else if (onDeleteRow) {
+      targetIds.forEach((id) => onDeleteRow(id));
+    }
+    const targetSet = new Set(targetIds);
+    setSelectedRowIds((prev) => prev.filter((id) => !targetSet.has(id)));
+    if (selectedRow && targetSet.has(selectedRow.id)) {
+      setSelectedRowNumber(null);
+    }
+    if (confirmDeleteRowId && targetSet.has(confirmDeleteRowId)) {
+      setConfirmDeleteRowId(null);
+    }
+    setConfirmBulkAction(null);
+  };
+
   const selectedRow = useMemo(
     () =>
       selectedRowNumber !== null
@@ -127,7 +195,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const selectedRowPhoto = useMemo(
     () =>
       selectedRow
-        ? photos.find((p) => p.globalIndex === selectedRow.photo_index)
+        ? photos.find(
+            (p) =>
+              (selectedRow.source_photo_id &&
+                p.id === selectedRow.source_photo_id) ||
+              p.globalIndex === selectedRow.photo_index
+          )
         : undefined,
     [photos, selectedRow]
   );
@@ -384,7 +457,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       </aside>
 
       {/* Main SaaS Content Area */}
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white relative">
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white text-[#006EFF] relative">
         {isDraggingOver && (
           <div className="absolute inset-0 z-40 bg-[#006EFF]/15 border-4 border-dashed border-[#006EFF] flex items-center justify-center pointer-events-none">
             <div className="bg-white text-[#006EFF] px-6 py-4 rounded-[14px] shadow-xl text-[18px] font-medium">
@@ -486,6 +559,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             <SaaSOverview
               photos={photos}
               computedRows={filteredRows}
+              allComputedRows={computedRows}
               allRowsCount={computedRows.length}
               reconciliation={reconciliation}
               selectedTaxYear={selectedTaxYear}
@@ -520,41 +594,167 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     )
                   </h2>
                   <p className="m-0 text-[13px] text-[#006EFF]/70 mt-0.5">
-                    Click any row to view the original receipt image or edit details.
+                    Click any row to open the original receipt picture, edit details, or recategorize it.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => addFilesInputRef.current?.click()}
-                  className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer"
-                >
-                  + Upload More Receipts
-                </button>
-              </div>
 
-              {filteredRows.length === 0 ? (
-                <div className="p-12 text-center text-[#006EFF]/70 space-y-3">
-                  <p className="m-0 text-[15px]">
-                    No receipts found for{" "}
-                    {selectedTaxYear === "all"
-                      ? "any year yet"
-                      : `Tax Year ${selectedTaxYear}`}
-                    .
-                  </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {potentialDuplicateIdSet.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDuplicatesOnly((v) => !v);
+                        setConfirmBulkAction(null);
+                      }}
+                      className={`px-3 py-2 rounded-[8px] text-[13px] font-medium border transition cursor-pointer ${
+                        showDuplicatesOnly
+                          ? "bg-amber-100 border-amber-400 text-amber-900"
+                          : "bg-[#F2F7FF] border-[#006EFF]/25 text-[#006EFF] hover:bg-[#E5F0FF]"
+                      }`}
+                    >
+                      {showDuplicatesOnly
+                        ? "Show All Receipts"
+                        : `Duplicates & Matches (${potentialDuplicateIdSet.size})`}
+                    </button>
+                  )}
+
+                  {(onDeleteRows || onDeleteRow) &&
+                    flaggedDuplicateIds.length > 0 &&
+                    (confirmBulkAction === "flagged" ? (
+                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-[8px]">
+                        <button
+                          type="button"
+                          onClick={() => executeBulkDelete(flaggedDuplicateIds)}
+                          className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
+                        >
+                          Confirm Delete {flaggedDuplicateIds.length} Duplicates
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkAction(null)}
+                          className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkAction("flagged")}
+                        className="bg-amber-50 border border-amber-300 text-amber-900 px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
+                      >
+                        Delete Flagged Duplicates ({flaggedDuplicateIds.length})
+                      </button>
+                    ))}
+
+                  {(onDeleteRows || onDeleteRow) &&
+                    validSelectedIdSet.size > 0 &&
+                    (confirmBulkAction === "selected" ? (
+                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-[8px]">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            executeBulkDelete(Array.from(validSelectedIdSet))
+                          }
+                          className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
+                        >
+                          Confirm Delete {validSelectedIdSet.size} Selected
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkAction(null)}
+                          className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkAction("selected")}
+                          className="bg-red-600 text-white px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer"
+                        >
+                          Delete Selected ({validSelectedIdSet.size})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedRowIds([])}
+                          className="text-[12.5px] text-[#006EFF]/75 hover:text-[#006EFF] px-2 py-2 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    ))}
+
                   <button
                     type="button"
                     onClick={() => addFilesInputRef.current?.click()}
-                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
+                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer"
                   >
-                    Upload Receipts or PDFs
+                    + Upload More Receipts
                   </button>
+                </div>
+              </div>
+
+              {displayedReceiptRows.length === 0 ? (
+                <div className="p-12 text-center text-[#006EFF]/70 space-y-3">
+                  <p className="m-0 text-[15px]">
+                    {showDuplicatesOnly
+                      ? "No duplicate or matching-amount receipts found."
+                      : `No receipts found for ${
+                          selectedTaxYear === "all"
+                            ? "any year yet"
+                            : `Tax Year ${selectedTaxYear}`
+                        }.`}
+                  </p>
+                  {showDuplicatesOnly ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowDuplicatesOnly(false)}
+                      className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
+                    >
+                      Show All Receipts
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => addFilesInputRef.current?.click()}
+                      className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
+                    >
+                      Upload Receipts or PDFs
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-[13.5px]">
                     <thead>
                       <tr className="bg-[#F2F7FF] text-[#006EFF] border-b border-[#006EFF]/15">
-                        <th className="py-3 px-4 font-medium">#</th>
+                        <th className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all visible receipts"
+                            checked={allDisplayedSelected}
+                            onChange={(e) => {
+                              const visibleIds = displayedReceiptRows.map(
+                                (r) => r.id
+                              );
+                              if (e.target.checked) {
+                                setSelectedRowIds((prev) =>
+                                  Array.from(new Set([...prev, ...visibleIds]))
+                                );
+                              } else {
+                                const visibleSet = new Set(visibleIds);
+                                setSelectedRowIds((prev) =>
+                                  prev.filter((id) => !visibleSet.has(id))
+                                );
+                              }
+                            }}
+                            className="w-4 h-4 accent-[#006EFF] cursor-pointer align-middle"
+                          />
+                        </th>
+                        <th className="py-3 px-3 font-medium">#</th>
                         <th className="py-3 px-4 font-medium">Date</th>
                         <th className="py-3 px-4 font-medium">Merchant</th>
                         <th className="py-3 px-4 font-medium">Category</th>
@@ -564,110 +764,151 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#006EFF]/10">
-                      {filteredRows.map((row) => (
-                        <tr
-                          key={row.id}
-                          className={`hover:bg-[#F2F7FF]/60 transition ${
-                            row.excluded ? "opacity-50 line-through" : ""
-                          }`}
-                        >
-                          <td className="py-3 px-4 font-mono text-[#006EFF]/80">
-                            {row.row}
-                          </td>
-                          <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]">
-                            {formatDisplayDate(row.date)}
-                          </td>
-                          <td className="py-3 px-4 font-medium text-[#006EFF]">
-                            <div>{row.merchant || "Needs review"}</div>
-                            {row.primary_flag_label && (
-                              <span className="text-[11.5px] text-amber-700 font-normal">
-                                {row.primary_flag_label}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4">
-                            <select
-                              value={row.category}
-                              onChange={(e) =>
-                                onUpdateRow(row.row, (prev) => ({
-                                  ...prev,
-                                  category: e.target.value as ReceiptCategory,
-                                }))
-                              }
-                              className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[13px] outline-none"
+                      {displayedReceiptRows.map((row) => {
+                        const isChecked = validSelectedIdSet.has(row.id);
+                        const isSameAmountMatch =
+                          !row.duplicate_of && potentialDuplicateIdSet.has(row.id);
+
+                        return (
+                          <tr
+                            key={row.id}
+                            onClick={() => setSelectedRowNumber(row.row)}
+                            className={`hover:bg-[#F2F7FF]/70 transition cursor-pointer ${
+                              isChecked ? "bg-[#E5F0FF]/55" : ""
+                            } ${row.excluded ? "opacity-50 line-through" : ""}`}
+                          >
+                            <td
+                              className="py-3 pl-4 pr-2"
+                              onClick={(e) => e.stopPropagation()}
                             >
-                              {CATEGORIES.map((c) => (
-                                <option key={c} value={c}>
-                                  {c}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="py-3 px-4">
-                            <span
-                              className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
-                                row.parse_method === "ai_fallback"
-                                  ? "bg-blue-100 text-[#006EFF]"
-                                  : "bg-emerald-50 text-emerald-800 border border-emerald-200"
-                              }`}
+                              <input
+                                type="checkbox"
+                                aria-label={`Select receipt #${row.row}`}
+                                checked={isChecked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedRowIds((prev) =>
+                                      prev.includes(row.id)
+                                        ? prev
+                                        : [...prev, row.id]
+                                    );
+                                  } else {
+                                    setSelectedRowIds((prev) =>
+                                      prev.filter((id) => id !== row.id)
+                                    );
+                                  }
+                                }}
+                                className="w-4 h-4 accent-[#006EFF] cursor-pointer align-middle"
+                              />
+                            </td>
+                            <td className="py-3 px-3 font-mono text-[#006EFF]/80">
+                              {row.row}
+                            </td>
+                            <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]">
+                              {formatDisplayDate(row.date)}
+                            </td>
+                            <td className="py-3 px-4 font-medium text-[#006EFF]">
+                              <div>{row.merchant || "Needs review"}</div>
+                              {row.primary_flag_label ? (
+                                <span className="text-[11.5px] text-amber-700 font-normal block">
+                                  {row.primary_flag_label}
+                                </span>
+                              ) : isSameAmountMatch ? (
+                                <span className="text-[11.5px] text-amber-700 font-normal block">
+                                  same date &amp; total match
+                                </span>
+                              ) : null}
+                            </td>
+                            <td
+                              className="py-3 px-4"
+                              onClick={(e) => e.stopPropagation()}
                             >
-                              {getParseMethodLabel(row.parse_method)}
-                            </span>
-                          </td>
-                          <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]">
-                            {formatCurrencyAmount(
-                              row.converted_main_total !== null
-                                ? row.converted_main_total
-                                : row.code_calculated_total,
-                              reconciliation.mainCurrency
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center justify-end gap-3">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedRowNumber(row.row)}
-                                className="shoebox-link text-[13px] text-[#006EFF] font-medium cursor-pointer"
+                              <select
+                                value={row.category}
+                                onChange={(e) =>
+                                  onUpdateRow(row.row, (prev) => ({
+                                    ...prev,
+                                    category: e.target.value as ReceiptCategory,
+                                  }))
+                                }
+                                className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[13px] outline-none cursor-pointer"
                               >
-                                Inspect / Edit
-                              </button>
-                              {onDeleteRow &&
-                                (confirmDeleteRowId === row.id ? (
-                                  <span className="inline-flex items-center gap-1.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        onDeleteRow(row.id);
-                                        setConfirmDeleteRowId(null);
-                                        if (selectedRowNumber === row.row) {
-                                          setSelectedRowNumber(null);
-                                        }
-                                      }}
-                                      className="bg-red-600 text-white px-2 py-0.5 rounded text-[12px] font-medium hover:bg-red-700 cursor-pointer"
-                                    >
-                                      Confirm Delete
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmDeleteRowId(null)}
-                                      className="text-[12px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
-                                    >
-                                      Cancel
-                                    </button>
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    onClick={() => setConfirmDeleteRowId(row.id)}
-                                    className="text-[13px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
-                                  >
-                                    Delete
-                                  </button>
+                                {CATEGORIES.map((c) => (
+                                  <option key={c} value={c}>
+                                    {c}
+                                  </option>
                                 ))}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                              </select>
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
+                                  row.parse_method === "ai_fallback"
+                                    ? "bg-blue-100 text-[#006EFF]"
+                                    : "bg-emerald-50 text-emerald-800 border border-emerald-200"
+                                }`}
+                              >
+                                {getParseMethodLabel(row.parse_method)}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]">
+                              {formatCurrencyAmount(
+                                row.converted_main_total !== null
+                                  ? row.converted_main_total
+                                  : row.code_calculated_total,
+                                reconciliation.mainCurrency
+                              )}
+                            </td>
+                            <td
+                              className="py-3 px-4 text-right whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="inline-flex items-center justify-end gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedRowNumber(row.row)}
+                                  className="text-[13px] text-[#006EFF] hover:underline font-medium cursor-pointer"
+                                >
+                                  View / Edit
+                                </button>
+                                {onDeleteRow &&
+                                  (confirmDeleteRowId === row.id ? (
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          onDeleteRow(row.id);
+                                          setConfirmDeleteRowId(null);
+                                          if (selectedRowNumber === row.row) {
+                                            setSelectedRowNumber(null);
+                                          }
+                                        }}
+                                        className="bg-red-600 text-white px-2 py-0.5 rounded text-[12px] font-medium hover:bg-red-700 cursor-pointer"
+                                      >
+                                        Confirm Delete
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeleteRowId(null)}
+                                        className="text-[12px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteRowId(row.id)}
+                                      className="text-[13px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                  ))}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -759,8 +1000,14 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
       {/* Receipt Inspection / Editing Proof Drawer */}
       {selectedRow && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end">
-          <div className="w-full max-w-3xl h-full shadow-2xl">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end"
+          onClick={() => setSelectedRowNumber(null)}
+        >
+          <div
+            className="w-full max-w-3xl h-full shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <ProofPanel
               row={selectedRow}
               allRowsInPhoto={selectedPhotoRows}

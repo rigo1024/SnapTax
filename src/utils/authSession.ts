@@ -1,13 +1,18 @@
-// Holds the server-issued Bearer session token strictly in JS memory
-// (never written to localStorage or sessionStorage).
+// Manages cookie-backed + in-memory session state (never written to localStorage or sessionStorage).
 
 let inMemoryAuthToken: string | null = null;
 let inMemoryUsername: string | null = null;
+let isAuthenticatedSession = false;
 let unauthorizedHandler: (() => void) | null = null;
 
-export function setAuthSession(token: string | null, username: string | null): void {
+export function setAuthSession(
+  token: string | null,
+  username: string | null,
+  authenticated = Boolean(token)
+): void {
   inMemoryAuthToken = token;
   inMemoryUsername = username;
+  isAuthenticatedSession = authenticated;
 }
 
 export function getAuthToken(): string | null {
@@ -19,10 +24,13 @@ export function getAuthUsername(): string | null {
 }
 
 export function getAuthHeaders(): Record<string, string> {
-  if (!inMemoryAuthToken) return {};
-  return {
-    Authorization: `Bearer ${inMemoryAuthToken}`,
+  const headers: Record<string, string> = {
+    "X-Requested-With": "SnapTax",
   };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
+  return headers;
 }
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
@@ -34,16 +42,21 @@ export async function authorizedFetch(
   init?: RequestInit
 ): Promise<Response> {
   const headers = new Headers(init?.headers || {});
+  if (!headers.has("X-Requested-With")) {
+    headers.set("X-Requested-With", "SnapTax");
+  }
   if (inMemoryAuthToken && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${inMemoryAuthToken}`);
   }
   const response = await fetch(input, {
     ...init,
+    credentials: init?.credentials ?? "include",
     headers,
   });
-  if (response.status === 401 && inMemoryAuthToken) {
+  if (response.status === 401 && isAuthenticatedSession) {
     inMemoryAuthToken = null;
     inMemoryUsername = null;
+    isAuthenticatedSession = false;
     unauthorizedHandler?.();
   }
   return response;

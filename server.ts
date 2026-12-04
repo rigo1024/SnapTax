@@ -219,8 +219,18 @@ function cleanupOrphanedFilesSync(activePhotos: PersistedPhotoMeta[]) {
 // Server-side Session & Password Authentication
 const SESSION_SECRET =
   process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const revokedTokens = new Map<string, number>();
+const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes inactivity timeout
+const SESSION_SLIDE_INTERVAL_MS = 60 * 1000;
+const SESSION_COOKIE_NAME = "snaptax_session";
+const revokedSessions = new Map<string, number>();
+
+function pruneRevokedSessions(now: number) {
+  for (const [sid, expiry] of revokedSessions.entries()) {
+    if (expiry <= now) {
+      revokedSessions.delete(sid);
+    }
+  }
+}
 
 function timingSafeStringEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
@@ -280,12 +290,21 @@ function getAuthStatus(): {
   };
 }
 
-function issueSessionToken(username: string): string {
+interface VerifiedSession {
+  username: string;
+  sid: string;
+  iat: number;
+  exp: number;
+}
+
+function issueSessionToken(username: string, existingSid?: string): string {
+  const now = Date.now();
   const payload = Buffer.from(
     JSON.stringify({
       sub: username,
-      jti: crypto.randomBytes(12).toString("hex"),
-      exp: Date.now() + SESSION_TTL_MS,
+      sid: existingSid || crypto.randomBytes(16).toString("hex"),
+      iat: now,
+      exp: now + SESSION_TTL_MS,
     }),
     "utf8"
   ).toString("base64url");
@@ -296,9 +315,7 @@ function issueSessionToken(username: string): string {
   return `${payload}.${sig}`;
 }
 
-function verifySessionToken(
-  token: string
-): { username: string; exp: number } | null {
+function verifySessionToken(token: string): VerifiedSession | null {
   if (!token || typeof token !== "string") return null;
   const parts = token.split(".");
   if (parts.length !== 2) return null;
@@ -312,27 +329,126 @@ function verifySessionToken(
   if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
 
   const now = Date.now();
-  const revokedExpiry = revokedTokens.get(token);
-  if (revokedExpiry !== undefined) {
-    if (revokedExpiry > now) return null;
-    revokedTokens.delete(token);
-  }
+  pruneRevokedSessions(now);
 
   try {
     const parsed = JSON.parse(
       Buffer.from(payloadB64, "base64url").toString("utf8")
-    ) as { sub?: unknown; exp?: unknown };
+    ) as { sub?: unknown; sid?: unknown; iat?: unknown; exp?: unknown };
     if (
       typeof parsed.sub !== "string" ||
+      typeof parsed.sid !== "string" ||
+      typeof parsed.iat !== "number" ||
       typeof parsed.exp !== "number" ||
       parsed.exp <= now
     ) {
       return null;
     }
-    return { username: parsed.sub, exp: parsed.exp };
+    const revokedExpiry = revokedSessions.get(parsed.sid);
+    if (revokedExpiry !== undefined && revokedExpiry > now) {
+      return null;
+    }
+    return {
+      username: parsed.sub,
+      sid: parsed.sid,
+      iat: parsed.iat,
+      exp: parsed.exp,
+    };
   } catch {
     return null;
   }
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function setSessionCookie(res: Response, token: string) {
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  res.append(
+    "Set-Cookie",
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(
+      token
+    )}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAgeSec}`
+  );
+}
+
+function clearSessionCookie(res: Response) {
+  res.append(
+    "Set-Cookie",
+    `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0`
+  );
+}
+
+function getExpectedRequestHost(req: Request): string {
+  const forwardedHost = req.get("x-forwarded-host");
+  const rawHost = (forwardedHost || req.get("host") || "").split(",")[0].trim();
+  return rawHost.toLowerCase();
+}
+
+function verifyCsrfForCookieMutation(req: Request): boolean {
+  const originHeader = req.get("origin");
+  const expectedHost = getExpectedRequestHost(req);
+  let originMatchesHost = false;
+
+  if (originHeader) {
+    try {
+      const originUrl = new URL(originHeader);
+      if (expectedHost && originUrl.host.toLowerCase() === expectedHost) {
+        originMatchesHost = true;
+      } else {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  const customHeader = (req.get("x-requested-with") || "").trim().toLowerCase();
+  return customHeader === "snaptax" || originMatchesHost;
+}
+
+function extractRequestSession(req: Request): {
+  verified: VerifiedSession | null;
+  hasCookie: boolean;
+  usedCookie: boolean;
+} {
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME] || "";
+  const cookieVerified = cookieToken ? verifySessionToken(cookieToken) : null;
+
+  const authHeader = req.headers.authorization || "";
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
+  const bearerToken = match?.[1]?.trim() || "";
+  const bearerVerified = bearerToken ? verifySessionToken(bearerToken) : null;
+
+  if (cookieVerified && bearerVerified) {
+    return cookieVerified.exp >= bearerVerified.exp
+      ? { verified: cookieVerified, hasCookie: Boolean(cookieToken), usedCookie: true }
+      : { verified: bearerVerified, hasCookie: Boolean(cookieToken), usedCookie: false };
+  }
+  if (cookieVerified) {
+    return { verified: cookieVerified, hasCookie: Boolean(cookieToken), usedCookie: true };
+  }
+  if (bearerVerified) {
+    return { verified: bearerVerified, hasCookie: Boolean(cookieToken), usedCookie: false };
+  }
+  return { verified: null, hasCookie: Boolean(cookieToken), usedCookie: false };
 }
 
 const loginAttemptsByIp = new Map<
@@ -365,7 +481,8 @@ function clearLoginAttempts(ip: string) {
 
 interface AuthenticatedRequest extends Request {
   authUser?: string;
-  authToken?: string;
+  authSid?: string;
+  authSession?: VerifiedSession;
 }
 
 function requireAuth(
@@ -373,16 +490,35 @@ function requireAuth(
   res: Response,
   next: NextFunction
 ) {
-  const authHeader = req.headers.authorization || "";
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
-  const token = match?.[1]?.trim() || "";
-  const verified = verifySessionToken(token);
+  const { verified, hasCookie, usedCookie } = extractRequestSession(req);
   if (!verified) {
+    if (hasCookie) {
+      clearSessionCookie(res);
+    }
     res.status(401).json({ error: "Authentication required. Please sign in." });
     return;
   }
+
+  const isMutation =
+    req.method === "POST" ||
+    req.method === "PUT" ||
+    req.method === "PATCH" ||
+    req.method === "DELETE";
+
+  if (usedCookie && isMutation && !verifyCsrfForCookieMutation(req)) {
+    res.status(403).json({ error: "Cross-site request blocked." });
+    return;
+  }
+
+  // Sliding 30-minute inactivity window: refresh cookie when > 60s has elapsed
+  if (Date.now() - verified.iat >= SESSION_SLIDE_INTERVAL_MS) {
+    const refreshed = issueSessionToken(verified.username, verified.sid);
+    setSessionCookie(res, refreshed);
+  }
+
   req.authUser = verified.username;
-  req.authToken = token;
+  req.authSid = verified.sid;
+  req.authSession = verified;
   next();
 }
 
@@ -879,11 +1015,39 @@ async function startServer() {
   });
 
   // --- Server-Side Authentication Routes ---
-  app.get("/api/auth/status", (_req, res) => {
-    res.json(getAuthStatus());
+  app.get("/api/auth/status", (req, res) => {
+    const status = getAuthStatus();
+    const { verified, hasCookie } = extractRequestSession(req);
+    if (verified) {
+      if (Date.now() - verified.iat >= SESSION_SLIDE_INTERVAL_MS) {
+        const refreshed = issueSessionToken(verified.username, verified.sid);
+        setSessionCookie(res, refreshed);
+      }
+      res.json({
+        ...status,
+        authenticated: true,
+        username: verified.username,
+        expiresAt: verified.exp,
+      });
+      return;
+    }
+    if (hasCookie) {
+      clearSessionCookie(res);
+    }
+    res.json({
+      ...status,
+      authenticated: false,
+      username: null,
+      expiresAt: null,
+    });
   });
 
   app.post("/api/auth/setup", async (req, res) => {
+    if (!verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: "Cross-site request blocked." });
+      return;
+    }
+
     const ip = req.ip || "unknown";
     if (!checkLoginRateLimit(ip)) {
       res
@@ -936,13 +1100,23 @@ async function startServer() {
 
     clearLoginAttempts(ip);
     const token = issueSessionToken(result.username);
+    setSessionCookie(res, token);
     logEvent("Admin account claimed on server storage", {
       username: result.username,
     });
-    res.json({ token, username: result.username });
+    res.json({
+      token,
+      username: result.username,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    });
   });
 
   app.post("/api/auth/login", (req, res) => {
+    if (!verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: "Cross-site request blocked." });
+      return;
+    }
+
     const ip = req.ip || "unknown";
     if (!checkLoginRateLimit(ip)) {
       res
@@ -973,7 +1147,12 @@ async function startServer() {
       }
       clearLoginAttempts(ip);
       const token = issueSessionToken(envUsername);
-      res.json({ token, username: envUsername });
+      setSessionCookie(res, token);
+      res.json({
+        token,
+        username: envUsername,
+        expiresAt: Date.now() + SESSION_TTL_MS,
+      });
       return;
     }
 
@@ -998,13 +1177,34 @@ async function startServer() {
 
     clearLoginAttempts(ip);
     const token = issueSessionToken(stored.username);
-    res.json({ token, username: stored.username });
+    setSessionCookie(res, token);
+    res.json({
+      token,
+      username: stored.username,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    });
   });
 
-  app.post("/api/auth/logout", requireAuth, (req: AuthenticatedRequest, res) => {
-    if (req.authToken) {
-      revokedTokens.set(req.authToken, Date.now() + SESSION_TTL_MS);
+  app.post("/api/auth/ping", requireAuth, (req: AuthenticatedRequest, res) => {
+    const refreshed = issueSessionToken(req.authUser!, req.authSid);
+    setSessionCookie(res, refreshed);
+    res.json({
+      ok: true,
+      token: refreshed,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    });
+  });
+
+  app.post("/api/auth/logout", (req: AuthenticatedRequest, res) => {
+    const { verified, usedCookie } = extractRequestSession(req);
+    if (usedCookie && !verifyCsrfForCookieMutation(req)) {
+      res.status(403).json({ error: "Cross-site request blocked." });
+      return;
     }
+    if (verified) {
+      revokedSessions.set(verified.sid, Date.now() + SESSION_TTL_MS);
+    }
+    clearSessionCookie(res);
     res.json({ ok: true });
   });
 
@@ -1148,7 +1348,14 @@ async function startServer() {
                   typeof p.mimeType === "string" && p.mimeType.trim()
                     ? p.mimeType.trim().toLowerCase()
                     : "image/jpeg";
-                const candidateStored = existingStoredNames.get(id);
+                let candidateStored = existingStoredNames.get(id);
+                if (!candidateStored) {
+                  const defaultName = `${id}${extensionForMime(mimeType)}`;
+                  const diskCandidate = resolveContainedFilePath(defaultName);
+                  if (diskCandidate && fs.existsSync(diskCandidate)) {
+                    candidateStored = defaultName;
+                  }
+                }
                 return {
                   id,
                   globalIndex:
@@ -1248,12 +1455,14 @@ async function startServer() {
 
     const state = await withStorageLock(() => readPersistedStateSync());
     const photo = state.photos.find((p) => p.id === photoId);
-    if (!photo || !photo.storedFileName) {
+    if (!photo) {
       res.status(404).json({ error: "Stored receipt file not found." });
       return;
     }
 
-    const filePath = resolveContainedFilePath(photo.storedFileName);
+    const storedName =
+      photo.storedFileName || `${photo.id}${extensionForMime(photo.mimeType)}`;
+    const filePath = resolveContainedFilePath(storedName);
     if (!filePath || !fs.existsSync(filePath)) {
       res.status(404).json({ error: "Stored receipt file missing on disk." });
       return;
@@ -1262,6 +1471,7 @@ async function startServer() {
     res.sendFile(filePath, {
       headers: {
         "Content-Type": photo.mimeType || "application/octet-stream",
+        "Content-Disposition": "inline",
         "Cache-Control": "private, max-age=3600",
       },
     });

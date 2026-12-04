@@ -33,6 +33,7 @@ import {
   loadHydratedStateFromServer,
   loginAdminAccount,
   logoutServerSession,
+  pingServerSession,
   saveStateToServerStorage,
   setupAdminAccount,
   uploadPhotoToServerStorage,
@@ -54,6 +55,9 @@ import {
 } from "./utils/workspaceLiveSync";
 
 const MAX_PARALLEL_BATCHES = 3;
+const UPLOAD_CONCURRENCY = 4;
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+const KEEP_ALIVE_PING_INTERVAL_MS = 4 * 60 * 1000; // 4 minutes
 
 function sanitizeRawReceipt(
   raw: RawReceiptFromModel,
@@ -180,6 +184,10 @@ export default function App() {
   const [loginPassword, setLoginPassword] = useState<string>("");
   const [confirmPassword, setConfirmPassword] = useState<string>("");
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginNotice, setLoginNotice] = useState<string | null>(null);
+
+  const lastActivityAtRef = useRef<number>(Date.now());
+  const lastPingAtRef = useRef<number>(Date.now());
 
   const screenRef = useRef<"landing" | "results">(screen);
   useEffect(() => {
@@ -318,43 +326,55 @@ export default function App() {
       setIsLoggedIn(false);
       setLoggedInUsername(null);
       setLoginPassword("");
-      setLoginError("Your session expired. Please sign in again.");
+      setLoginError(null);
+      setLoginNotice("Your session expired. Please sign in again.");
     });
     return () => setUnauthorizedHandler(null);
   }, [clearInMemoryReceiptState]);
 
   useEffect(() => {
     let active = true;
-    fetchAuthStatus()
-      .then((status) => {
+    (async () => {
+      try {
+        const status = await fetchAuthStatus();
         if (!active) return;
         setAuthConfigured(status.configured);
         setLoginUsername(status.defaultUsername || "admin");
-      })
-      .catch(() => {
+        if (status.authenticated && status.username) {
+          setAuthSession(null, status.username, true);
+          setLoggedInUsername(status.username);
+          setIsLoggedIn(true);
+          lastActivityAtRef.current = Date.now();
+          lastPingAtRef.current = Date.now();
+          await hydrateAppFromServer();
+        }
+      } catch {
         if (!active) return;
         setAuthConfigured(true);
-      })
-      .finally(() => {
+      } finally {
         if (active) setAuthLoading(false);
-      });
+      }
+    })();
     return () => {
       active = false;
     };
-  }, []);
+  }, [hydrateAppFromServer]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setLoginNotice(null);
     setAuthSubmitting(true);
     try {
       const { token, username } = await loginAdminAccount(
         loginUsername,
         loginPassword
       );
-      setAuthSession(token, username);
+      setAuthSession(token, username, true);
       setLoggedInUsername(username);
       setIsLoggedIn(true);
+      lastActivityAtRef.current = Date.now();
+      lastPingAtRef.current = Date.now();
       setLoginPassword("");
       await hydrateAppFromServer();
     } catch (err: unknown) {
@@ -369,6 +389,7 @@ export default function App() {
   const handleSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setLoginNotice(null);
     if (loginPassword.length < 8) {
       setLoginError("Password must be at least 8 characters long.");
       return;
@@ -384,9 +405,11 @@ export default function App() {
         loginPassword
       );
       setAuthConfigured(true);
-      setAuthSession(token, username);
+      setAuthSession(token, username, true);
       setLoggedInUsername(username);
       setIsLoggedIn(true);
+      lastActivityAtRef.current = Date.now();
+      lastPingAtRef.current = Date.now();
       setLoginPassword("");
       setConfirmPassword("");
       await hydrateAppFromServer();
@@ -399,16 +422,86 @@ export default function App() {
     }
   };
 
-  const handleLogout = useCallback(() => {
-    void logoutServerSession();
-    setAuthSession(null, null);
-    clearInMemoryReceiptState();
-    setIsLoggedIn(false);
-    setLoggedInUsername(null);
-    setLoginPassword("");
-    setConfirmPassword("");
-    setLoginError(null);
-  }, [clearInMemoryReceiptState]);
+  const handleLogout = useCallback(
+    (reason?: string) => {
+      void logoutServerSession();
+      setAuthSession(null, null, false);
+      clearInMemoryReceiptState();
+      setIsLoggedIn(false);
+      setLoggedInUsername(null);
+      setLoginPassword("");
+      setConfirmPassword("");
+      setLoginError(null);
+      setLoginNotice(typeof reason === "string" ? reason : null);
+    },
+    [clearInMemoryReceiptState]
+  );
+
+  // Enforce 30-minute inactivity auto-logout and refresh server sliding cookie while active
+  useEffect(() => {
+    if (!isLoggedIn) return;
+
+    lastActivityAtRef.current = Date.now();
+    lastPingAtRef.current = Date.now();
+    let lastEventProcessedAt = 0;
+
+    const recordActivity = () => {
+      const now = Date.now();
+      if (now - lastEventProcessedAt < 1000) return;
+      lastEventProcessedAt = now;
+
+      if (now - lastActivityAtRef.current >= INACTIVITY_TIMEOUT_MS) {
+        handleLogout("Signed out after 30 minutes of inactivity.");
+        return;
+      }
+
+      lastActivityAtRef.current = now;
+      if (now - lastPingAtRef.current >= KEEP_ALIVE_PING_INTERVAL_MS) {
+        lastPingAtRef.current = now;
+        void pingServerSession();
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastActivityAtRef.current >= INACTIVITY_TIMEOUT_MS) {
+        handleLogout("Signed out after 30 minutes of inactivity.");
+        return;
+      }
+      if (now - lastPingAtRef.current >= KEEP_ALIVE_PING_INTERVAL_MS) {
+        lastPingAtRef.current = now;
+        void pingServerSession();
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      if (Date.now() - lastActivityAtRef.current >= INACTIVITY_TIMEOUT_MS) {
+        handleLogout("Signed out after 30 minutes of inactivity.");
+      }
+    }, 30_000);
+
+    const events: Array<keyof WindowEventMap> = [
+      "mousemove",
+      "mousedown",
+      "keydown",
+      "scroll",
+      "touchstart",
+      "click",
+    ];
+    for (const evt of events) {
+      window.addEventListener(evt, recordActivity, { passive: true });
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      window.clearInterval(intervalId);
+      for (const evt of events) {
+        window.removeEventListener(evt, recordActivity);
+      }
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [isLoggedIn, handleLogout]);
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -626,28 +719,53 @@ export default function App() {
       return next;
     });
 
-    // Preprocess target photos concurrently with per-photo error isolation
+    // Preprocess target photos & save original files to server storage using bounded concurrency
     const processedPhotos: UploadedPhoto[] = [];
     const newFailedBatches: FailedBatchInfo[] = [];
 
-    const prepResults = await Promise.all(
-      targetPhotos.map(async (p) => {
+    type PrepOutcome =
+      | { ok: true; photo: UploadedPhoto }
+      | { ok: false; photo: UploadedPhoto; message: string };
+    const prepResults: PrepOutcome[] = new Array(targetPhotos.length);
+    let nextPrepIndex = 0;
+
+    const uploadWithRetry = async (photo: UploadedPhoto) => {
+      try {
+        await uploadPhotoToServerStorage(photo);
+      } catch {
+        await new Promise((r) => window.setTimeout(r, 350));
+        await uploadPhotoToServerStorage(photo);
+      }
+    };
+
+    const prepWorker = async () => {
+      while (nextPrepIndex < targetPhotos.length) {
+        if (pipelineRunIdRef.current !== runId) return;
+        const idx = nextPrepIndex++;
+        const p = targetPhotos[idx];
         try {
           const ready = await processPhotoInBrowser({
             ...p,
             status: "reading" as const,
             errorText: undefined,
           });
-          await uploadPhotoToServerStorage(ready);
-          return { ok: true as const, photo: ready };
+          await uploadWithRetry(ready);
+          prepResults[idx] = { ok: true, photo: ready };
         } catch (err: unknown) {
           const message =
             err instanceof Error
               ? err.message
               : `Could not process ${p.name}`;
-          return { ok: false as const, photo: p, message };
+          prepResults[idx] = { ok: false, photo: p, message };
         }
-      })
+      }
+    };
+
+    await Promise.all(
+      Array.from(
+        { length: Math.min(UPLOAD_CONCURRENCY, Math.max(1, targetPhotos.length)) },
+        () => prepWorker()
+      )
     );
 
     if (pipelineRunIdRef.current !== runId) return;
@@ -871,7 +989,7 @@ export default function App() {
       return;
     }
 
-    // Pre-shrink & strip EXIF concurrently in the background while user is on Landing screen
+    // Pre-shrink, strip EXIF, and persist to server storage in the background while user is on Landing screen
     void processPhotosConcurrently(newlyAdded, 4, (processed) => {
       setPhotos((prev) => {
         const next = prev.map((p) =>
@@ -889,6 +1007,9 @@ export default function App() {
         );
         photosRef.current = next;
         return next;
+      });
+      void uploadPhotoToServerStorage(processed).catch(() => {
+        // Will retry during runBatchesPipeline if needed
       });
     }).catch(() => {
       // Any individual decode error will be caught and surfaced during batch pipeline
@@ -1017,53 +1138,140 @@ export default function App() {
     });
   }, [scheduleServerSync]);
 
-  const handleDeleteRow = useCallback(
-    (rowId: string) => {
-      const target = rowsRef.current.find((r) => r.id === rowId);
-      if (!target) return;
+  const handleDeleteRows = useCallback(
+    (rowIds: string[]) => {
+      const targetIdSet = new Set(rowIds);
+      if (targetIdSet.size === 0) return;
 
-      const remainingRaw = rowsRef.current.filter((r) => r.id !== rowId);
-      const photoId = target.source_photo_id;
+      const existingRows = rowsRef.current;
+      const rowsToDelete = existingRows.filter((r) => targetIdSet.has(r.id));
+      if (rowsToDelete.length === 0) return;
 
-      // If this was the only receipt from that photo, delete the photo too so the gallery stays clean
-      if (
-        photoId &&
-        !remainingRaw.some((r) => r.source_photo_id === photoId)
-      ) {
-        handleRemovePhoto(photoId);
-        return;
+      const remainingRaw = existingRows.filter((r) => !targetIdSet.has(r.id));
+
+      const survivingPhotoIds = new Set<string>();
+      for (const r of remainingRaw) {
+        if (r.source_photo_id) {
+          survivingPhotoIds.add(r.source_photo_id);
+        }
       }
 
-      if (photoId && typeof target.receipt_index_in_photo === "number") {
+      const deletedIndicesByPhotoId = new Map<string, Set<number>>();
+      for (const r of rowsToDelete) {
+        if (
+          r.source_photo_id &&
+          survivingPhotoIds.has(r.source_photo_id) &&
+          typeof r.receipt_index_in_photo === "number"
+        ) {
+          const set =
+            deletedIndicesByPhotoId.get(r.source_photo_id) ?? new Set<number>();
+          set.add(r.receipt_index_in_photo);
+          deletedIndicesByPhotoId.set(r.source_photo_id, set);
+        }
+      }
+
+      for (const [photoId, idxSet] of deletedIndicesByPhotoId.entries()) {
         const list = receiptsByPhotoIdRef.current.get(photoId);
         if (list) {
-          const updatedList = list.filter(
-            (_, idx) => idx !== target.receipt_index_in_photo
+          receiptsByPhotoIdRef.current.set(
+            photoId,
+            list.filter((_, idx) => !idxSet.has(idx))
           );
-          receiptsByPhotoIdRef.current.set(photoId, updatedList);
         }
-        setPhotos((prev) => {
-          const next = prev.map((p) =>
-            p.id === photoId
-              ? { ...p, receiptsCount: Math.max(0, p.receiptsCount - 1) }
-              : p
-          );
-          photosRef.current = next;
-          return next;
-        });
       }
 
-      const renumbered = remainingRaw.map((r, idx) => ({
-        ...r,
-        row: idx + 1,
-      }));
+      const deletedPhotoIds = new Set<string>();
+      for (const r of rowsToDelete) {
+        if (r.source_photo_id && !survivingPhotoIds.has(r.source_photo_id)) {
+          deletedPhotoIds.add(r.source_photo_id);
+          receiptsByPhotoIdRef.current.delete(r.source_photo_id);
+        }
+      }
+
+      if (deletedPhotoIds.size > 0) {
+        setFailedBatches((prev) =>
+          prev
+            .map((b) => ({
+              ...b,
+              photoIds: b.photoIds.filter((pid) => !deletedPhotoIds.has(pid)),
+            }))
+            .filter((b) => b.photoIds.length > 0)
+        );
+      }
+
+      const countByPhotoId = new Map<string, number>();
+      for (const r of remainingRaw) {
+        if (r.source_photo_id) {
+          countByPhotoId.set(
+            r.source_photo_id,
+            (countByPhotoId.get(r.source_photo_id) ?? 0) + 1
+          );
+        }
+      }
+
+      const updatedPhotos = photosRef.current
+        .filter((p) => {
+          if (deletedPhotoIds.has(p.id)) {
+            if (p.objectUrl.startsWith("blob:")) {
+              URL.revokeObjectURL(p.objectUrl);
+            }
+            return false;
+          }
+          return true;
+        })
+        .map((p, idx) => ({
+          ...p,
+          globalIndex: idx + 1,
+          receiptsCount: countByPhotoId.has(p.id)
+            ? countByPhotoId.get(p.id)!
+            : p.receiptsCount,
+        }));
+
+      const newIndexByPhotoId = new Map<string, number>();
+      updatedPhotos.forEach((p) => newIndexByPhotoId.set(p.id, p.globalIndex));
+
+      photosRef.current = updatedPhotos;
+      setPhotos(updatedPhotos);
+
+      const newReceiptIdxCounter = new Map<string, number>();
+      const renumbered = remainingRaw.map((r, idx) => {
+        let nextReceiptIdx = r.receipt_index_in_photo;
+        if (
+          r.source_photo_id &&
+          deletedIndicesByPhotoId.has(r.source_photo_id)
+        ) {
+          const c = newReceiptIdxCounter.get(r.source_photo_id) ?? 0;
+          nextReceiptIdx = c;
+          newReceiptIdxCounter.set(r.source_photo_id, c + 1);
+        }
+        return {
+          ...r,
+          row: idx + 1,
+          photo_index:
+            (r.source_photo_id
+              ? newIndexByPhotoId.get(r.source_photo_id)
+              : undefined) ?? r.photo_index,
+          receipt_index_in_photo: nextReceiptIdx,
+        };
+      });
+
       const verified = applyCodeVerifiedDuplicates(renumbered, []);
       rowsRef.current = verified;
       setRows(verified);
       setTotalReceiptsFound(verified.length);
+      if (verified.length === 0) {
+        setRecentDiscoveries([]);
+      }
       scheduleServerSync(true);
     },
-    [handleRemovePhoto, scheduleServerSync]
+    [scheduleServerSync]
+  );
+
+  const handleDeleteRow = useCallback(
+    (rowId: string) => {
+      handleDeleteRows([rowId]);
+    },
+    [handleDeleteRows]
   );
 
   const handleStartVisualise = () => {
@@ -1297,6 +1505,12 @@ export default function App() {
                   />
                 </div>
 
+                {loginNotice && !loginError && (
+                  <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 text-[13px] rounded-[10px] font-medium">
+                    {loginNotice}
+                  </div>
+                )}
+
                 {loginError && (
                   <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-[13px] rounded-[10px] font-medium">
                     {loginError}
@@ -1347,12 +1561,13 @@ export default function App() {
               onSwitchToLocalAndRetry={handleSwitchToLocalAndRetry}
               onUpdateRow={handleUpdateRow}
               onDeleteRow={handleDeleteRow}
+              onDeleteRows={handleDeleteRows}
               onDeletePhoto={handleRemovePhoto}
               onChangeCostCenter={handleChangeCostCenter}
               onAddFiles={handleAddFiles}
               onOpenWorkspaceModal={() => setIsWorkspaceModalOpen(true)}
               onNewPile={handleNewPile}
-              onLogout={handleLogout}
+              onLogout={() => handleLogout()}
               loggedInUsername={loggedInUsername}
             />
           ) : (
@@ -1370,7 +1585,7 @@ export default function App() {
               onStartVisualise={handleStartVisualise}
               onRetryFailedBatches={handleRetryFailedBatches}
               onGoToDashboard={() => setScreen("results")}
-              onLogout={handleLogout}
+              onLogout={() => handleLogout()}
             />
           )}
           {isWorkspaceModalOpen && (
