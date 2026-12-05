@@ -19,6 +19,9 @@ interface SaaSOverviewProps {
   onCameraClick: () => void;
   onSelectReceipt: (rowNum: number) => void;
   onDeletePhoto?: (photoId: string) => void;
+  duplicateCount?: number;
+  onReviewDuplicates?: () => void;
+  onDeleteDuplicates?: () => void;
 }
 
 export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
@@ -36,8 +39,12 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   onCameraClick,
   onSelectReceipt,
   onDeletePhoto,
+  duplicateCount = 0,
+  onReviewDuplicates,
+  onDeleteDuplicates,
 }) => {
   const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
+  const [confirmDeleteDups, setConfirmDeleteDups] = useState<boolean>(false);
   const activeRows = useMemo(
     () => computedRows.filter((r) => !r.excluded),
     [computedRows]
@@ -183,6 +190,62 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Duplicate Cleanup Quick Banner */}
+      {duplicateCount > 0 && (
+        <div className="bg-amber-50 border border-amber-300 rounded-[14px] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
+          <div className="text-[13.5px] text-amber-950">
+            <strong className="font-semibold">
+              {duplicateCount} duplicate{" "}
+              {duplicateCount === 1 ? "receipt" : "receipts"} found
+            </strong>{" "}
+            <span className="text-amber-900/85">
+              — Original receipt files are preserved automatically when duplicates are removed.
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onReviewDuplicates && (
+              <button
+                type="button"
+                onClick={onReviewDuplicates}
+                className="bg-white border border-amber-300 text-amber-900 px-3 py-1.5 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
+              >
+                Review Duplicates ({duplicateCount})
+              </button>
+            )}
+            {onDeleteDuplicates &&
+              (confirmDeleteDups ? (
+                <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1 rounded-[8px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDeleteDuplicates();
+                      setConfirmDeleteDups(false);
+                    }}
+                    className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
+                  >
+                    Keep Originals &amp; Delete {duplicateCount}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteDups(false)}
+                    className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteDups(true)}
+                  className="bg-red-600 text-white px-3.5 py-1.5 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer shadow-xs"
+                >
+                  Delete {duplicateCount} Duplicates (Keep Originals)
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
 
       {/* Main Grid: Imported Receipts Gallery (Left) & Category Breakdown (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

@@ -299,15 +299,16 @@ export default function App() {
       });
       receiptsByPhotoIdRef.current = loaded.receiptsByPhotoId;
       photosRef.current = loaded.photos;
-      rowsRef.current = loaded.rows;
+      const verifiedLoadedRows = applyCodeVerifiedDuplicates(loaded.rows, []);
+      rowsRef.current = verifiedLoadedRows;
       allowAiFallbackRef.current = loaded.settings.allowAiFallback;
       preferredModelRef.current = loaded.settings.preferredModel;
       const normalizedMeter = normalizeTokenMeterState(loaded.tokenMeter);
       tokenMeterRef.current = normalizedMeter;
 
       setPhotos(loaded.photos);
-      setRows(loaded.rows);
-      setTotalReceiptsFound(loaded.rows.length);
+      setRows(verifiedLoadedRows);
+      setTotalReceiptsFound(verifiedLoadedRows.length);
       setAllowAiFallback(loaded.settings.allowAiFallback);
       setPreferredModel(loaded.settings.preferredModel);
       setTokenMeter(normalizedMeter);

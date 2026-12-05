@@ -8,7 +8,11 @@ import type {
   ReconciliationResult,
   UploadedPhoto,
 } from "../types";
-import { formatCurrencyAmount, formatDisplayDate } from "../utils/engine";
+import {
+  computeDuplicateCleanupPlan,
+  formatCurrencyAmount,
+  formatDisplayDate,
+} from "../utils/engine";
 import type {
   FreeGeminiModel,
   TokenMeterState,
@@ -108,7 +112,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
   const [showDuplicatesOnly, setShowDuplicatesOnly] = useState<boolean>(false);
   const [confirmBulkAction, setConfirmBulkAction] = useState<
-    "flagged" | "selected" | null
+    "duplicates" | "selected" | null
   >(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
@@ -123,34 +127,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     });
   }, [computedRows, selectedTaxYear]);
 
-  // Identify flagged duplicates AND rows sharing the same date & total (helps catch OCR-garbled duplicates)
-  const flaggedDuplicateIds = useMemo(
-    () =>
-      filteredRows
-        .filter((r) => Boolean(r.duplicate_of))
-        .map((r) => r.id),
-    [filteredRows]
+  // Group duplicate receipts (flagged + matching date/total with same or unreadable merchant)
+  // and select the single best original row & file to keep per group.
+  const duplicatePlan = useMemo(
+    () => computeDuplicateCleanupPlan(filteredRows, photos),
+    [filteredRows, photos]
   );
 
-  const potentialDuplicateIdSet = useMemo(() => {
-    const ids = new Set<string>(flaggedDuplicateIds);
-    const byDateTotal = new Map<string, ComputedRow[]>();
-    for (const r of filteredRows) {
-      if (!r.date || r.code_calculated_total <= 0) continue;
-      const key = `${r.date.trim()}__${r.code_calculated_total.toFixed(2)}__${r.effective_currency}`;
-      const list = byDateTotal.get(key) || [];
-      list.push(r);
-      byDateTotal.set(key, list);
-    }
-    for (const group of byDateTotal.values()) {
-      if (group.length > 1) {
-        for (const item of group) {
-          ids.add(item.id);
-        }
-      }
-    }
-    return ids;
-  }, [filteredRows, flaggedDuplicateIds]);
+  const {
+    keptOriginalIdSet,
+    duplicateOfOriginalRowNumById,
+    duplicateCopyIds,
+    rawSameDateTotalOnlyIdSet,
+    potentialDuplicateIdSet,
+  } = duplicatePlan;
 
   const displayedReceiptRows = useMemo(() => {
     if (!showDuplicatesOnly) return filteredRows;
@@ -166,14 +156,26 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     displayedReceiptRows.length > 0 &&
     displayedReceiptRows.every((r) => validSelectedIdSet.has(r.id));
 
+  const selectedRow = useMemo(
+    () =>
+      selectedRowNumber !== null
+        ? computedRows.find((r) => r.row === selectedRowNumber) ?? null
+        : null,
+    [computedRows, selectedRowNumber]
+  );
+
   const executeBulkDelete = (targetIds: string[]) => {
     if (targetIds.length === 0) return;
+    const targetSet = new Set(targetIds);
+    const remainingPotentialCount = Array.from(potentialDuplicateIdSet).filter(
+      (id) => !targetSet.has(id)
+    ).length;
+
     if (onDeleteRows) {
       onDeleteRows(targetIds);
     } else if (onDeleteRow) {
       targetIds.forEach((id) => onDeleteRow(id));
     }
-    const targetSet = new Set(targetIds);
     setSelectedRowIds((prev) => prev.filter((id) => !targetSet.has(id)));
     if (selectedRow && targetSet.has(selectedRow.id)) {
       setSelectedRowNumber(null);
@@ -182,15 +184,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       setConfirmDeleteRowId(null);
     }
     setConfirmBulkAction(null);
+    if (showDuplicatesOnly && remainingPotentialCount <= 1) {
+      setShowDuplicatesOnly(false);
+    }
   };
-
-  const selectedRow = useMemo(
-    () =>
-      selectedRowNumber !== null
-        ? computedRows.find((r) => r.row === selectedRowNumber) ?? null
-        : null,
-    [computedRows, selectedRowNumber]
-  );
 
   const selectedRowPhoto = useMemo(
     () =>
@@ -579,6 +576,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onCameraClick={() => cameraInputRef.current?.click()}
               onSelectReceipt={(rowNum) => setSelectedRowNumber(rowNum)}
               onDeletePhoto={onDeletePhoto}
+              duplicateCount={duplicateCopyIds.length}
+              onReviewDuplicates={() => {
+                setShowDuplicatesOnly(true);
+                setActiveSaasTab("receipts");
+              }}
+              onDeleteDuplicates={
+                duplicateCopyIds.length > 0 && (onDeleteRows || onDeleteRow)
+                  ? () => executeBulkDelete(duplicateCopyIds)
+                  : undefined
+              }
             />
           )}
 
@@ -619,15 +626,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   )}
 
                   {(onDeleteRows || onDeleteRow) &&
-                    flaggedDuplicateIds.length > 0 &&
-                    (confirmBulkAction === "flagged" ? (
+                    duplicateCopyIds.length > 0 &&
+                    (confirmBulkAction === "duplicates" ? (
                       <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-[8px]">
                         <button
                           type="button"
-                          onClick={() => executeBulkDelete(flaggedDuplicateIds)}
+                          onClick={() => executeBulkDelete(duplicateCopyIds)}
                           className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
                         >
-                          Confirm Delete {flaggedDuplicateIds.length} Duplicates
+                          Keep {keptOriginalIdSet.size}{" "}
+                          {keptOriginalIdSet.size === 1 ? "Original" : "Originals"}{" "}
+                          &amp; Delete {duplicateCopyIds.length}
                         </button>
                         <button
                           type="button"
@@ -638,13 +647,30 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         </button>
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmBulkAction("flagged")}
-                        className="bg-amber-50 border border-amber-300 text-amber-900 px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
-                      >
-                        Delete Flagged Duplicates ({flaggedDuplicateIds.length})
-                      </button>
+                      <div className="inline-flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkAction("duplicates")}
+                          className="bg-red-600 text-white px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer shadow-xs"
+                        >
+                          Delete {duplicateCopyIds.length}{" "}
+                          {duplicateCopyIds.length === 1
+                            ? "Duplicate"
+                            : "Duplicates"}{" "}
+                          (Keep Originals)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedRowIds(duplicateCopyIds);
+                            setShowDuplicatesOnly(true);
+                            setConfirmBulkAction(null);
+                          }}
+                          className="bg-amber-50 border border-amber-300 text-amber-900 px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
+                        >
+                          Select Duplicates ({duplicateCopyIds.length})
+                        </button>
+                      </div>
                     ))}
 
                   {(onDeleteRows || onDeleteRow) &&
@@ -696,6 +722,24 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   </button>
                 </div>
               </div>
+
+              {duplicateCopyIds.length > 0 && (
+                <div className="px-6 py-2.5 bg-amber-50/70 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-amber-950">
+                  <span>
+                    Showing{" "}
+                    <strong className="text-emerald-800">
+                      {keptOriginalIdSet.size}{" "}
+                      {keptOriginalIdSet.size === 1 ? "original" : "originals"}
+                    </strong>{" "}
+                    to keep and{" "}
+                    <strong className="text-amber-900">
+                      {duplicateCopyIds.length} duplicate{" "}
+                      {duplicateCopyIds.length === 1 ? "copy" : "copies"}
+                    </strong>{" "}
+                    safe to remove (original files stay in storage).
+                  </span>
+                </div>
+              )}
 
               {displayedReceiptRows.length === 0 ? (
                 <div className="p-12 text-center text-[#006EFF]/70 space-y-3">
@@ -766,15 +810,24 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     <tbody className="divide-y divide-[#006EFF]/10">
                       {displayedReceiptRows.map((row) => {
                         const isChecked = validSelectedIdSet.has(row.id);
-                        const isSameAmountMatch =
-                          !row.duplicate_of && potentialDuplicateIdSet.has(row.id);
+                        const isKeptOriginal = keptOriginalIdSet.has(row.id);
+                        const duplicateOfOrigRowNum =
+                          duplicateOfOriginalRowNumById.get(row.id);
+                        const isRawSameAmountMatch =
+                          rawSameDateTotalOnlyIdSet.has(row.id);
 
                         return (
                           <tr
                             key={row.id}
                             onClick={() => setSelectedRowNumber(row.row)}
                             className={`hover:bg-[#F2F7FF]/70 transition cursor-pointer ${
-                              isChecked ? "bg-[#E5F0FF]/55" : ""
+                              isChecked
+                                ? "bg-[#E5F0FF]/55"
+                                : duplicateOfOrigRowNum !== undefined
+                                ? "bg-amber-50/45"
+                                : isKeptOriginal
+                                ? "bg-emerald-50/35"
+                                : ""
                             } ${row.excluded ? "opacity-50 line-through" : ""}`}
                           >
                             <td
@@ -809,11 +862,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             </td>
                             <td className="py-3 px-4 font-medium text-[#006EFF]">
                               <div>{row.merchant || "Needs review"}</div>
-                              {row.primary_flag_label ? (
+                              {isKeptOriginal ? (
+                                <>
+                                  <span className="inline-block text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded mt-0.5">
+                                    Original · keeping
+                                  </span>
+                                  {row.primary_flag_label &&
+                                    !row.duplicate_of && (
+                                      <span className="text-[11.5px] text-amber-700 font-normal block mt-0.5">
+                                        {row.primary_flag_label}
+                                      </span>
+                                    )}
+                                </>
+                              ) : duplicateOfOrigRowNum !== undefined ? (
+                                <span className="text-[11.5px] text-amber-800 font-medium block">
+                                  Duplicate of #{duplicateOfOrigRowNum} · safe to remove
+                                </span>
+                              ) : row.primary_flag_label ? (
                                 <span className="text-[11.5px] text-amber-700 font-normal block">
                                   {row.primary_flag_label}
                                 </span>
-                              ) : isSameAmountMatch ? (
+                              ) : isRawSameAmountMatch ? (
                                 <span className="text-[11.5px] text-amber-700 font-normal block">
                                   same date &amp; total match
                                 </span>
@@ -864,6 +933,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-3">
+                                {duplicateOfOrigRowNum !== undefined &&
+                                  (onDeleteRows || onDeleteRow) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => executeBulkDelete([row.id])}
+                                      className="bg-amber-100 hover:bg-red-600 text-amber-900 hover:text-white border border-amber-300 hover:border-red-600 px-2.5 py-1 rounded text-[12px] font-medium transition cursor-pointer"
+                                    >
+                                      Remove Dup
+                                    </button>
+                                  )}
                                 <button
                                   type="button"
                                   onClick={() => setSelectedRowNumber(row.row)}
@@ -872,6 +951,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                   View / Edit
                                 </button>
                                 {onDeleteRow &&
+                                  duplicateOfOrigRowNum === undefined &&
                                   (confirmDeleteRowId === row.id ? (
                                     <span className="inline-flex items-center gap-1.5">
                                       <button
