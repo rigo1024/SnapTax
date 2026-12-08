@@ -1,6 +1,5 @@
 import "dotenv/config";
-import crypto from "crypto";
-import express, { type NextFunction, type Request, type Response } from "express";
+import express from "express";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -11,7 +10,16 @@ import {
   type GenerateContentParameters,
 } from "@google/genai";
 import { createServer as createViteServer } from "vite";
-import { tryParsePhotoLocally } from "./src/server/localReceiptParser.ts";
+import {
+  tryParsePhotoLocally,
+  type LocalParsedReceipt,
+} from "./src/server/localReceiptParser.ts";
+import {
+  resolveReceiptCategory,
+  resolveScheduleCLine,
+  SCHEDULE_C_SECTIONS,
+  type VendorCategoryRuleMap,
+} from "./src/utils/categorizer.ts";
 
 function stripHttpOptions(val: any): any {
   if (!val || typeof val !== "object") return val;
@@ -45,482 +53,6 @@ function stripHttpOptions(val: any): any {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-// Persistent Disk Storage (Render mounts persistent disk at /opt/render/project/src/data)
-const DATA_DIR = path.resolve(
-  process.env.DATA_DIR?.trim() ||
-    (fs.existsSync("/opt/render/project/src/data")
-      ? "/opt/render/project/src/data"
-      : path.join(__dirname, "data"))
-);
-const FILES_DIR = path.join(DATA_DIR, "files");
-const STATE_FILE = path.join(DATA_DIR, "receipts.json");
-const AUTH_FILE = path.join(DATA_DIR, "auth.json");
-
-function ensureStorageDirs() {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(FILES_DIR, { recursive: true });
-}
-
-interface PersistedPhotoMeta {
-  id: string;
-  globalIndex: number;
-  name: string;
-  displayName: string;
-  mimeType: string;
-  width?: number;
-  height?: number;
-  byteSize?: number;
-  status: "idle" | "reading" | "done" | "error";
-  receiptsCount: number;
-  errorText?: string;
-  sourceMeta?: Record<string, unknown>;
-  storedFileName?: string;
-}
-
-interface PersistedAppState {
-  version: number;
-  updatedAt: string;
-  photos: PersistedPhotoMeta[];
-  rows: unknown[];
-  receiptsByPhotoId: Record<string, unknown[]>;
-  settings: {
-    allowAiFallback: boolean;
-    preferredModel: "gemini-3.1-flash-lite" | "gemini-4-hydrogen";
-  };
-  tokenMeter?: Record<string, unknown> | null;
-}
-
-interface StoredAuthRecord {
-  username: string;
-  salt: string;
-  hash: string;
-  createdAt: string;
-}
-
-function createDefaultPersistedState(): PersistedAppState {
-  return {
-    version: 1,
-    updatedAt: new Date().toISOString(),
-    photos: [],
-    rows: [],
-    receiptsByPhotoId: {},
-    settings: {
-      allowAiFallback: true,
-      preferredModel: "gemini-3.1-flash-lite",
-    },
-    tokenMeter: null,
-  };
-}
-
-let storageQueue: Promise<unknown> = Promise.resolve();
-function withStorageLock<T>(fn: () => Promise<T> | T): Promise<T> {
-  const next = storageQueue.then(() => fn());
-  storageQueue = next.catch(() => undefined);
-  return next;
-}
-
-function writeFileAtomicSync(targetPath: string, content: string | Buffer) {
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content);
-  fs.renameSync(tmpPath, targetPath);
-}
-
-function readPersistedStateSync(): PersistedAppState {
-  ensureStorageDirs();
-  if (!fs.existsSync(STATE_FILE)) {
-    return createDefaultPersistedState();
-  }
-  try {
-    const raw = fs.readFileSync(STATE_FILE, "utf8");
-    const parsed = JSON.parse(raw) as Partial<PersistedAppState>;
-    return {
-      version: 1,
-      updatedAt:
-        typeof parsed.updatedAt === "string"
-          ? parsed.updatedAt
-          : new Date().toISOString(),
-      photos: Array.isArray(parsed.photos) ? parsed.photos : [],
-      rows: Array.isArray(parsed.rows) ? parsed.rows : [],
-      receiptsByPhotoId:
-        parsed.receiptsByPhotoId && typeof parsed.receiptsByPhotoId === "object"
-          ? parsed.receiptsByPhotoId
-          : {},
-      settings: {
-        allowAiFallback:
-          typeof parsed.settings?.allowAiFallback === "boolean"
-            ? parsed.settings.allowAiFallback
-            : true,
-        preferredModel:
-          parsed.settings?.preferredModel === "gemini-4-hydrogen"
-            ? "gemini-4-hydrogen"
-            : "gemini-3.1-flash-lite",
-      },
-      tokenMeter:
-        parsed.tokenMeter && typeof parsed.tokenMeter === "object"
-          ? parsed.tokenMeter
-          : null,
-    };
-  } catch {
-    return createDefaultPersistedState();
-  }
-}
-
-function isSafeStorageId(id: unknown): id is string {
-  return (
-    typeof id === "string" &&
-    /^[a-zA-Z0-9._-]{1,160}$/.test(id) &&
-    id !== "." &&
-    id !== ".." &&
-    !id.includes("..")
-  );
-}
-
-function extensionForMime(mimeType?: string): string {
-  const normalized = (mimeType || "").toLowerCase().trim();
-  if (normalized === "application/pdf") return ".pdf";
-  if (normalized === "image/png") return ".png";
-  if (normalized === "image/webp") return ".webp";
-  if (normalized === "image/heic") return ".heic";
-  if (normalized === "image/heif") return ".heif";
-  return ".jpg";
-}
-
-function resolveContainedFilePath(fileName: string): string | null {
-  const safeBase = path.basename(fileName);
-  if (!safeBase || safeBase === "." || safeBase === "..") return null;
-  const resolved = path.resolve(FILES_DIR, safeBase);
-  if (!resolved.startsWith(FILES_DIR + path.sep)) return null;
-  return resolved;
-}
-
-function cleanupOrphanedFilesSync(activePhotos: PersistedPhotoMeta[]) {
-  ensureStorageDirs();
-  const activeNames = new Set(
-    activePhotos
-      .map((p) => (p.storedFileName ? path.basename(p.storedFileName) : ""))
-      .filter(Boolean)
-  );
-  try {
-    const entries = fs.readdirSync(FILES_DIR);
-    for (const entry of entries) {
-      if (!activeNames.has(entry)) {
-        const target = resolveContainedFilePath(entry);
-        if (target && fs.existsSync(target)) {
-          fs.unlinkSync(target);
-        }
-      }
-    }
-  } catch {
-    // ignore cleanup errors
-  }
-}
-
-// Server-side Session & Password Authentication
-const SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
-const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes inactivity timeout
-const SESSION_SLIDE_INTERVAL_MS = 60 * 1000;
-const SESSION_COOKIE_NAME = "snaptax_session";
-const revokedSessions = new Map<string, number>();
-
-function pruneRevokedSessions(now: number) {
-  for (const [sid, expiry] of revokedSessions.entries()) {
-    if (expiry <= now) {
-      revokedSessions.delete(sid);
-    }
-  }
-}
-
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
-  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
-  return crypto.timingSafeEqual(hashA, hashB);
-}
-
-function hashPasswordScrypt(password: string, saltHex: string): string {
-  return crypto.scryptSync(password, saltHex, 64).toString("hex");
-}
-
-function readStoredAuthRecordSync(): StoredAuthRecord | null {
-  ensureStorageDirs();
-  if (!fs.existsSync(AUTH_FILE)) return null;
-  try {
-    const raw = fs.readFileSync(AUTH_FILE, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StoredAuthRecord>;
-    if (
-      typeof parsed.username === "string" &&
-      typeof parsed.salt === "string" &&
-      typeof parsed.hash === "string"
-    ) {
-      return parsed as StoredAuthRecord;
-    }
-  } catch {
-    // ignore malformed auth file
-  }
-  return null;
-}
-
-function getAuthStatus(): {
-  configured: boolean;
-  envManaged: boolean;
-  defaultUsername: string;
-} {
-  const envPassword = process.env.ADMIN_PASSWORD?.trim();
-  const envUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
-  if (envPassword) {
-    return {
-      configured: true,
-      envManaged: true,
-      defaultUsername: envUsername,
-    };
-  }
-  const stored = readStoredAuthRecordSync();
-  if (stored) {
-    return {
-      configured: true,
-      envManaged: false,
-      defaultUsername: stored.username,
-    };
-  }
-  return {
-    configured: false,
-    envManaged: false,
-    defaultUsername: envUsername,
-  };
-}
-
-interface VerifiedSession {
-  username: string;
-  sid: string;
-  iat: number;
-  exp: number;
-}
-
-function issueSessionToken(username: string, existingSid?: string): string {
-  const now = Date.now();
-  const payload = Buffer.from(
-    JSON.stringify({
-      sub: username,
-      sid: existingSid || crypto.randomBytes(16).toString("hex"),
-      iat: now,
-      exp: now + SESSION_TTL_MS,
-    }),
-    "utf8"
-  ).toString("base64url");
-  const sig = crypto
-    .createHmac("sha256", SESSION_SECRET)
-    .update(payload)
-    .digest("base64url");
-  return `${payload}.${sig}`;
-}
-
-function verifySessionToken(token: string): VerifiedSession | null {
-  if (!token || typeof token !== "string") return null;
-  const parts = token.split(".");
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return null;
-
-  const expectedSig = crypto
-    .createHmac("sha256", SESSION_SECRET)
-    .update(payloadB64)
-    .digest("base64url");
-  if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
-
-  const now = Date.now();
-  pruneRevokedSessions(now);
-
-  try {
-    const parsed = JSON.parse(
-      Buffer.from(payloadB64, "base64url").toString("utf8")
-    ) as { sub?: unknown; sid?: unknown; iat?: unknown; exp?: unknown };
-    if (
-      typeof parsed.sub !== "string" ||
-      typeof parsed.sid !== "string" ||
-      typeof parsed.iat !== "number" ||
-      typeof parsed.exp !== "number" ||
-      parsed.exp <= now
-    ) {
-      return null;
-    }
-    const revokedExpiry = revokedSessions.get(parsed.sid);
-    if (revokedExpiry !== undefined && revokedExpiry > now) {
-      return null;
-    }
-    return {
-      username: parsed.sub,
-      sid: parsed.sid,
-      iat: parsed.iat,
-      exp: parsed.exp,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!cookieHeader) return out;
-  for (const part of cookieHeader.split(";")) {
-    const eqIdx = part.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = part.slice(0, eqIdx).trim();
-    const val = part.slice(eqIdx + 1).trim();
-    if (key) {
-      try {
-        out[key] = decodeURIComponent(val);
-      } catch {
-        out[key] = val;
-      }
-    }
-  }
-  return out;
-}
-
-function setSessionCookie(res: Response, token: string) {
-  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
-  res.append(
-    "Set-Cookie",
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(
-      token
-    )}; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=${maxAgeSec}`
-  );
-}
-
-function clearSessionCookie(res: Response) {
-  res.append(
-    "Set-Cookie",
-    `${SESSION_COOKIE_NAME}=; HttpOnly; Secure; SameSite=None; Partitioned; Path=/; Max-Age=0`
-  );
-}
-
-function getExpectedRequestHost(req: Request): string {
-  const forwardedHost = req.get("x-forwarded-host");
-  const rawHost = (forwardedHost || req.get("host") || "").split(",")[0].trim();
-  return rawHost.toLowerCase();
-}
-
-function verifyCsrfForCookieMutation(req: Request): boolean {
-  const originHeader = req.get("origin");
-  const expectedHost = getExpectedRequestHost(req);
-  let originMatchesHost = false;
-
-  if (originHeader) {
-    try {
-      const originUrl = new URL(originHeader);
-      if (expectedHost && originUrl.host.toLowerCase() === expectedHost) {
-        originMatchesHost = true;
-      } else {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-
-  const customHeader = (req.get("x-requested-with") || "").trim().toLowerCase();
-  return customHeader === "snaptax" || originMatchesHost;
-}
-
-function extractRequestSession(req: Request): {
-  verified: VerifiedSession | null;
-  hasCookie: boolean;
-  usedCookie: boolean;
-} {
-  const cookies = parseCookies(req.headers.cookie);
-  const cookieToken = cookies[SESSION_COOKIE_NAME] || "";
-  const cookieVerified = cookieToken ? verifySessionToken(cookieToken) : null;
-
-  const authHeader = req.headers.authorization || "";
-  const match = /^Bearer\s+(.+)$/i.exec(authHeader);
-  const bearerToken = match?.[1]?.trim() || "";
-  const bearerVerified = bearerToken ? verifySessionToken(bearerToken) : null;
-
-  if (cookieVerified && bearerVerified) {
-    return cookieVerified.exp >= bearerVerified.exp
-      ? { verified: cookieVerified, hasCookie: Boolean(cookieToken), usedCookie: true }
-      : { verified: bearerVerified, hasCookie: Boolean(cookieToken), usedCookie: false };
-  }
-  if (cookieVerified) {
-    return { verified: cookieVerified, hasCookie: Boolean(cookieToken), usedCookie: true };
-  }
-  if (bearerVerified) {
-    return { verified: bearerVerified, hasCookie: Boolean(cookieToken), usedCookie: false };
-  }
-  return { verified: null, hasCookie: Boolean(cookieToken), usedCookie: false };
-}
-
-const loginAttemptsByIp = new Map<
-  string,
-  { count: number; resetAt: number }
->();
-
-function checkLoginRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginAttemptsByIp.get(ip);
-  if (!entry || entry.resetAt <= now) {
-    return true;
-  }
-  return entry.count < 15;
-}
-
-function recordFailedLoginAttempt(ip: string) {
-  const now = Date.now();
-  const existing = loginAttemptsByIp.get(ip);
-  if (!existing || existing.resetAt <= now) {
-    loginAttemptsByIp.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
-  } else {
-    existing.count += 1;
-  }
-}
-
-function clearLoginAttempts(ip: string) {
-  loginAttemptsByIp.delete(ip);
-}
-
-interface AuthenticatedRequest extends Request {
-  authUser?: string;
-  authSid?: string;
-  authSession?: VerifiedSession;
-}
-
-function requireAuth(
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-) {
-  const { verified, hasCookie, usedCookie } = extractRequestSession(req);
-  if (!verified) {
-    if (hasCookie) {
-      clearSessionCookie(res);
-    }
-    res.status(401).json({ error: "Authentication required. Please sign in." });
-    return;
-  }
-
-  const isMutation =
-    req.method === "POST" ||
-    req.method === "PUT" ||
-    req.method === "PATCH" ||
-    req.method === "DELETE";
-
-  if (usedCookie && isMutation && !verifyCsrfForCookieMutation(req)) {
-    res.status(403).json({ error: "Cross-site request blocked." });
-    return;
-  }
-
-  // Sliding 30-minute inactivity window: refresh cookie when > 60s has elapsed
-  if (Date.now() - verified.iat >= SESSION_SLIDE_INTERVAL_MS) {
-    const refreshed = issueSessionToken(verified.username, verified.sid);
-    setSessionCookie(res, refreshed);
-  }
-
-  req.authUser = verified.username;
-  req.authSid = verified.sid;
-  req.authSession = verified;
-  next();
-}
 
 // Free-tier Gemini models (used ONLY as fallback when local non-AI parsing cannot read a receipt)
 export const MODEL_ID = "gemini-3.1-flash-lite";
@@ -820,14 +352,25 @@ What to look for and catch that a basic scanner misses:
   - tax_id_or_vat: Extract the merchant's VAT, GST, EIN, or ABN tax registration ID if printed on the receipt (e.g. "GB 123 4567 89", "GST 12-345-678"), or null if not printed.
   - is_tax_invoice: Set to true if the receipt shows an itemized tax/VAT line, a merchant tax registration number, or a formal "TAX INVOICE" header; set to false if it is only a summary card terminal slip or receipt without tax details.
 - Faded, creased, stained, or cut-off text: Only add an "unreadable_field" or "low_confidence" flag when a core printed field (merchant, date, total, or a visibly present tax/tip line) is damaged, blurry, or cut off. Do NOT add flags for optional fields (like handwritten_tip, time, item_count, card_last4, or tax_id_or_vat) that are simply not printed on the receipt.
+- Sideways or upside-down photos: Determine if the photo itself is rotated sideways or upside-down. Set "rotation_needed_deg" to 0 (already upright), 90 (rotate 90 degrees clockwise to read upright), 180 (upside down), or 270 (rotate 270 degrees clockwise / 90 counter-clockwise to read upright). Always keep box_2d normalized relative to the input image as sent.
 - Time and item count: Read "time" (as HH:MM:SS or HH:MM as printed, or null if not printed) and "item_count" (explicit printed item count or count of printed line items on the receipt, or null if not printed or unreadable). Never guess either field.
 
 Strict rules:
 1. Return one entry per physical receipt, even if the same receipt appears in two photos (a separate duplicate pass handles that).
 2. Every total, tax, and tip must be read directly from the receipt. Never compute or estimate a missing monetary value; return null and a flag.
-3. Categories must come strictly from this fixed list: "Meals", "Travel", "Lodging", "Office", "Other".
-4. Never give advice on what is tax-deductible, allowable, or claimable.
-5. Date should be formatted as YYYY-MM-DD when possible, or as printed if partial, or null if unreadable.`;
+3. Categories must come strictly from this fixed list: "Meals", "Fuel & Auto", "Travel", "Lodging", "Supplies & Tools", "Office & Utilities", "Other".
+   Use these exact categorization rules (do NOT default recognizable merchants to "Other"):
+   - "Meals": Restaurants, cafes, coffee shops, fast food, sushi/tacos/BBQ, catering, DoorDash/Uber Eats, grocery stores (H-E-B, Kroger, etc.).
+   - "Fuel & Auto": ALL gas stations & convenience store fuel stops (Citgo, Shell, Valero, Exxon, Chevron, Stripes, El Rial, Buc-ee's, Circle K, Murphy USA, 7-Eleven, Love's, Pilot), auto parts (AutoZone, O'Reilly, NAPA), tires (Discount Tire, Firestone), oil change, mechanic, car wash.
+   - "Travel": Flights/airlines, hotels/Airbnb ONLY if bundled otherwise use Lodging, Uber/Lyft/taxi, car rentals (Enterprise, Hertz), airport parking, highway tolls (TxTag, NTTA, EZ TAG), U-Haul/Penske.
+   - "Lodging": Hotels, motels, resorts, suites, inns, Airbnb, VRBO.
+   - "Supplies & Tools": Hardware & building supply stores (Home Depot, Lowe's, McCoy's, Matt's Building Materials, 84 Lumber, Harbor Freight, Ace Hardware, Ferguson, Sherwin-Williams, Floor & Decor), wholesale clubs (Sam's Club, Costco, Walmart, Uline), contractor tools, materials, equipment rentals.
+   - "Office & Utilities": Office supply stores (Office Depot, Staples), electronics/computers (Apple, Dell, Best Buy), wireless/phone/internet/utilities (AT&T, Verizon, T-Mobile, Spectrum, TXU, Reliant, CPS Energy), software/SaaS, shipping/postage (UPS, FedEx, USPS), printing, self-storage.
+   - "Other": Only insurance, legal/accounting fees, government licenses/permits, bank fees, or truly unidentifiable receipts.
+4. Also assign "schedule_c_line" as an integer (6 through 33) matching the exact IRS Schedule C Part II expense section:
+   6=Advertising, 7=Accounting, 8=Bank Charges, 9=Cleaning, 10=Contract Labor, 11=Depreciation, 12=Insurance, 13=Business Loan Interest, 14=Legal & Professional Fees, 15=Parking Fees & Tolls, 16=Books & Subscriptions, 17=Tools / Equipment (Home Depot, Lowe's, Harbor Freight, hardware/tools), 18=Internet / Cable, 19=Computer Services & Supplies (Apple, Dell, Best Buy), 20=Office Expenses (Office Depot, Staples), 21=Office Rent/Lease (storage units, office rent), 22=Rental of Equipment/Machinery (Sunbelt, United Rentals, U-Haul), 23=Repairs & Maintenance (AutoZone, O'Reilly, Discount Tire, oil change, repairs), 24=Supplies (Sam's Club, Costco, Walmart, general supplies), 25=Taxes & Licenses, 26=Travel (gas stations/fuel, flights, hotels, Lodging, Uber/Lyft), 27=Meals & Entertainment (restaurants, coffee, groceries), 28=Utilities (Electric, Gas, Water), 29=Wages (Employees), 30=Telephone / Fax / Lan Line (Verizon, AT&T, T-Mobile), 31=Shipping & Postage (UPS, FedEx, USPS), 32=Printing & Reproduction, 33=Training and Education.
+5. Never give advice on what is tax-deductible, allowable, or claimable.
+6. Date should be formatted as YYYY-MM-DD when possible, or as printed if partial, or null if unreadable.`;
 
 const READ_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -908,7 +451,22 @@ const READ_RESPONSE_SCHEMA = {
           },
           category: {
             type: Type.STRING,
-            description: "Fixed category: Meals, Travel, Lodging, Office, or Other.",
+            enum: [
+              "Meals",
+              "Fuel & Auto",
+              "Travel",
+              "Lodging",
+              "Supplies & Tools",
+              "Office & Utilities",
+              "Other",
+            ],
+            description:
+              "Strict business expense category: Meals, Fuel & Auto, Travel, Lodging, Supplies & Tools, Office & Utilities, or Other.",
+          },
+          schedule_c_line: {
+            type: Type.NUMBER,
+            description:
+              "IRS Schedule C Part II expense section line number from 6 to 33 (e.g. 17=Tools/Equipment, 24=Supplies, 26=Travel/Fuel, 27=Meals & Entertainment, 28=Utilities, 30=Telephone).",
           },
           card_last4: {
             type: Type.STRING,
@@ -944,6 +502,11 @@ const READ_RESPONSE_SCHEMA = {
               required: ["type", "note"],
             },
           },
+          rotation_needed_deg: {
+            type: Type.NUMBER,
+            description:
+              "Clockwise rotation in degrees (0, 90, 180, or 270) needed to orient the input photo upright so receipt text reads horizontally right-side up.",
+          },
         },
         required: [
           "photo_index",
@@ -961,9 +524,11 @@ const READ_RESPONSE_SCHEMA = {
           "tax_id_or_vat",
           "is_tax_invoice",
           "category",
+          "schedule_c_line",
           "card_last4",
           "confidence",
           "flags",
+          "rotation_needed_deg",
         ],
       },
     },
@@ -1000,12 +565,11 @@ const DUPLICATES_RESPONSE_SCHEMA = {
 };
 
 async function startServer() {
-  ensureStorageDirs();
   const app = express();
   app.set("trust proxy", 2);
   const PORT = Number(process.env.PORT) || 3000;
 
-  // Support batches up to 25MB inline payload
+  // Support batches up to 20MB inline payload
   app.use(express.json({ limit: "25mb" }));
   app.use((req, _res, next) => {
     if (req.body && typeof req.body === "object") {
@@ -1014,470 +578,7 @@ async function startServer() {
     next();
   });
 
-  // --- Server-Side Authentication Routes ---
-  app.get("/api/auth/status", (req, res) => {
-    const status = getAuthStatus();
-    const { verified, hasCookie } = extractRequestSession(req);
-    if (verified) {
-      if (Date.now() - verified.iat >= SESSION_SLIDE_INTERVAL_MS) {
-        const refreshed = issueSessionToken(verified.username, verified.sid);
-        setSessionCookie(res, refreshed);
-      }
-      res.json({
-        ...status,
-        authenticated: true,
-        username: verified.username,
-        expiresAt: verified.exp,
-      });
-      return;
-    }
-    if (hasCookie) {
-      clearSessionCookie(res);
-    }
-    res.json({
-      ...status,
-      authenticated: false,
-      username: null,
-      expiresAt: null,
-    });
-  });
-
-  app.post("/api/auth/setup", async (req, res) => {
-    if (!verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: "Cross-site request blocked." });
-      return;
-    }
-
-    const ip = req.ip || "unknown";
-    if (!checkLoginRateLimit(ip)) {
-      res
-        .status(429)
-        .json({ error: "Too many attempts. Please wait 15 minutes and try again." });
-      return;
-    }
-
-    const { username, password } = (req.body || {}) as {
-      username?: unknown;
-      password?: unknown;
-    };
-    const cleanUser =
-      typeof username === "string" ? username.trim() : "";
-    const cleanPass = typeof password === "string" ? password : "";
-
-    if (!cleanUser || cleanUser.length > 64) {
-      res.status(400).json({ error: "Please enter a valid username." });
-      return;
-    }
-    if (cleanPass.length < 8 || cleanPass.length > 128) {
-      res
-        .status(400)
-        .json({ error: "Password must be between 8 and 128 characters." });
-      return;
-    }
-
-    const result = await withStorageLock(() => {
-      if (process.env.ADMIN_PASSWORD?.trim() || readStoredAuthRecordSync()) {
-        return { conflict: true as const };
-      }
-      const salt = crypto.randomBytes(16).toString("hex");
-      const hash = hashPasswordScrypt(cleanPass, salt);
-      const record: StoredAuthRecord = {
-        username: cleanUser,
-        salt,
-        hash,
-        createdAt: new Date().toISOString(),
-      };
-      writeFileAtomicSync(AUTH_FILE, JSON.stringify(record, null, 2));
-      return { conflict: false as const, username: cleanUser };
-    });
-
-    if (result.conflict) {
-      res.status(409).json({
-        error: "Admin account is already configured. Please sign in instead.",
-      });
-      return;
-    }
-
-    clearLoginAttempts(ip);
-    const token = issueSessionToken(result.username);
-    setSessionCookie(res, token);
-    logEvent("Admin account claimed on server storage", {
-      username: result.username,
-    });
-    res.json({
-      token,
-      username: result.username,
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    });
-  });
-
-  app.post("/api/auth/login", (req, res) => {
-    if (!verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: "Cross-site request blocked." });
-      return;
-    }
-
-    const ip = req.ip || "unknown";
-    if (!checkLoginRateLimit(ip)) {
-      res
-        .status(429)
-        .json({ error: "Too many failed login attempts. Please wait 15 minutes." });
-      return;
-    }
-
-    const { username, password } = (req.body || {}) as {
-      username?: unknown;
-      password?: unknown;
-    };
-    const cleanUser =
-      typeof username === "string" ? username.trim() : "";
-    const cleanPass = typeof password === "string" ? password : "";
-
-    const envPassword = process.env.ADMIN_PASSWORD?.trim();
-    const envUsername = process.env.ADMIN_USERNAME?.trim() || "admin";
-
-    if (envPassword) {
-      const valid =
-        timingSafeStringEqual(cleanUser, envUsername) &&
-        timingSafeStringEqual(cleanPass, envPassword);
-      if (!valid) {
-        recordFailedLoginAttempt(ip);
-        res.status(401).json({ error: "Invalid username or password." });
-        return;
-      }
-      clearLoginAttempts(ip);
-      const token = issueSessionToken(envUsername);
-      setSessionCookie(res, token);
-      res.json({
-        token,
-        username: envUsername,
-        expiresAt: Date.now() + SESSION_TTL_MS,
-      });
-      return;
-    }
-
-    const stored = readStoredAuthRecordSync();
-    if (!stored) {
-      res.status(400).json({
-        error: "Admin account has not been set up yet. Complete first-time setup.",
-      });
-      return;
-    }
-
-    const candidateHash = hashPasswordScrypt(cleanPass, stored.salt);
-    const valid =
-      timingSafeStringEqual(cleanUser, stored.username) &&
-      timingSafeStringEqual(candidateHash, stored.hash);
-
-    if (!valid) {
-      recordFailedLoginAttempt(ip);
-      res.status(401).json({ error: "Invalid username or password." });
-      return;
-    }
-
-    clearLoginAttempts(ip);
-    const token = issueSessionToken(stored.username);
-    setSessionCookie(res, token);
-    res.json({
-      token,
-      username: stored.username,
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    });
-  });
-
-  app.post("/api/auth/ping", requireAuth, (req: AuthenticatedRequest, res) => {
-    const refreshed = issueSessionToken(req.authUser!, req.authSid);
-    setSessionCookie(res, refreshed);
-    res.json({
-      ok: true,
-      token: refreshed,
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    });
-  });
-
-  app.post("/api/auth/logout", (req: AuthenticatedRequest, res) => {
-    const { verified, usedCookie } = extractRequestSession(req);
-    if (usedCookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: "Cross-site request blocked." });
-      return;
-    }
-    if (verified) {
-      revokedSessions.set(verified.sid, Date.now() + SESSION_TTL_MS);
-    }
-    clearSessionCookie(res);
-    res.json({ ok: true });
-  });
-
-  // --- Server-Side Persistent Receipt & File Storage Routes ---
-  app.get("/api/storage/state", requireAuth, async (_req, res) => {
-    const state = await withStorageLock(() => readPersistedStateSync());
-    res.json(state);
-  });
-
-  app.post("/api/storage/photos", requireAuth, async (req, res) => {
-    try {
-      const body = (req.body || {}) as {
-        id?: unknown;
-        globalIndex?: unknown;
-        name?: unknown;
-        displayName?: unknown;
-        mimeType?: unknown;
-        width?: unknown;
-        height?: unknown;
-        byteSize?: unknown;
-        status?: unknown;
-        receiptsCount?: unknown;
-        errorText?: unknown;
-        sourceMeta?: unknown;
-        base64Data?: unknown;
-      };
-
-      if (!isSafeStorageId(body.id)) {
-        res.status(400).json({ error: "Invalid photo ID." });
-        return;
-      }
-      if (typeof body.base64Data !== "string" || !body.base64Data) {
-        res.status(400).json({ error: "Missing base64Data for uploaded file." });
-        return;
-      }
-
-      const mimeType =
-        typeof body.mimeType === "string" && body.mimeType.trim()
-          ? body.mimeType.trim().toLowerCase()
-          : "image/jpeg";
-      const ext = extensionForMime(mimeType);
-      const storedFileName = `${body.id}${ext}`;
-      const targetPath = resolveContainedFilePath(storedFileName);
-      if (!targetPath) {
-        res.status(400).json({ error: "Invalid storage file path." });
-        return;
-      }
-
-      const fileBuffer = Buffer.from(body.base64Data, "base64");
-      if (fileBuffer.length === 0 || fileBuffer.length > 25 * 1024 * 1024) {
-        res.status(400).json({ error: "Uploaded file size is invalid or exceeds 25MB." });
-        return;
-      }
-
-      const savedMeta = await withStorageLock(() => {
-        ensureStorageDirs();
-        writeFileAtomicSync(targetPath, fileBuffer);
-
-        const state = readPersistedStateSync();
-        const photoMeta: PersistedPhotoMeta = {
-          id: body.id as string,
-          globalIndex:
-            typeof body.globalIndex === "number" ? body.globalIndex : state.photos.length + 1,
-          name:
-            typeof body.name === "string" && body.name.trim()
-              ? body.name.trim().slice(0, 260)
-              : storedFileName,
-          displayName:
-            typeof body.displayName === "string" && body.displayName.trim()
-              ? body.displayName.trim().slice(0, 260)
-              : storedFileName,
-          mimeType,
-          width: typeof body.width === "number" ? body.width : undefined,
-          height: typeof body.height === "number" ? body.height : undefined,
-          byteSize: fileBuffer.length,
-          status:
-            body.status === "idle" ||
-            body.status === "reading" ||
-            body.status === "done" ||
-            body.status === "error"
-              ? body.status
-              : "done",
-          receiptsCount:
-            typeof body.receiptsCount === "number" ? body.receiptsCount : 0,
-          errorText:
-            typeof body.errorText === "string" ? body.errorText : undefined,
-          sourceMeta:
-            body.sourceMeta && typeof body.sourceMeta === "object"
-              ? (body.sourceMeta as Record<string, unknown>)
-              : undefined,
-          storedFileName,
-        };
-
-        const idx = state.photos.findIndex((p) => p.id === photoMeta.id);
-        if (idx >= 0) {
-          state.photos[idx] = photoMeta;
-        } else {
-          state.photos.push(photoMeta);
-        }
-        state.photos.sort((a, b) => a.globalIndex - b.globalIndex);
-        state.updatedAt = new Date().toISOString();
-        writeFileAtomicSync(STATE_FILE, JSON.stringify(state, null, 2));
-        return photoMeta;
-      });
-
-      res.json({ ok: true, photo: savedMeta });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to store photo";
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  app.put("/api/storage/state", requireAuth, async (req, res) => {
-    try {
-      const body = (req.body || {}) as {
-        photos?: unknown;
-        rows?: unknown;
-        receiptsByPhotoId?: unknown;
-        settings?: {
-          allowAiFallback?: unknown;
-          preferredModel?: unknown;
-        };
-        tokenMeter?: unknown;
-      };
-
-      const saved = await withStorageLock(() => {
-        const current = readPersistedStateSync();
-        const existingStoredNames = new Map<string, string>();
-        for (const p of current.photos) {
-          if (p.id && p.storedFileName) {
-            existingStoredNames.set(p.id, p.storedFileName);
-          }
-        }
-
-        const nextPhotos: PersistedPhotoMeta[] = Array.isArray(body.photos)
-          ? (body.photos as Array<Record<string, unknown>>)
-              .filter((p) => isSafeStorageId(p?.id))
-              .map((p, idx) => {
-                const id = p.id as string;
-                const mimeType =
-                  typeof p.mimeType === "string" && p.mimeType.trim()
-                    ? p.mimeType.trim().toLowerCase()
-                    : "image/jpeg";
-                let candidateStored = existingStoredNames.get(id);
-                if (!candidateStored) {
-                  const defaultName = `${id}${extensionForMime(mimeType)}`;
-                  const diskCandidate = resolveContainedFilePath(defaultName);
-                  if (diskCandidate && fs.existsSync(diskCandidate)) {
-                    candidateStored = defaultName;
-                  }
-                }
-                return {
-                  id,
-                  globalIndex:
-                    typeof p.globalIndex === "number" ? p.globalIndex : idx + 1,
-                  name:
-                    typeof p.name === "string"
-                      ? p.name.slice(0, 260)
-                      : `${id}${extensionForMime(mimeType)}`,
-                  displayName:
-                    typeof p.displayName === "string"
-                      ? p.displayName.slice(0, 260)
-                      : id,
-                  mimeType,
-                  width: typeof p.width === "number" ? p.width : undefined,
-                  height: typeof p.height === "number" ? p.height : undefined,
-                  byteSize:
-                    typeof p.byteSize === "number" ? p.byteSize : undefined,
-                  status:
-                    p.status === "idle" ||
-                    p.status === "reading" ||
-                    p.status === "done" ||
-                    p.status === "error"
-                      ? p.status
-                      : "done",
-                  receiptsCount:
-                    typeof p.receiptsCount === "number" ? p.receiptsCount : 0,
-                  errorText:
-                    typeof p.errorText === "string" ? p.errorText : undefined,
-                  sourceMeta:
-                    p.sourceMeta && typeof p.sourceMeta === "object"
-                      ? (p.sourceMeta as Record<string, unknown>)
-                      : undefined,
-                  storedFileName: candidateStored,
-                };
-              })
-          : current.photos;
-
-        const nextState: PersistedAppState = {
-          version: 1,
-          updatedAt: new Date().toISOString(),
-          photos: nextPhotos,
-          rows: Array.isArray(body.rows) ? body.rows : current.rows,
-          receiptsByPhotoId:
-            body.receiptsByPhotoId && typeof body.receiptsByPhotoId === "object"
-              ? (body.receiptsByPhotoId as Record<string, unknown[]>)
-              : current.receiptsByPhotoId,
-          settings: {
-            allowAiFallback:
-              typeof body.settings?.allowAiFallback === "boolean"
-                ? body.settings.allowAiFallback
-                : current.settings.allowAiFallback,
-            preferredModel:
-              body.settings?.preferredModel === "gemini-4-hydrogen"
-                ? "gemini-4-hydrogen"
-                : body.settings?.preferredModel === "gemini-3.1-flash-lite"
-                ? "gemini-3.1-flash-lite"
-                : current.settings.preferredModel,
-          },
-          tokenMeter:
-            body.tokenMeter !== undefined
-              ? (body.tokenMeter as Record<string, unknown> | null)
-              : current.tokenMeter ?? null,
-        };
-
-        writeFileAtomicSync(STATE_FILE, JSON.stringify(nextState, null, 2));
-        cleanupOrphanedFilesSync(nextState.photos);
-        return nextState;
-      });
-
-      res.json({ ok: true, updatedAt: saved.updatedAt });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "Failed to save state";
-      res.status(500).json({ error: msg });
-    }
-  });
-
-  app.delete("/api/storage/state", requireAuth, async (_req, res) => {
-    await withStorageLock(() => {
-      const current = readPersistedStateSync();
-      const cleared: PersistedAppState = {
-        ...createDefaultPersistedState(),
-        settings: current.settings,
-        tokenMeter: current.tokenMeter ?? null,
-      };
-      writeFileAtomicSync(STATE_FILE, JSON.stringify(cleared, null, 2));
-      cleanupOrphanedFilesSync([]);
-    });
-    res.json({ ok: true });
-  });
-
-  app.get("/api/storage/files/:photoId", requireAuth, async (req, res) => {
-    const { photoId } = req.params;
-    if (!isSafeStorageId(photoId)) {
-      res.status(400).json({ error: "Invalid photo ID." });
-      return;
-    }
-
-    const state = await withStorageLock(() => readPersistedStateSync());
-    const photo = state.photos.find((p) => p.id === photoId);
-    if (!photo) {
-      res.status(404).json({ error: "Stored receipt file not found." });
-      return;
-    }
-
-    const storedName =
-      photo.storedFileName || `${photo.id}${extensionForMime(photo.mimeType)}`;
-    const filePath = resolveContainedFilePath(storedName);
-    if (!filePath || !fs.existsSync(filePath)) {
-      res.status(404).json({ error: "Stored receipt file missing on disk." });
-      return;
-    }
-
-    res.sendFile(filePath, {
-      headers: {
-        "Content-Type": photo.mimeType || "application/octet-stream",
-        "Content-Disposition": "inline",
-        "Cache-Control": "private, max-age=3600",
-      },
-    });
-  });
-
-  app.get("/api/workspace-config", requireAuth, (_req, res) => {
+  app.get("/api/workspace-config", (_req, res) => {
     const devEnv = readDevEnvJson();
     let firebaseConfig: Record<string, unknown> | null = null;
     const configCandidates = [
@@ -1559,7 +660,7 @@ async function startServer() {
     res.status(404).json({ error: "Not found" });
   });
 
-  app.post("/api/test-gemini", requireAuth, async (req, res) => {
+  app.post("/api/test-gemini", async (req, res) => {
     const startTime = Date.now();
     try {
       const { preferredModel } = (req.body || {}) as {
@@ -1595,18 +696,28 @@ async function startServer() {
     }
   });
 
-  app.post("/api/read-receipts", requireAuth, async (req, res) => {
+  app.post("/api/read-receipts", async (req, res) => {
     const startTime = Date.now();
     try {
-      const { photos, allowAiFallback = true, preferredModel } = req.body as {
+      const {
+        photos,
+        allowAiFallback = false,
+        preferredModel,
+        vendorRules = {},
+      } = req.body as {
         photos: Array<{
           globalIndex: number;
           totalPhotos: number;
           mimeType: string;
           base64Data: string;
+          ocrBase64Data?: string;
+          ocrRotated90Base64Data?: string;
+          likelySideways?: boolean;
+          fileName?: string;
         }>;
         allowAiFallback?: boolean;
         preferredModel?: string;
+        vendorRules?: VendorCategoryRuleMap;
       };
 
       if (!photos || !Array.isArray(photos) || photos.length === 0) {
@@ -1625,11 +736,11 @@ async function startServer() {
         totalKB,
       });
 
-      // Stage 1: Parse every receipt locally first (PDF text + Tesseract OCR) — 0 AI tokens!
+      // Stage 1: Parse every receipt locally first (multi-page PDF, scanned PDF JPEGs, 2-pass adaptive OCR) — 0 AI tokens!
       const localResults = await Promise.all(
         photos.map(async (photo) => ({
           photo,
-          attempt: await tryParsePhotoLocally(photo),
+          attempt: await tryParsePhotoLocally(photo, vendorRules),
         }))
       );
 
@@ -1637,17 +748,64 @@ async function startServer() {
       const needsAi: typeof localResults = [];
 
       for (const item of localResults) {
-        if (item.attempt.confident && item.attempt.receipt) {
-          solvedLocally.push(item.attempt.receipt);
+        if (item.attempt.confident && item.attempt.receipts.length > 0) {
+          solvedLocally.push(...item.attempt.receipts);
         } else {
           needsAi.push(item);
         }
       }
 
+      const buildLocalDraftsForPending = (): LocalParsedReceipt[] =>
+        needsAi.flatMap(({ photo, attempt }): LocalParsedReceipt[] => {
+          if (attempt.receipts.length > 0) {
+            return attempt.receipts;
+          }
+          return [
+            {
+              photo_index: photo.globalIndex,
+              box_2d: [25, 25, 975, 975],
+              merchant: null,
+              date: null,
+              time: null,
+              item_count: null,
+              printed_total: null,
+              handwritten_tip: null,
+              final_total: null,
+              currency: "USD",
+              tax: null,
+              tax_label: null,
+              tax_id_or_vat: null,
+              is_tax_invoice: null,
+              category: "Other",
+              card_last4: null,
+              confidence: {
+                merchant: 0.2,
+                date: 0.2,
+                printed_total: 0.2,
+                handwritten_tip: 0.9,
+                currency: 0.9,
+                tax: 0.9,
+              },
+              flags: [
+                {
+                  type: "unreadable_field",
+                  note:
+                    attempt.reason ||
+                    "Could not read locally — click to verify or edit fields manually",
+                },
+              ],
+              parse_method:
+                photo.mimeType === "application/pdf"
+                  ? "local_pdf"
+                  : "local_ocr",
+            },
+          ];
+        });
+
       logEvent("LOCAL PARSE SUMMARY", {
-        total: photos.length,
-        solvedLocally: solvedLocally.length,
-        needsAiFallback: needsAi.length,
+        totalFiles: photos.length,
+        solvedLocallyReceipts: solvedLocally.length,
+        needsAiFallbackFiles: needsAi.length,
         reasons: needsAi.map((x) => ({
           idx: x.photo.globalIndex,
           reason: x.attempt.reason,
@@ -1673,48 +831,9 @@ async function startServer() {
         return;
       }
 
-      // If user chose Local-Only mode (no AI), return best-effort local drafts for manual review
+      // If user chose Local-Only mode (no AI), return best-effort local drafts immediately
       if (!allowAiFallback) {
-        const localDrafts = needsAi.map(({ photo, attempt }) => {
-          if (attempt.receipt) {
-            return attempt.receipt;
-          }
-          return {
-            photo_index: photo.globalIndex,
-            box_2d: [25, 25, 975, 975],
-            merchant: null,
-            date: null,
-            time: null,
-            item_count: null,
-            printed_total: null,
-            handwritten_tip: null,
-            final_total: null,
-            currency: "USD",
-            tax: null,
-            tax_label: null,
-            tax_id_or_vat: null,
-            is_tax_invoice: null,
-            category: "Other",
-            card_last4: null,
-            confidence: {
-              merchant: 0.2,
-              date: 0.2,
-              printed_total: 0.2,
-              handwritten_tip: 0.9,
-              currency: 0.9,
-              tax: 0.9,
-            },
-            flags: [
-              {
-                type: "unreadable_field",
-                note: attempt.reason || "Could not read locally — enter manually or enable Gemini free-tier fallback",
-              },
-            ],
-            parse_method:
-              photo.mimeType === "application/pdf" ? "local_pdf" : "local_ocr",
-          };
-        });
-
+        const localDrafts = buildLocalDraftsForPending();
         res.json({
           receipts: [...solvedLocally, ...localDrafts],
           stats: {
@@ -1745,8 +864,23 @@ async function startServer() {
         )
         .join("\n");
 
+      const vendorHintLines = Object.values(vendorRules || {})
+        .slice(0, 80)
+        .map((entry) => {
+          const sec = SCHEDULE_C_SECTIONS.find((s) => s.line === entry.scheduleCLine);
+          return `- "${entry.vendorName}" => category "${entry.category}"${
+            sec ? `, schedule_c_line ${sec.line} (${sec.name})` : ""
+          }`;
+        });
+      const vendorRulePromptBlock =
+        vendorHintLines.length > 0
+          ? `\n\nUser-trained vendor rules (MUST apply these exact category & schedule_c_line whenever a receipt matches these vendors):\n${vendorHintLines.join(
+              "\n"
+            )}`
+          : "";
+
       parts.push({
-        text: `Examine the following ${aiPhotos.length} photo(s) of receipts.\n${indexDescriptions}\n\nFind every physical receipt in each photo, box it with box_2d = [ymin, xmin, ymax, xmax] (0-1000), and extract all fields strictly following the schema.`,
+        text: `Examine the following ${aiPhotos.length} photo(s) of receipts.\n${indexDescriptions}\n\nFind every physical receipt in each photo, box it with box_2d = [ymin, xmin, ymax, xmax] (0-1000), and extract all fields (including category and schedule_c_line 6–33) strictly following the schema.${vendorRulePromptBlock}`,
       });
 
       for (const photo of aiPhotos) {
@@ -1761,48 +895,101 @@ async function startServer() {
         });
       }
 
-      const { response, modelUsed } = await generateWithModelFallback(
-        {
-          contents: { parts },
-          config: {
-            systemInstruction: READ_SYSTEM_INSTRUCTION,
-            responseMimeType: "application/json",
-            responseSchema: READ_RESPONSE_SCHEMA,
+      try {
+        const { response, modelUsed } = await generateWithModelFallback(
+          {
+            contents: { parts },
+            config: {
+              systemInstruction: READ_SYSTEM_INSTRUCTION,
+              responseMimeType: "application/json",
+              responseSchema: READ_RESPONSE_SCHEMA,
+            },
           },
-        },
-        preferredModel
-      );
+          preferredModel
+        );
 
-      const parsed = parseJsonSafely<{ receipts: Record<string, unknown>[] }>(
-        response.text,
-        { receipts: [] }
-      );
-      const aiReceipts = (Array.isArray(parsed.receipts) ? parsed.receipts : []).map(
-        (r) => ({
-          ...r,
-          parse_method: "ai_fallback",
-        })
-      );
+        const parsed = parseJsonSafely<{ receipts: Record<string, unknown>[] }>(
+          response.text,
+          { receipts: [] }
+        );
+        const aiReceipts = (
+          Array.isArray(parsed.receipts) ? parsed.receipts : []
+        ).map((r) => {
+          const merchantStr = typeof r.merchant === "string" ? r.merchant : null;
+          const rawCategory = typeof r.category === "string" ? r.category : null;
+          const resolvedCategory = resolveReceiptCategory(
+            rawCategory,
+            merchantStr,
+            "",
+            vendorRules
+          );
+          const resolvedSection = resolveScheduleCLine(
+            r.schedule_c_line,
+            merchantStr,
+            resolvedCategory,
+            "",
+            vendorRules
+          );
+          const rawRot = Number(r.rotation_needed_deg);
+          const detectedRotation =
+            rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
+          return {
+            ...r,
+            category: resolvedCategory,
+            schedule_c_line: resolvedSection,
+            parse_method: "ai_fallback",
+            detected_rotation_deg: detectedRotation,
+          };
+        });
 
-      const elapsedMs = Date.now() - startTime;
-      const usage = extractUsageMetadata(response);
-      logEvent("DONE /api/read-receipts", {
-        model: modelUsed,
-        localCount: solvedLocally.length,
-        aiCount: aiReceipts.length,
-        usage,
-        elapsedMs,
-      });
-
-      res.json({
-        receipts: [...solvedLocally, ...aiReceipts],
-        stats: {
+        const elapsedMs = Date.now() - startTime;
+        const usage = extractUsageMetadata(response);
+        logEvent("DONE /api/read-receipts", {
+          model: modelUsed,
           localCount: solvedLocally.length,
           aiCount: aiReceipts.length,
-          modelUsed,
-        },
-        usage,
-      });
+          usage,
+          elapsedMs,
+        });
+
+        res.json({
+          receipts: [...solvedLocally, ...aiReceipts],
+          stats: {
+            localCount: solvedLocally.length,
+            aiCount: aiReceipts.length,
+            modelUsed,
+          },
+          usage,
+        });
+      } catch (aiErr: unknown) {
+        const info = classifyGeminiError(aiErr);
+        // Never fail the user's receipt upload if Gemini credits are depleted (402) or rate-limited (429):
+        // seamlessly return our best-effort local parsed receipts so the workflow stays uninterrupted!
+        if (info.isBillingDepleted || info.httpStatus === 429 || info.httpStatus === 401) {
+          const localDrafts = buildLocalDraftsForPending();
+          logEvent("FALLBACK TO LOCAL DRAFTS /api/read-receipts", {
+            httpStatus: info.httpStatus,
+            returnedLocalReceipts: solvedLocally.length + localDrafts.length,
+          });
+          res.json({
+            receipts: [...solvedLocally, ...localDrafts],
+            stats: {
+              localCount: solvedLocally.length + localDrafts.length,
+              aiCount: 0,
+              modelUsed: null,
+              fallbackNotice: info.message,
+            },
+            usage: {
+              promptTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              requestsMade: 0,
+            },
+          });
+          return;
+        }
+        throw aiErr;
+      }
     } catch (error: unknown) {
       const elapsedMs = Date.now() - startTime;
       const info = classifyGeminiError(error);
@@ -1815,7 +1002,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/check-duplicates", requireAuth, async (req, res) => {
+  app.post("/api/check-duplicates", async (req, res) => {
     const startTime = Date.now();
     try {
       const { rows } = req.body as {

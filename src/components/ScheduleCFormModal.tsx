@@ -1,6 +1,10 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type { ComputedRow, ReconciliationResult } from "../types";
-import { formatCurrencyAmount } from "../utils/engine";
+import {
+  SCHEDULE_C_SECTIONS,
+  resolveScheduleCLine,
+} from "../utils/categorizer";
+import { formatCurrencyAmount, formatDisplayDate } from "../utils/engine";
 
 interface ScheduleCFormModalProps {
   computedRows: ComputedRow[];
@@ -8,6 +12,7 @@ interface ScheduleCFormModalProps {
   initialYear?: string;
   isOpen: boolean;
   onClose: () => void;
+  onSelectScheduleCLine?: (line: number) => void;
 }
 
 // Pre-populated 1099 income from caseworker email (Gee Indig / mango.tax)
@@ -21,166 +26,71 @@ const DEFAULT_1099_INCOME: Record<string, number> = {
   "2026": 0,
 };
 
-// Schedule C Line mapping from receipt categories and merchant keywords
-function mapReceiptToScheduleCLine(row: ComputedRow): { line: number; name: string } {
-  const merchant = (row.merchant || "").toLowerCase();
-  const cat = row.category;
-
-  if (merchant.includes("ad") || merchant.includes("google ads") || merchant.includes("facebook") || merchant.includes("meta") || merchant.includes("marketing")) {
-    return { line: 6, name: "Advertising" };
-  }
-  if (merchant.includes("account") || merchant.includes("cpa") || merchant.includes("tax") || merchant.includes("bookkeep")) {
-    return { line: 7, name: "Accounting" };
-  }
-  if (merchant.includes("bank") || merchant.includes("fee") || merchant.includes("stripe") || merchant.includes("paypal")) {
-    return { line: 8, name: "Bank Charges" };
-  }
-  if (merchant.includes("clean") || merchant.includes("janitor")) {
-    return { line: 9, name: "Cleaning" };
-  }
-  if (merchant.includes("contract") || merchant.includes("subcontract") || merchant.includes("labor") || merchant.includes("freelance")) {
-    return { line: 10, name: "Contract Labor" };
-  }
-  if (merchant.includes("insurance") || merchant.includes("liability")) {
-    return { line: 12, name: "Insurance" };
-  }
-  if (merchant.includes("loan") || merchant.includes("interest")) {
-    return { line: 13, name: "Business Loan Interest" };
-  }
-  if (merchant.includes("legal") || merchant.includes("attorney") || merchant.includes("law")) {
-    return { line: 14, name: "Legal & Professional Fees" };
-  }
-  if (merchant.includes("parking") || merchant.includes("toll") || merchant.includes("uber") || merchant.includes("lyft") || merchant.includes("parking")) {
-    return { line: 15, name: "Parking Fees & Tolls" };
-  }
-  if (merchant.includes("book") || merchant.includes("subscription") || merchant.includes("software") || merchant.includes("saas")) {
-    return { line: 16, name: "Books & Subscriptions" };
-  }
-  if (merchant.includes("tool") || merchant.includes("equipment") || merchant.includes("hardware")) {
-    return { line: 17, name: "Tools / Equipment" };
-  }
-  if (merchant.includes("internet") || merchant.includes("cable") || merchant.includes("wifi") || merchant.includes("fiber")) {
-    return { line: 18, name: "Internet / Cable" };
-  }
-  if (merchant.includes("computer") || merchant.includes("software") || merchant.includes("apple") || merchant.includes("dell")) {
-    return { line: 19, name: "Computer Services & Supplies" };
-  }
-  if (merchant.includes("rent") || merchant.includes("lease") || merchant.includes("office space")) {
-    return { line: 21, name: "Office Rent/Lease" };
-  }
-  if (merchant.includes("repair") || merchant.includes("maintenance") || merchant.includes("fix")) {
-    return { line: 23, name: "Repairs & Maintenance" };
-  }
-  if (merchant.includes("tax") || merchant.includes("license") || merchant.includes("permit")) {
-    return { line: 25, name: "Taxes & Licenses" };
-  }
-  if (cat === "Travel" || merchant.includes("hotel") || merchant.includes("airline") || merchant.includes("flight") || merchant.includes("airbnb")) {
-    return { line: 26, name: "Travel" };
-  }
-  if (cat === "Meals" || merchant.includes("restaurant") || merchant.includes("cafe") || merchant.includes("coffee") || merchant.includes("dinner") || merchant.includes("lunch")) {
-    return { line: 27, name: "Meals & Entertainment" };
-  }
-  if (merchant.includes("electric") || merchant.includes("gas") || merchant.includes("water") || merchant.includes("utility")) {
-    return { line: 28, name: "Utilities" };
-  }
-  if (merchant.includes("phone") || merchant.includes("verizon") || merchant.includes("at&t") || merchant.includes("t-mobile")) {
-    return { line: 30, name: "Telephone / Fax / Lan Line" };
-  }
-  if (merchant.includes("ship") || merchant.includes("post") || merchant.includes("ups") || merchant.includes("fedex") || merchant.includes("usps")) {
-    return { line: 31, name: "Shipping & Postage" };
-  }
-  if (merchant.includes("print") || merchant.includes("copy") || merchant.includes("sign")) {
-    return { line: 32, name: "Printing & Reproduction" };
-  }
-  if (merchant.includes("train") || merchant.includes("course") || merchant.includes("education")) {
-    return { line: 33, name: "Training and Education" };
-  }
-
-  // Fallback defaults based on category
-  const cStr = String(cat);
-  if (cStr === "Office") return { line: 20, name: "Office Expenses" };
-  if (cStr === "Lodging" || cStr === "Travel") return { line: 26, name: "Travel" };
-  if (cStr === "Meals") return { line: 27, name: "Meals & Entertainment" };
-  return { line: 24, name: "Supplies" };
-}
-
-const SCHEDULE_C_EXPENSES: Array<{ line: number; name: string }> = [
-  { line: 6, name: "Advertising" },
-  { line: 7, name: "Accounting" },
-  { line: 8, name: "Bank Charges" },
-  { line: 9, name: "Cleaning" },
-  { line: 10, name: "Contract Labor" },
-  { line: 11, name: "Depreciation" },
-  { line: 12, name: "Insurance" },
-  { line: 13, name: "Business Loan Interest" },
-  { line: 14, name: "Legal & Professional Fees" },
-  { line: 15, name: "Parking Fees & Tolls" },
-  { line: 16, name: "Books & Subscriptions" },
-  { line: 17, name: "Tools / Equipment" },
-  { line: 18, name: "Internet / Cable" },
-  { line: 19, name: "Computer Services & Supplies" },
-  { line: 20, name: "Office Expenses" },
-  { line: 21, name: "Office Rent/Lease" },
-  { line: 22, name: "Rental of Equipment/Machinery" },
-  { line: 23, name: "Repairs & Maintenance" },
-  { line: 24, name: "Supplies" },
-  { line: 25, name: "Taxes & Licenses" },
-  { line: 26, name: "Travel" },
-  { line: 27, name: "Meals & Entertainment" },
-  { line: 28, name: "Utilities (Electric, Gas, Water)" },
-  { line: 29, name: "Wages (Employees)" },
-  { line: 30, name: "Telephone / Fax / Lan Line" },
-  { line: 31, name: "Shipping & Postage" },
-  { line: 32, name: "Printing & Reproduction" },
-  { line: 33, name: "Training and Education" },
-];
+const ALL_YEARS_DEFAULT_INCOME = Object.values(DEFAULT_1099_INCOME).reduce(
+  (sum, v) => sum + v,
+  0
+);
 
 export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
   computedRows,
   reconciliation,
-  initialYear = "2025",
+  initialYear = "all",
   isOpen,
   onClose,
+  onSelectScheduleCLine,
 }) => {
-  const [selectedYear, setSelectedYear] = useState<string>(initialYear);
+  const [selectedYear, setSelectedYear] = useState<string>(initialYear || "all");
+  const [expandedLine, setExpandedLine] = useState<number | null>(null);
   useEffect(() => {
     if (isOpen && initialYear) {
       setSelectedYear(initialYear);
+      setExpandedLine(null);
     }
   }, [isOpen, initialYear]);
-  const [customIncomeMap, setCustomIncomeMap] = useState<Record<string, number>>(DEFAULT_1099_INCOME);
+  const [customIncomeMap, setCustomIncomeMap] = useState<Record<string, number>>({
+    ...DEFAULT_1099_INCOME,
+    all: ALL_YEARS_DEFAULT_INCOME,
+  });
   const [businessName, setBusinessName] = useState<string>("Gilberto's Consulting Services");
   const [einOrSsn, setEinOrSsn] = useState<string>("***-**-1234");
   const [businessType, setBusinessType] = useState<string>("Professional Services");
 
   // Extract available years
   const availableYears = useMemo(() => {
-    return ["2020", "2021", "2022", "2023", "2024", "2025", "2026"];
+    return ["all", "2026", "2025", "2024", "2023", "2022", "2021", "2020"];
   }, []);
 
-  // Filter rows by selected year
+  // Filter rows by selected year (or show all non-excluded receipts)
   const yearRows = useMemo(() => {
     return computedRows.filter((r) => {
       if (r.excluded) return false;
+      if (selectedYear === "all") return true;
       if (!r.date) return selectedYear === "2025" || selectedYear === "2026";
       return r.date.startsWith(selectedYear);
     });
   }, [computedRows, selectedYear]);
 
-  // Aggregate expenses into Schedule C line numbers (6 through 33)
-  const lineTotals = useMemo(() => {
+  // Aggregate expenses & matched receipts into Schedule C line numbers (6 through 33)
+  const { lineTotals, lineReceipts } = useMemo(() => {
     const totals: Record<number, number> = {};
-    SCHEDULE_C_EXPENSES.forEach((item) => {
+    const receiptsByLine: Record<number, ComputedRow[]> = {};
+    SCHEDULE_C_SECTIONS.forEach((item) => {
       totals[item.line] = 0;
+      receiptsByLine[item.line] = [];
     });
 
     yearRows.forEach((r) => {
-      const amt = r.converted_main_total !== null ? r.converted_main_total : r.code_calculated_total;
-      const mapped = mapReceiptToScheduleCLine(r);
-      totals[mapped.line] = (totals[mapped.line] || 0) + amt;
+      const amt =
+        r.converted_main_total !== null
+          ? r.converted_main_total
+          : r.code_calculated_total;
+      const line = resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category);
+      totals[line] = (totals[line] || 0) + amt;
+      if (!receiptsByLine[line]) receiptsByLine[line] = [];
+      receiptsByLine[line].push(r);
     });
 
-    return totals;
+    return { lineTotals: totals, lineReceipts: receiptsByLine };
   }, [yearRows]);
 
   const totalExpenses = useMemo(() => {
@@ -204,6 +114,97 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
 
   if (!isOpen) return null;
 
+  const selectedYearLabel =
+    selectedYear === "all" ? "All Years 2020–2026" : selectedYear;
+
+  const renderSectionRow = (item: { line: number; name: string }) => {
+    const amt = lineTotals[item.line] || 0;
+    const matched = lineReceipts[item.line] || [];
+    const isExpanded = expandedLine === item.line;
+    return (
+      <div key={item.line} className="bg-white">
+        <div
+          onClick={() => {
+            if (matched.length > 0) {
+              setExpandedLine(isExpanded ? null : item.line);
+            }
+          }}
+          className={`flex items-center justify-between px-4 py-2 ${
+            matched.length > 0
+              ? "cursor-pointer hover:bg-[#F2F7FF]/70 transition"
+              : ""
+          }`}
+        >
+          <span className="text-[12.5px] flex items-center gap-2 min-w-0">
+            <span className="truncate">
+              <strong className="font-mono">{item.line}.</strong> {item.name}
+            </span>
+            {matched.length > 0 && (
+              <span className="text-[11px] font-mono bg-[#E5F0FF] text-[#006EFF] px-1.5 py-0.5 rounded shrink-0">
+                {matched.length}
+              </span>
+            )}
+          </span>
+          <span
+            className={`tabular-nums font-medium text-[13px] shrink-0 ${
+              amt > 0 ? "text-[#006EFF]" : "text-[#006EFF]/60"
+            }`}
+          >
+            {amt > 0
+              ? formatCurrencyAmount(amt, reconciliation.mainCurrency)
+              : "$0.00"}
+          </span>
+        </div>
+
+        {isExpanded && matched.length > 0 && (
+          <div className="bg-[#F2F7FF]/70 border-t border-[#006EFF]/10 px-4 py-2 space-y-1.5 text-[12px]">
+            <div className="flex items-center justify-between gap-2 text-[#006EFF]/80">
+              <span>
+                {matched.length} {matched.length === 1 ? "receipt" : "receipts"} in{" "}
+                Line {item.line}
+              </span>
+              {onSelectScheduleCLine && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectScheduleCLine(item.line);
+                    onClose();
+                  }}
+                  className="shoebox-link text-[12px] font-medium text-[#006EFF] cursor-pointer"
+                >
+                  Open in All Receipts →
+                </button>
+              )}
+            </div>
+            <div className="max-h-36 overflow-y-auto space-y-1">
+              {matched.map((r) => {
+                const rAmt =
+                  r.converted_main_total !== null
+                    ? r.converted_main_total
+                    : r.code_calculated_total;
+                return (
+                  <div
+                    key={r.id}
+                    className="flex items-center justify-between gap-2 text-[#006EFF]"
+                  >
+                    <span className="truncate">
+                      #{r.row} · {r.merchant || "Unnamed"} (
+                      {formatDisplayDate(r.date)})
+                    </span>
+                    <span className="tabular-nums font-medium shrink-0">
+                      {formatCurrencyAmount(rAmt, reconciliation.mainCurrency)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm overflow-y-auto">
       <div className="bg-white text-[#006EFF] w-full max-w-5xl rounded-[16px] shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
@@ -214,7 +215,7 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
               IRS Schedule C (Profit &amp; Loss From Business) Form Assistant
             </span>
             <h2 className="text-[22px] font-medium tracking-tight m-0 mt-0.5">
-              SnapTax Schedule C Tax Form Filler ({selectedYear})
+              SnapTax Schedule C Tax Form Filler ({selectedYearLabel})
             </h2>
           </div>
           <button
@@ -239,7 +240,13 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
               >
                 {availableYears.map((yr) => (
                   <option key={yr} value={yr}>
-                    Tax Year {yr} {DEFAULT_1099_INCOME[yr] ? `(1099: $${DEFAULT_1099_INCOME[yr].toLocaleString()})` : ""}
+                    {yr === "all"
+                      ? `All Years 2020–2026 (1099: $${ALL_YEARS_DEFAULT_INCOME.toLocaleString()})`
+                      : `Tax Year ${yr}${
+                          DEFAULT_1099_INCOME[yr]
+                            ? ` (1099: $${DEFAULT_1099_INCOME[yr].toLocaleString()})`
+                            : ""
+                        }`}
                   </option>
                 ))}
               </select>
@@ -305,7 +312,7 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
             </div>
             <div className="divide-y divide-[#006EFF]/15 bg-white">
               <div className="flex items-center justify-between px-4 py-2.5">
-                <span className="font-medium">1. Gross Receipts or Sales (1099-Misc &amp; Other Income for {selectedYear})</span>
+                <span className="font-medium">1. Gross Receipts or Sales (1099-Misc &amp; Other Income for {selectedYearLabel})</span>
                 <span className="font-medium tabular-nums text-[15px]">{formatCurrencyAmount(grossIncome, reconciliation.mainCurrency)}</span>
               </div>
               <div className="flex items-center justify-between px-4 py-2.5 text-[#006EFF]/75">
@@ -321,8 +328,11 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
 
           {/* Part II: Expenses (Lines 6 through 33) */}
           <div className="border border-[#006EFF]/30 rounded-[10px] overflow-hidden">
-            <div className="bg-[#006EFF] text-white px-4 py-2 font-medium text-[14px] flex items-center justify-between">
-              <span>Part II: Expenses (Auto-populated from {yearRows.length} scanned receipts for {selectedYear})</span>
+            <div className="bg-[#006EFF] text-white px-4 py-2 font-medium text-[14px] flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Part II: Expenses (Auto-populated from {yearRows.length} scanned{" "}
+                {yearRows.length === 1 ? "receipt" : "receipts"} for {selectedYearLabel})
+              </span>
               <span className="text-[12px] font-mono-badge bg-white/20 px-2 py-0.5 rounded text-white">
                 Total Expenses: {formatCurrencyAmount(totalExpenses, reconciliation.mainCurrency)}
               </span>
@@ -331,36 +341,16 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 divide-x divide-y md:divide-y-0 divide-[#006EFF]/15 bg-white">
               {/* Left Column: Lines 6-19 */}
               <div className="divide-y divide-[#006EFF]/10">
-                {SCHEDULE_C_EXPENSES.slice(0, 14).map((item) => {
-                  const amt = lineTotals[item.line] || 0;
-                  return (
-                    <div key={item.line} className="flex items-center justify-between px-4 py-2">
-                      <span className="text-[12.5px]">
-                        <strong className="font-mono">{item.line}.</strong> {item.name}
-                      </span>
-                      <span className="tabular-nums font-medium text-[13px]">
-                        {amt > 0 ? formatCurrencyAmount(amt, reconciliation.mainCurrency) : "$0.00"}
-                      </span>
-                    </div>
-                  );
-                })}
+                {SCHEDULE_C_SECTIONS.slice(0, 14).map((item) =>
+                  renderSectionRow(item)
+                )}
               </div>
 
               {/* Right Column: Lines 20-33 */}
               <div className="divide-y divide-[#006EFF]/10">
-                {SCHEDULE_C_EXPENSES.slice(14, 28).map((item) => {
-                  const amt = lineTotals[item.line] || 0;
-                  return (
-                    <div key={item.line} className="flex items-center justify-between px-4 py-2">
-                      <span className="text-[12.5px]">
-                        <strong className="font-mono">{item.line}.</strong> {item.name}
-                      </span>
-                      <span className="tabular-nums font-medium text-[13px]">
-                        {amt > 0 ? formatCurrencyAmount(amt, reconciliation.mainCurrency) : "$0.00"}
-                      </span>
-                    </div>
-                  );
-                })}
+                {SCHEDULE_C_SECTIONS.slice(14, 28).map((item) =>
+                  renderSectionRow(item)
+                )}
               </div>
             </div>
           </div>

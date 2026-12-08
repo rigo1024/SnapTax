@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type { ComputedRow, ReconciliationResult } from "../types";
+import { ALL_RECEIPT_CATEGORIES } from "../utils/categorizer";
 import { formatCurrencyAmount, formatDisplayDate, generateReceiptsCsv } from "../utils/engine";
 
 interface TaxReportModalProps {
@@ -52,13 +53,10 @@ export const TaxReportModal: React.FC<TaxReportModalProps> = ({
 
   // Compute category totals for the selected year
   const yearCategoryTotals = useMemo(() => {
-    const totals: Record<string, number> = {
-      Meals: 0,
-      Travel: 0,
-      Lodging: 0,
-      Office: 0,
-      Other: 0,
-    };
+    const totals: Record<string, number> = {};
+    for (const cat of ALL_RECEIPT_CATEGORIES) {
+      totals[cat] = 0;
+    }
     yearRows.forEach((r) => {
       const cat = r.category || "Other";
       const amt = r.converted_main_total !== null ? r.converted_main_total : r.code_calculated_total;
@@ -199,7 +197,7 @@ export const TaxReportModal: React.FC<TaxReportModalProps> = ({
             <h3 className="text-[16px] font-medium text-[#006EFF] mb-3">
               Expenses by Tax Category ({selectedYear === "all" ? "All Years" : selectedYear})
             </h3>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
               {Object.entries(yearCategoryTotals).map(([cat, amt]) => {
                 const pct = yearTotalAmount > 0 ? (amt / yearTotalAmount) * 100 : 0;
                 return (

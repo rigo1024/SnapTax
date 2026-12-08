@@ -7,7 +7,6 @@ import {
   ShieldCheck,
   AlertTriangle,
 } from "lucide-react";
-import { authorizedFetch } from "../utils/authSession";
 import {
   DAILY_FREE_QUOTA_LIMIT,
   type FreeGeminiModel,
@@ -65,7 +64,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await authorizedFetch("/api/test-gemini", {
+      const res = await fetch("/api/test-gemini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preferredModel }),
@@ -367,7 +366,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[14px] font-semibold text-slate-900">
-                  100% Local-Only Mode (Zero AI)
+                  100% Local-Only Mode (Smart Engine · Zero AI)
                 </span>
                 {!allowAiFallback && (
                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-600 text-white">
@@ -376,7 +375,7 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
                 )}
               </div>
               <p className="m-0 text-[12.5px] text-slate-600 mt-1.5 leading-relaxed">
-                Never makes external Gemini API calls. Runs purely on local PDF text extraction &amp; Tesseract OCR — missing fields can be edited manually.
+                Zero external API calls. Uses shadow-removal image enhancement, 2-pass adaptive OCR, multi-page &amp; CamScanner PDF extraction, 150+ US/TX merchants, and math-verified totals/tax.
               </p>
             </button>
           </div>

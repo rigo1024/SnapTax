@@ -1,11 +1,11 @@
 import React, { useMemo, useState } from "react";
 import type { ComputedRow, ReconciliationResult, UploadedPhoto } from "../types";
+import { ALL_RECEIPT_CATEGORIES } from "../utils/categorizer";
 import { formatCurrencyAmount } from "../utils/engine";
 
 interface SaaSOverviewProps {
   photos: UploadedPhoto[];
   computedRows: ComputedRow[];
-  allComputedRows?: ComputedRow[];
   allRowsCount: number;
   reconciliation: ReconciliationResult;
   selectedTaxYear: string;
@@ -18,16 +18,49 @@ interface SaaSOverviewProps {
   onSnapReceiptClick: () => void;
   onCameraClick: () => void;
   onSelectReceipt: (rowNum: number) => void;
+  onInspectPhoto?: (photo: UploadedPhoto) => void;
+  onPreviewPhoto?: (photoId: string) => void;
+  onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
   onDeletePhoto?: (photoId: string) => void;
-  duplicateCount?: number;
-  onReviewDuplicates?: () => void;
-  onDeleteDuplicates?: () => void;
 }
+
+const PhotoThumb: React.FC<{ photo: UploadedPhoto }> = ({ photo }) => {
+  const [fallbackBase64, setFallbackBase64] = useState(false);
+  const src =
+    !fallbackBase64 && photo.objectUrl
+      ? photo.objectUrl
+      : photo.base64Data
+      ? `data:${photo.mimeType || "image/jpeg"};base64,${photo.base64Data}`
+      : "";
+  const rotation = (((photo.rotation ?? 0) % 360) + 360) % 360;
+
+  if (!src) {
+    return (
+      <span className="text-[12px] text-[#006EFF]/60">
+        Receipt #{photo.globalIndex}
+      </span>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={photo.displayName}
+      referrerPolicy="no-referrer"
+      onError={() => {
+        if (!fallbackBase64 && photo.base64Data) {
+          setFallbackBase64(true);
+        }
+      }}
+      style={rotation ? { transform: `rotate(${rotation}deg)` } : undefined}
+      className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
+    />
+  );
+};
 
 export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   photos,
   computedRows,
-  allComputedRows,
   allRowsCount,
   reconciliation,
   selectedTaxYear,
@@ -38,13 +71,12 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   onSnapReceiptClick,
   onCameraClick,
   onSelectReceipt,
+  onInspectPhoto,
+  onPreviewPhoto,
+  onRotatePhoto,
   onDeletePhoto,
-  duplicateCount = 0,
-  onReviewDuplicates,
-  onDeleteDuplicates,
 }) => {
   const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
-  const [confirmDeleteDups, setConfirmDeleteDups] = useState<boolean>(false);
   const activeRows = useMemo(
     () => computedRows.filter((r) => !r.excluded),
     [computedRows]
@@ -69,13 +101,10 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   );
 
   const categoryTotals = useMemo(() => {
-    const totals: Record<string, number> = {
-      Meals: 0,
-      Travel: 0,
-      Lodging: 0,
-      Office: 0,
-      Other: 0,
-    };
+    const totals: Record<string, number> = {};
+    for (const cat of ALL_RECEIPT_CATEGORIES) {
+      totals[cat] = 0;
+    }
     for (const r of activeRows) {
       const amt =
         r.converted_main_total !== null
@@ -191,62 +220,6 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
         </div>
       </div>
 
-      {/* Duplicate Cleanup Quick Banner */}
-      {duplicateCount > 0 && (
-        <div className="bg-amber-50 border border-amber-300 rounded-[14px] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
-          <div className="text-[13.5px] text-amber-950">
-            <strong className="font-semibold">
-              {duplicateCount} duplicate{" "}
-              {duplicateCount === 1 ? "receipt" : "receipts"} found
-            </strong>{" "}
-            <span className="text-amber-900/85">
-              — Original receipt files are preserved automatically when duplicates are removed.
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onReviewDuplicates && (
-              <button
-                type="button"
-                onClick={onReviewDuplicates}
-                className="bg-white border border-amber-300 text-amber-900 px-3 py-1.5 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
-              >
-                Review Duplicates ({duplicateCount})
-              </button>
-            )}
-            {onDeleteDuplicates &&
-              (confirmDeleteDups ? (
-                <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1 rounded-[8px]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onDeleteDuplicates();
-                      setConfirmDeleteDups(false);
-                    }}
-                    className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
-                  >
-                    Keep Originals &amp; Delete {duplicateCount}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteDups(false)}
-                    className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteDups(true)}
-                  className="bg-red-600 text-white px-3.5 py-1.5 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer shadow-xs"
-                >
-                  Delete {duplicateCount} Duplicates (Keep Originals)
-                </button>
-              ))}
-          </div>
-        </div>
-      )}
-
       {/* Main Grid: Imported Receipts Gallery (Left) & Category Breakdown (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Left: Imported Receipts Gallery */}
@@ -286,136 +259,163 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
               </span>
             </div>
           ) : (
-            <div className="max-h-[420px] overflow-y-auto pr-1">
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                {photos.map((photo) => {
-                  const rowPool = allComputedRows ?? computedRows;
-                  const matchedRows = rowPool.filter(
-                    (r) =>
-                      (r.source_photo_id && r.source_photo_id === photo.id) ||
-                      r.photo_index === photo.globalIndex
-                  );
-                  const photoTotal = matchedRows.reduce(
-                    (acc, r) => acc + (r.code_calculated_total || 0),
-                    0
-                  );
-                  const isPdf =
-                    photo.mimeType === "application/pdf" ||
-                    photo.name.toLowerCase().endsWith(".pdf");
-                  const firstMethod = matchedRows[0]?.parse_method;
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto pr-1">
+              {photos.map((photo) => {
+                const matchedRows = computedRows.filter((r) =>
+                  r.source_photo_id
+                    ? r.source_photo_id === photo.id
+                    : r.photo_index === photo.globalIndex
+                );
+                const photoTotal = matchedRows.reduce(
+                  (acc, r) => acc + (r.code_calculated_total || 0),
+                  0
+                );
+                const isPdf =
+                  photo.mimeType === "application/pdf" ||
+                  photo.name.toLowerCase().endsWith(".pdf");
+                const firstMethod = matchedRows[0]?.parse_method;
 
-                  return (
-                    <div
-                      key={photo.id}
-                      onClick={() => {
-                        if (matchedRows[0]) {
-                          onSelectReceipt(matchedRows[0].row);
-                        } else {
-                          onSelectTab("receipts");
-                        }
-                      }}
-                      className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col min-h-[172px]"
-                    >
-                      <div className="w-full h-28 shrink-0 bg-black/5 relative overflow-hidden flex items-center justify-center">
-                        {isPdf ? (
-                          <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
-                            <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
-                              PDF
-                            </span>
-                            <span className="text-[11px] mt-1.5 truncate max-w-full">
-                              {photo.displayName}
-                            </span>
-                          </div>
-                        ) : photo.objectUrl ? (
-                          <img
-                            src={photo.objectUrl}
-                            alt={photo.displayName}
-                            loading="lazy"
-                            className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
-                          />
-                        ) : (
-                          <span className="text-[12px] text-[#006EFF]/60">
-                            Receipt #{photo.globalIndex}
+                return (
+                  <div
+                    key={photo.id}
+                    onClick={() => {
+                      if (matchedRows[0]) {
+                        onSelectReceipt(matchedRows[0].row);
+                      } else if (onInspectPhoto) {
+                        onInspectPhoto(photo);
+                      } else if (onPreviewPhoto) {
+                        onPreviewPhoto(photo.id);
+                      }
+                    }}
+                    className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col"
+                  >
+                    <div className="w-full h-28 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                      {isPdf ? (
+                        <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
+                          <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
+                            PDF
                           </span>
-                        )}
-                        <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
-                          #{photo.globalIndex}
+                          <span className="text-[11px] mt-1.5 truncate max-w-full">
+                            {photo.displayName}
+                          </span>
+                        </div>
+                      ) : (
+                        <PhotoThumb photo={photo} />
+                      )}
+                      <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
+                        #{photo.globalIndex}
+                      </span>
+                      {photo.status === "reading" ? (
+                        <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500 text-white">
+                          Parsing…
                         </span>
-                        {firstMethod && (
-                          <span
-                            className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
-                              firstMethod === "ai_fallback"
-                                ? "bg-blue-600 text-white"
-                                : "bg-emerald-600 text-white"
-                            }`}
+                      ) : photo.status === "error" ? (
+                        <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-red-600 text-white">
+                          Error
+                        </span>
+                      ) : firstMethod ? (
+                        <span
+                          className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
+                            firstMethod === "ai_fallback"
+                              ? "bg-blue-600 text-white"
+                              : "bg-emerald-600 text-white"
+                          }`}
+                        >
+                          {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
+                        </span>
+                      ) : null}
+
+                      {/* Quick Zoom & Rotate Controls on thumbnail */}
+                      <div
+                        className="absolute bottom-1 right-1 flex items-center gap-1 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {!isPdf && onRotatePhoto && (
+                          <button
+                            type="button"
+                            title="Rotate 90°"
+                            onClick={() => onRotatePhoto(photo.id, 90)}
+                            className="bg-white/95 hover:bg-white text-[#006EFF] border border-[#006EFF]/30 text-[11px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
                           >
-                            {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
-                          </span>
+                            ↻
+                          </button>
+                        )}
+                        {onPreviewPhoto && (
+                          <button
+                            type="button"
+                            title="Zoom & Preview"
+                            onClick={() => onPreviewPhoto(photo.id)}
+                            className="bg-[#006EFF] hover:bg-[#0052cc] text-white text-[10.5px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
+                          >
+                            ⤢ Zoom
+                          </button>
                         )}
                       </div>
-                      <div className="p-2.5 flex flex-col justify-between flex-1">
-                        <div className="flex items-start justify-between gap-1.5">
-                          <span className="text-[12px] font-medium text-[#006EFF] truncate block">
-                            {matchedRows[0]?.merchant || photo.displayName}
-                          </span>
-                          {onDeletePhoto &&
-                            (confirmDeletePhotoId === photo.id ? (
-                              <div
-                                className="flex items-center gap-1 shrink-0"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onDeletePhoto(photo.id);
-                                    setConfirmDeletePhotoId(null);
-                                  }}
-                                  className="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded font-medium hover:bg-red-700 cursor-pointer"
-                                >
-                                  Delete
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeletePhotoId(null)}
-                                  className="text-[10px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
-                                >
-                                  No
-                                </button>
-                              </div>
-                            ) : (
+                    </div>
+                    <div className="p-2.5 flex flex-col justify-between flex-1">
+                      <div className="flex items-start justify-between gap-1.5">
+                        <span className="text-[12px] font-medium text-[#006EFF] truncate block">
+                          {matchedRows[0]?.merchant || photo.displayName}
+                        </span>
+                        {onDeletePhoto &&
+                          (confirmDeletePhotoId === photo.id ? (
+                            <div
+                              className="flex items-center gap-1 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
                               <button
                                 type="button"
-                                title="Delete receipt"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setConfirmDeletePhotoId(photo.id);
+                                onClick={() => {
+                                  onDeletePhoto(photo.id);
+                                  setConfirmDeletePhotoId(null);
                                 }}
-                                className="text-[11px] text-red-600/80 hover:text-red-700 font-medium shrink-0 cursor-pointer px-1"
+                                className="bg-red-600 text-white text-[10px] px-1.5 py-0.5 rounded font-medium hover:bg-red-700 cursor-pointer"
                               >
                                 Delete
                               </button>
-                            ))}
-                        </div>
-                        <div className="flex items-center justify-between text-[11px] text-[#006EFF]/75 mt-1 tabular-nums">
-                          <span>
-                            {photo.status === "reading"
-                              ? "Parsing…"
-                              : `${matchedRows.length} ${
-                                  matchedRows.length === 1 ? "item" : "items"
-                                }`}
-                          </span>
-                          <span className="font-medium text-[#006EFF]">
-                            {formatCurrencyAmount(
-                              photoTotal,
-                              reconciliation.mainCurrency
-                            )}
-                          </span>
-                        </div>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeletePhotoId(null)}
+                                className="text-[10px] text-[#006EFF]/70 hover:text-[#006EFF] cursor-pointer"
+                              >
+                                No
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              title="Delete receipt"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmDeletePhotoId(photo.id);
+                              }}
+                              className="text-[11px] text-red-600/80 hover:text-red-700 font-medium shrink-0 cursor-pointer px-1"
+                            >
+                              Delete
+                            </button>
+                          ))}
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[#006EFF]/75 mt-1 tabular-nums">
+                        <span>
+                          {photo.status === "reading"
+                            ? "Parsing… (click to view)"
+                            : matchedRows.length === 0
+                            ? "Click to inspect"
+                            : `${matchedRows.length} ${
+                                matchedRows.length === 1 ? "item" : "items"
+                              }`}
+                        </span>
+                        <span className="font-medium text-[#006EFF]">
+                          {formatCurrencyAmount(
+                            photoTotal,
+                            reconciliation.mainCurrency
+                          )}
+                        </span>
                       </div>
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -435,7 +435,7 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
             </button>
           </div>
 
-          <div className="space-y-3.5 flex-1 flex flex-col justify-center">
+          <div className="space-y-3 flex-1 flex flex-col justify-center">
             {Object.entries(categoryTotals).map(([cat, amount]) => {
               const pct = totalAmount > 0 ? (amount / totalAmount) * 100 : 0;
               return (

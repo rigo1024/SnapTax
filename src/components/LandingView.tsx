@@ -34,7 +34,6 @@ interface LandingViewProps {
   onRetryFailedBatches: () => void;
   onOpenWorkspaceModal?: () => void;
   onGoToDashboard?: () => void;
-  onLogout?: () => void;
 }
 
 export const LandingView: React.FC<LandingViewProps> = ({
@@ -52,7 +51,6 @@ export const LandingView: React.FC<LandingViewProps> = ({
   onRetryFailedBatches,
   onOpenWorkspaceModal,
   onGoToDashboard,
-  onLogout,
 }) => {
   const reducedMotion = usePrefersReducedMotion();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -225,26 +223,15 @@ export const LandingView: React.FC<LandingViewProps> = ({
             <span className="font-mono-badge px-2 py-0.5 bg-white/15 text-white">
               TAX EXPENSE TRACKER
             </span>
-            <div className="flex items-center gap-2">
-              {onLogout && (
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="bg-white/15 text-white hover:bg-white/25 px-3 py-1.5 rounded-[8px] text-[13px] font-medium transition cursor-pointer"
-                >
-                  Log Out
-                </button>
-              )}
-              {onGoToDashboard && (
-                <button
-                  type="button"
-                  onClick={onGoToDashboard}
-                  className="bg-white text-[#006EFF] px-3.5 py-1.5 rounded-[8px] text-[13.5px] font-medium hover:bg-white/90 transition cursor-pointer"
-                >
-                  Open Dashboard →
-                </button>
-              )}
-            </div>
+            {onGoToDashboard && (
+              <button
+                type="button"
+                onClick={onGoToDashboard}
+                className="bg-white text-[#006EFF] px-3.5 py-1.5 rounded-[8px] text-[13.5px] font-medium hover:bg-white/90 transition cursor-pointer"
+              >
+                Open Dashboard →
+              </button>
+            )}
           </div>
 
           <h1

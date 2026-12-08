@@ -1,4 +1,11 @@
-export type ReceiptCategory = "Meals" | "Travel" | "Lodging" | "Office" | "Other";
+export type ReceiptCategory =
+  | "Meals"
+  | "Fuel & Auto"
+  | "Travel"
+  | "Lodging"
+  | "Supplies & Tools"
+  | "Office & Utilities"
+  | "Other";
 
 export type ParseMethod = "local_pdf" | "local_ocr" | "ai_fallback";
 
@@ -71,10 +78,12 @@ export interface RawReceiptFromModel {
   tax_id_or_vat?: string | null;
   is_tax_invoice?: boolean | null;
   category: string;
+  schedule_c_line?: number | null;
   card_last4: string | null;
   confidence: ReceiptConfidence;
   flags: ReceiptFlag[];
   parse_method?: ParseMethod;
+  detected_rotation_deg?: 0 | 90 | 180 | 270;
 }
 
 export interface ReceiptRow {
@@ -95,6 +104,7 @@ export interface ReceiptRow {
   tax_id_or_vat?: string | null;
   is_tax_invoice?: boolean | null;
   category: ReceiptCategory;
+  schedule_c_line?: number | null;
   card_last4: string | null;
   confidence: ReceiptConfidence;
   flags: ReceiptFlag[];
@@ -176,6 +186,10 @@ export interface UploadedPhoto {
   displayName: string;
   objectUrl: string;
   base64Data?: string;
+  ocrBase64Data?: string;
+  ocrRotated90Base64Data?: string;
+  likelySideways?: boolean;
+  rotation?: number;
   mimeType?: string;
   width?: number;
   height?: number;

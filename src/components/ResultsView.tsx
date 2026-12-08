@@ -9,10 +9,14 @@ import type {
   UploadedPhoto,
 } from "../types";
 import {
-  computeDuplicateCleanupPlan,
-  formatCurrencyAmount,
-  formatDisplayDate,
-} from "../utils/engine";
+  ALL_RECEIPT_CATEGORIES,
+  SCHEDULE_C_SECTIONS,
+  getScheduleCSectionInfo,
+  resolveScheduleCLine,
+  type VendorCategoryRuleMap,
+} from "../utils/categorizer";
+import type { LearnedVendorNotice } from "../App";
+import { formatCurrencyAmount, formatDisplayDate } from "../utils/engine";
 import type {
   FreeGeminiModel,
   TokenMeterState,
@@ -21,6 +25,7 @@ import type {
 import { AiSettingsPanel } from "./AiSettingsPanel";
 import type { ReadingPhase } from "./LandingView";
 import { ProofPanel } from "./ProofPanel";
+import { ReceiptPreviewModal } from "./ReceiptPreviewModal";
 import { SaaSOverview } from "./SaaSOverview";
 import { ScheduleCFormModal } from "./ScheduleCFormModal";
 import { TaxReportModal } from "./TaxReportModal";
@@ -49,24 +54,23 @@ interface ResultsViewProps {
     rowNumber: number,
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
+  onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
+  onOpenOrCreateRowForPhoto?: (photoId: string) => number | null;
+  onRecategorizeAll?: () => void;
+  vendorRules?: VendorCategoryRuleMap;
+  learnedNotice?: LearnedVendorNotice | null;
+  onDismissLearnedNotice?: () => void;
+  onRevertLearnedNotice?: () => void;
+  onDeleteVendorRule?: (vendorKey: string) => void;
   onDeleteRow?: (rowId: string) => void;
-  onDeleteRows?: (rowIds: string[]) => void;
   onDeletePhoto?: (photoId: string) => void;
   onChangeCostCenter?: (rowId: string, newCostCenter: string) => void;
   onAddFiles?: (files: FileList | File[]) => void;
   onOpenWorkspaceModal?: () => void;
   onNewPile: () => void;
-  onLogout?: () => void;
-  loggedInUsername?: string | null;
 }
 
-const CATEGORIES: ReceiptCategory[] = [
-  "Meals",
-  "Travel",
-  "Lodging",
-  "Office",
-  "Other",
-];
+const CATEGORIES: ReceiptCategory[] = ALL_RECEIPT_CATEGORIES;
 
 function getParseMethodLabel(method?: string): string {
   if (method === "local_pdf") return "Local PDF (0 AI)";
@@ -74,6 +78,41 @@ function getParseMethodLabel(method?: string): string {
   if (method === "ai_fallback") return "Gemini Free Tier";
   return "Local";
 }
+
+const GalleryImageThumb: React.FC<{ photo: UploadedPhoto }> = ({ photo }) => {
+  const [fallbackBase64, setFallbackBase64] = useState(false);
+  const src =
+    !fallbackBase64 && photo.objectUrl
+      ? photo.objectUrl
+      : photo.base64Data
+      ? `data:${photo.mimeType || "image/jpeg"};base64,${photo.base64Data}`
+      : "";
+  const rotation = (((photo.rotation ?? 0) % 360) + 360) % 360;
+
+  if (!src) {
+    return (
+      <div className="flex flex-col items-center justify-center text-[#006EFF]/60 px-2 text-center">
+        <span className="text-[12px] font-medium">Receipt #{photo.globalIndex}</span>
+        <span className="text-[11px] truncate max-w-full mt-0.5">{photo.displayName}</span>
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={photo.displayName}
+      referrerPolicy="no-referrer"
+      onError={() => {
+        if (!fallbackBase64 && photo.base64Data) {
+          setFallbackBase64(true);
+        }
+      }}
+      style={rotation ? { transform: `rotate(${rotation}deg)` } : undefined}
+      className="w-full h-full object-cover group-hover:scale-105 transition duration-200"
+    />
+  );
+};
 
 export const ResultsView: React.FC<ResultsViewProps> = ({
   photos,
@@ -91,29 +130,40 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onRetryFailedBatches,
   onSwitchToLocalAndRetry,
   onUpdateRow,
+  onRotatePhoto,
+  onOpenOrCreateRowForPhoto,
+  onRecategorizeAll,
+  vendorRules = {},
+  learnedNotice = null,
+  onDismissLearnedNotice,
+  onRevertLearnedNotice,
+  onDeleteVendorRule,
   onDeleteRow,
-  onDeleteRows,
   onDeletePhoto,
   onAddFiles,
   onNewPile,
-  onLogout,
-  loggedInUsername,
 }) => {
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSaasTab, setActiveSaasTab] = useState<
     "overview" | "receipts" | "categories" | "schedule_c" | "reports" | "ai_settings"
   >("overview");
+  const [receiptsViewMode, setReceiptsViewMode] = useState<"gallery" | "table">(
+    "gallery"
+  );
+  const [receiptsFilter, setReceiptsFilter] = useState<
+    "all" | "needs_check" | "parsing_unparsed"
+  >("all");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [sectionFilter, setSectionFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedTaxYear, setSelectedTaxYear] = useState<string>("all");
   const [isTaxReportModalOpen, setIsTaxReportModalOpen] = useState(false);
   const [isScheduleCModalOpen, setIsScheduleCModalOpen] = useState(false);
   const [selectedRowNumber, setSelectedRowNumber] = useState<number | null>(null);
+  const [previewPhotoId, setPreviewPhotoId] = useState<string | null>(null);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
-  const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
-  const [showDuplicatesOnly, setShowDuplicatesOnly] = useState<boolean>(false);
-  const [confirmBulkAction, setConfirmBulkAction] = useState<
-    "duplicates" | "selected" | null
-  >(null);
+  const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const isReading = readingPhase !== "idle";
@@ -127,34 +177,176 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     });
   }, [computedRows, selectedTaxYear]);
 
-  // Group duplicate receipts (flagged + matching date/total with same or unreadable merchant)
-  // and select the single best original row & file to keep per group.
-  const duplicatePlan = useMemo(
-    () => computeDuplicateCleanupPlan(filteredRows, photos),
-    [filteredRows, photos]
+  const handleInspectPhoto = (photo: UploadedPhoto) => {
+    const matched = computedRows.find((r) =>
+      r.source_photo_id
+        ? r.source_photo_id === photo.id
+        : r.photo_index === photo.globalIndex
+    );
+    if (matched) {
+      setSelectedRowNumber(matched.row);
+      return;
+    }
+    if (onOpenOrCreateRowForPhoto) {
+      const createdRowNum = onOpenOrCreateRowForPhoto(photo.id);
+      if (createdRowNum !== null) {
+        setSelectedRowNumber(createdRowNum);
+        return;
+      }
+    }
+    setPreviewPhotoId(photo.id);
+  };
+
+  // Unified gallery entries over ALL imported photos (parsed, parsing, idle, or errored)
+  const allGalleryItems = useMemo(() => {
+    return photos.map((photo) => {
+      const matchedAll = computedRows.filter((r) =>
+        r.source_photo_id
+          ? r.source_photo_id === photo.id
+          : r.photo_index === photo.globalIndex
+      );
+      const matchedForYear =
+        selectedTaxYear === "all"
+          ? matchedAll
+          : matchedAll.filter(
+              (r) => !r.date || r.date.startsWith(selectedTaxYear)
+            );
+      const isUnparsed = matchedAll.length === 0;
+      const isParsing = photo.status === "reading";
+      const isError = photo.status === "error";
+      const needsCheck = matchedForYear.some((r) => r.needs_check && !r.excluded);
+      const photoTotal = matchedForYear.reduce(
+        (acc, r) =>
+          acc +
+          (r.converted_main_total !== null
+            ? r.converted_main_total
+            : r.code_calculated_total || 0),
+        0
+      );
+      return {
+        photo,
+        matchedAll,
+        matchedForYear,
+        primaryRow: matchedForYear[0] ?? matchedAll[0] ?? null,
+        isUnparsed,
+        isParsing,
+        isError,
+        needsCheck,
+        photoTotal,
+      };
+    });
+  }, [photos, computedRows, selectedTaxYear]);
+
+  const filteredGalleryItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return allGalleryItems.filter((item) => {
+      // Respect tax year filter for parsed photos; keep parsing/unparsed visible in "all" or "parsing_unparsed"
+      if (
+        selectedTaxYear !== "all" &&
+        !item.isUnparsed &&
+        item.matchedForYear.length === 0
+      ) {
+        return false;
+      }
+
+      if (receiptsFilter === "needs_check" && !item.needsCheck) {
+        return false;
+      }
+      if (
+        receiptsFilter === "parsing_unparsed" &&
+        !item.isParsing &&
+        !item.isUnparsed &&
+        !item.isError
+      ) {
+        return false;
+      }
+
+      if (categoryFilter !== "all") {
+        const hasCat = item.matchedForYear.some(
+          (r) => r.category === categoryFilter
+        );
+        if (!hasCat) return false;
+      }
+
+      if (sectionFilter !== "all") {
+        const targetLine = Number(sectionFilter);
+        const hasSec = item.matchedForYear.some(
+          (r) =>
+            resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category) ===
+            targetLine
+        );
+        if (!hasSec) return false;
+      }
+
+      if (q) {
+        const haystack = [
+          `#${item.photo.globalIndex}`,
+          item.photo.displayName,
+          item.photo.name,
+          ...item.matchedAll.map((r) => r.merchant || ""),
+          ...item.matchedAll.map((r) => r.category),
+          ...item.matchedAll.map((r) => {
+            const sec = getScheduleCSectionInfo(
+              resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category)
+            );
+            return `${sec.line} ${sec.name}`;
+          }),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+
+      return true;
+    });
+  }, [
+    allGalleryItems,
+    selectedTaxYear,
+    receiptsFilter,
+    categoryFilter,
+    sectionFilter,
+    searchQuery,
+  ]);
+
+  const unparsedOrParsingPhotos = useMemo(
+    () =>
+      allGalleryItems.filter(
+        (item) => item.isParsing || item.isUnparsed || item.isError
+      ),
+    [allGalleryItems]
   );
 
-  const {
-    keptOriginalIdSet,
-    duplicateOfOriginalRowNumById,
-    duplicateCopyIds,
-    rawSameDateTotalOnlyIdSet,
-    potentialDuplicateIdSet,
-  } = duplicatePlan;
+  const needsCheckPhotosCount = useMemo(
+    () => allGalleryItems.filter((item) => item.needsCheck).length,
+    [allGalleryItems]
+  );
 
-  const displayedReceiptRows = useMemo(() => {
-    if (!showDuplicatesOnly) return filteredRows;
-    return filteredRows.filter((r) => potentialDuplicateIdSet.has(r.id));
-  }, [filteredRows, showDuplicatesOnly, potentialDuplicateIdSet]);
-
-  const validSelectedIdSet = useMemo(() => {
-    const validIds = new Set(filteredRows.map((r) => r.id));
-    return new Set(selectedRowIds.filter((id) => validIds.has(id)));
-  }, [filteredRows, selectedRowIds]);
-
-  const allDisplayedSelected =
-    displayedReceiptRows.length > 0 &&
-    displayedReceiptRows.every((r) => validSelectedIdSet.has(r.id));
+  const filteredTableRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return filteredRows.filter((row) => {
+      if (receiptsFilter === "needs_check" && (!row.needs_check || row.excluded)) {
+        return false;
+      }
+      if (categoryFilter !== "all" && row.category !== categoryFilter) {
+        return false;
+      }
+      if (
+        sectionFilter !== "all" &&
+        resolveScheduleCLine(row.schedule_c_line, row.merchant, row.category) !==
+          Number(sectionFilter)
+      ) {
+        return false;
+      }
+      if (q) {
+        const sec = getScheduleCSectionInfo(
+          resolveScheduleCLine(row.schedule_c_line, row.merchant, row.category)
+        );
+        const hay = `${row.row} ${row.merchant || ""} ${row.category} ${sec.line} ${sec.name} ${row.date || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [filteredRows, receiptsFilter, categoryFilter, sectionFilter, searchQuery]);
 
   const selectedRow = useMemo(
     () =>
@@ -164,39 +356,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     [computedRows, selectedRowNumber]
   );
 
-  const executeBulkDelete = (targetIds: string[]) => {
-    if (targetIds.length === 0) return;
-    const targetSet = new Set(targetIds);
-    const remainingPotentialCount = Array.from(potentialDuplicateIdSet).filter(
-      (id) => !targetSet.has(id)
-    ).length;
-
-    if (onDeleteRows) {
-      onDeleteRows(targetIds);
-    } else if (onDeleteRow) {
-      targetIds.forEach((id) => onDeleteRow(id));
-    }
-    setSelectedRowIds((prev) => prev.filter((id) => !targetSet.has(id)));
-    if (selectedRow && targetSet.has(selectedRow.id)) {
-      setSelectedRowNumber(null);
-    }
-    if (confirmDeleteRowId && targetSet.has(confirmDeleteRowId)) {
-      setConfirmDeleteRowId(null);
-    }
-    setConfirmBulkAction(null);
-    if (showDuplicatesOnly && remainingPotentialCount <= 1) {
-      setShowDuplicatesOnly(false);
-    }
-  };
-
   const selectedRowPhoto = useMemo(
     () =>
       selectedRow
-        ? photos.find(
-            (p) =>
-              (selectedRow.source_photo_id &&
-                p.id === selectedRow.source_photo_id) ||
-              p.globalIndex === selectedRow.photo_index
+        ? photos.find((p) =>
+            selectedRow.source_photo_id
+              ? p.id === selectedRow.source_photo_id
+              : p.globalIndex === selectedRow.photo_index
           )
         : undefined,
     [photos, selectedRow]
@@ -208,6 +374,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         ? computedRows.filter((r) => r.photo_index === selectedRow.photo_index)
         : [],
     [computedRows, selectedRow]
+  );
+
+  const previewPhoto = useMemo(
+    () => (previewPhotoId ? photos.find((p) => p.id === previewPhotoId) ?? null : null),
+    [photos, previewPhotoId]
+  );
+
+  const previewPhotoMatchedRows = useMemo(
+    () =>
+      previewPhoto
+        ? computedRows.filter((r) =>
+            r.source_photo_id
+              ? r.source_photo_id === previewPhoto.id
+              : r.photo_index === previewPhoto.globalIndex
+          )
+        : [],
+    [computedRows, previewPhoto]
   );
 
   const localParsedCount = useMemo(
@@ -327,7 +510,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     : "bg-white/15 text-white"
                 }`}
               >
-                {filteredRows.length}
+                {photos.length > 0 ? photos.length : filteredRows.length}
               </span>
             </button>
 
@@ -441,20 +624,11 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               Clear &amp; Start New Pile
             </button>
           )}
-          {onLogout && (
-            <button
-              type="button"
-              onClick={onLogout}
-              className="w-full mt-2 text-white/60 hover:text-white text-[12.5px] text-center block py-1 cursor-pointer transition"
-            >
-              Log Out ({loggedInUsername || "admin"})
-            </button>
-          )}
         </div>
       </aside>
 
       {/* Main SaaS Content Area */}
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white text-[#006EFF] relative">
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white relative">
         {isDraggingOver && (
           <div className="absolute inset-0 z-40 bg-[#006EFF]/15 border-4 border-dashed border-[#006EFF] flex items-center justify-center pointer-events-none">
             <div className="bg-white text-[#006EFF] px-6 py-4 rounded-[14px] shadow-xl text-[18px] font-medium">
@@ -550,13 +724,54 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           </div>
         )}
 
+        {/* Smart Vendor Rule Learned Notification Banner */}
+        {learnedNotice && (
+          <div className="bg-emerald-50 border-b border-emerald-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-emerald-900 text-[13.5px] shrink-0">
+            <div>
+              <strong>Smart Rule Saved:</strong>{" "}
+              <span className="font-medium">&ldquo;{learnedNotice.vendorName}&rdquo;</span>{" "}
+              &rarr;{" "}
+              <strong>
+                {learnedNotice.scheduleCLine
+                  ? `Line ${learnedNotice.scheduleCLine} · ${getScheduleCSectionInfo(learnedNotice.scheduleCLine).name}`
+                  : learnedNotice.category}
+              </strong>
+              {learnedNotice.scheduleCLine ? ` (${learnedNotice.category})` : ""}
+              {learnedNotice.updatedCount > 0
+                ? ` · Auto-updated ${learnedNotice.updatedCount} matching ${
+                    learnedNotice.updatedCount === 1 ? "receipt" : "receipts"
+                  } and future uploads`
+                : " · Future receipts from this vendor will auto-categorize here"}
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              {onRevertLearnedNotice && (
+                <button
+                  type="button"
+                  onClick={onRevertLearnedNotice}
+                  className="text-emerald-800 hover:text-emerald-950 underline text-[12.5px] font-medium cursor-pointer"
+                >
+                  Undo (Just this receipt)
+                </button>
+              )}
+              {onDismissLearnedNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissLearnedNotice}
+                  className="text-emerald-700 hover:text-emerald-900 text-[12.5px] font-medium cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* SaaS Dashboard Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-6 bg-[#F2F7FF]/30">
           {activeSaasTab === "overview" && (
             <SaaSOverview
               photos={photos}
               computedRows={filteredRows}
-              allComputedRows={computedRows}
               allRowsCount={computedRows.length}
               reconciliation={reconciliation}
               selectedTaxYear={selectedTaxYear}
@@ -575,17 +790,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onSnapReceiptClick={() => addFilesInputRef.current?.click()}
               onCameraClick={() => cameraInputRef.current?.click()}
               onSelectReceipt={(rowNum) => setSelectedRowNumber(rowNum)}
+              onInspectPhoto={handleInspectPhoto}
+              onPreviewPhoto={(photoId) => setPreviewPhotoId(photoId)}
+              onRotatePhoto={onRotatePhoto}
               onDeletePhoto={onDeletePhoto}
-              duplicateCount={duplicateCopyIds.length}
-              onReviewDuplicates={() => {
-                setShowDuplicatesOnly(true);
-                setActiveSaasTab("receipts");
-              }}
-              onDeleteDuplicates={
-                duplicateCopyIds.length > 0 && (onDeleteRows || onDeleteRow)
-                  ? () => executeBulkDelete(duplicateCopyIds)
-                  : undefined
-              }
             />
           )}
 
@@ -596,265 +804,420 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   <h2 className="text-[20px] font-medium text-[#006EFF] m-0">
                     All Receipts (
                     {selectedTaxYear === "all"
-                      ? "All Years"
+                      ? `${photos.length} files`
                       : `Tax Year ${selectedTaxYear}`}
                     )
                   </h2>
                   <p className="m-0 text-[13px] text-[#006EFF]/70 mt-0.5">
-                    Click any row to open the original receipt picture, edit details, or recategorize it.
+                    Click any receipt — parsed, parsing, or unparsed — to zoom, rotate, or edit details.
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                  {potentialDuplicateIdSet.size > 0 && (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="inline-flex items-center bg-[#F2F7FF] p-1 rounded-[8px] border border-[#006EFF]/20">
                     <button
                       type="button"
-                      onClick={() => {
-                        setShowDuplicatesOnly((v) => !v);
-                        setConfirmBulkAction(null);
-                      }}
-                      className={`px-3 py-2 rounded-[8px] text-[13px] font-medium border transition cursor-pointer ${
-                        showDuplicatesOnly
-                          ? "bg-amber-100 border-amber-400 text-amber-900"
-                          : "bg-[#F2F7FF] border-[#006EFF]/25 text-[#006EFF] hover:bg-[#E5F0FF]"
+                      onClick={() => setReceiptsViewMode("gallery")}
+                      className={`px-3 py-1.5 rounded-[6px] text-[13px] font-medium transition cursor-pointer whitespace-nowrap ${
+                        receiptsViewMode === "gallery"
+                          ? "bg-[#006EFF] text-white shadow-xs"
+                          : "text-[#006EFF] hover:bg-white/70"
                       }`}
                     >
-                      {showDuplicatesOnly
-                        ? "Show All Receipts"
-                        : `Duplicates & Matches (${potentialDuplicateIdSet.size})`}
+                      Gallery View
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReceiptsViewMode("table")}
+                      className={`px-3 py-1.5 rounded-[6px] text-[13px] font-medium transition cursor-pointer whitespace-nowrap ${
+                        receiptsViewMode === "table"
+                          ? "bg-[#006EFF] text-white shadow-xs"
+                          : "text-[#006EFF] hover:bg-white/70"
+                      }`}
+                    >
+                      Table View
+                    </button>
+                  </div>
+
+                  {onRecategorizeAll && computedRows.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onRecategorizeAll}
+                      title="Re-classify all receipts using merchant rules"
+                      className="bg-[#F2F7FF] hover:bg-[#E5F0FF] text-[#006EFF] border border-[#006EFF]/30 px-3.5 py-2 rounded-[8px] text-[13px] font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      Auto-Categorize All
                     </button>
                   )}
-
-                  {(onDeleteRows || onDeleteRow) &&
-                    duplicateCopyIds.length > 0 &&
-                    (confirmBulkAction === "duplicates" ? (
-                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-[8px]">
-                        <button
-                          type="button"
-                          onClick={() => executeBulkDelete(duplicateCopyIds)}
-                          className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
-                        >
-                          Keep {keptOriginalIdSet.size}{" "}
-                          {keptOriginalIdSet.size === 1 ? "Original" : "Originals"}{" "}
-                          &amp; Delete {duplicateCopyIds.length}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmBulkAction(null)}
-                          className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="inline-flex flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmBulkAction("duplicates")}
-                          className="bg-red-600 text-white px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer shadow-xs"
-                        >
-                          Delete {duplicateCopyIds.length}{" "}
-                          {duplicateCopyIds.length === 1
-                            ? "Duplicate"
-                            : "Duplicates"}{" "}
-                          (Keep Originals)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedRowIds(duplicateCopyIds);
-                            setShowDuplicatesOnly(true);
-                            setConfirmBulkAction(null);
-                          }}
-                          className="bg-amber-50 border border-amber-300 text-amber-900 px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-amber-100 transition cursor-pointer"
-                        >
-                          Select Duplicates ({duplicateCopyIds.length})
-                        </button>
-                      </div>
-                    ))}
-
-                  {(onDeleteRows || onDeleteRow) &&
-                    validSelectedIdSet.size > 0 &&
-                    (confirmBulkAction === "selected" ? (
-                      <div className="inline-flex items-center gap-1.5 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-[8px]">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            executeBulkDelete(Array.from(validSelectedIdSet))
-                          }
-                          className="bg-red-600 text-white px-2.5 py-1 rounded text-[12.5px] font-medium hover:bg-red-700 cursor-pointer"
-                        >
-                          Confirm Delete {validSelectedIdSet.size} Selected
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmBulkAction(null)}
-                          className="text-[12.5px] text-gray-600 hover:text-gray-900 px-1.5 cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="inline-flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setConfirmBulkAction("selected")}
-                          className="bg-red-600 text-white px-3 py-2 rounded-[8px] text-[13px] font-medium hover:bg-red-700 transition cursor-pointer"
-                        >
-                          Delete Selected ({validSelectedIdSet.size})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedRowIds([])}
-                          className="text-[12.5px] text-[#006EFF]/75 hover:text-[#006EFF] px-2 py-2 cursor-pointer"
-                        >
-                          Clear
-                        </button>
-                      </div>
-                    ))}
 
                   <button
                     type="button"
                     onClick={() => addFilesInputRef.current?.click()}
-                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer"
+                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer whitespace-nowrap"
                   >
                     + Upload More Receipts
                   </button>
                 </div>
               </div>
 
-              {duplicateCopyIds.length > 0 && (
-                <div className="px-6 py-2.5 bg-amber-50/70 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-[12.5px] text-amber-950">
-                  <span>
-                    Showing{" "}
-                    <strong className="text-emerald-800">
-                      {keptOriginalIdSet.size}{" "}
-                      {keptOriginalIdSet.size === 1 ? "original" : "originals"}
-                    </strong>{" "}
-                    to keep and{" "}
-                    <strong className="text-amber-900">
-                      {duplicateCopyIds.length} duplicate{" "}
-                      {duplicateCopyIds.length === 1 ? "copy" : "copies"}
-                    </strong>{" "}
-                    safe to remove (original files stay in storage).
-                  </span>
+              {/* Filter Toolbar */}
+              <div className="px-6 py-3 bg-[#F2F7FF]/60 border-b border-[#006EFF]/10 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setReceiptsFilter("all")}
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      receiptsFilter === "all"
+                        ? "bg-[#006EFF] text-white border-[#006EFF]"
+                        : "bg-white text-[#006EFF] border-[#006EFF]/25 hover:bg-[#F2F7FF]"
+                    }`}
+                  >
+                    All ({photos.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReceiptsFilter("needs_check")}
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      receiptsFilter === "needs_check"
+                        ? "bg-[#006EFF] text-white border-[#006EFF]"
+                        : "bg-white text-[#006EFF] border-[#006EFF]/25 hover:bg-[#F2F7FF]"
+                    }`}
+                  >
+                    Needs Check ({needsCheckPhotosCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReceiptsFilter("parsing_unparsed")}
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      receiptsFilter === "parsing_unparsed"
+                        ? "bg-[#006EFF] text-white border-[#006EFF]"
+                        : "bg-white text-[#006EFF] border-[#006EFF]/25 hover:bg-[#F2F7FF]"
+                    }`}
+                  >
+                    Parsing / Unparsed ({unparsedOrParsingPhotos.length})
+                  </button>
                 </div>
-              )}
 
-              {displayedReceiptRows.length === 0 ? (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <select
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    className="bg-white text-[#006EFF] border border-[#006EFF]/25 rounded-[8px] px-2.5 py-1.5 text-[12.5px] font-medium outline-none"
+                  >
+                    <option value="all">All Categories</option>
+                    {CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={sectionFilter}
+                    onChange={(e) => setSectionFilter(e.target.value)}
+                    className="bg-white text-[#006EFF] border border-[#006EFF]/25 rounded-[8px] px-2.5 py-1.5 text-[12.5px] font-medium outline-none max-w-[210px]"
+                  >
+                    <option value="all">All Schedule C Sections</option>
+                    {SCHEDULE_C_SECTIONS.map((sec) => (
+                      <option key={sec.line} value={String(sec.line)}>
+                        {sec.line}. {sec.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search merchant or file…"
+                    className="bg-white text-[#006EFF] placeholder:text-[#006EFF]/45 border border-[#006EFF]/25 rounded-[8px] px-3 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF] w-48 sm:w-56"
+                  />
+                </div>
+              </div>
+
+              {photos.length === 0 && filteredRows.length === 0 ? (
                 <div className="p-12 text-center text-[#006EFF]/70 space-y-3">
                   <p className="m-0 text-[15px]">
-                    {showDuplicatesOnly
-                      ? "No duplicate or matching-amount receipts found."
-                      : `No receipts found for ${
-                          selectedTaxYear === "all"
-                            ? "any year yet"
-                            : `Tax Year ${selectedTaxYear}`
-                        }.`}
+                    No receipts found for{" "}
+                    {selectedTaxYear === "all"
+                      ? "any year yet"
+                      : `Tax Year ${selectedTaxYear}`}
+                    .
                   </p>
-                  {showDuplicatesOnly ? (
-                    <button
-                      type="button"
-                      onClick={() => setShowDuplicatesOnly(false)}
-                      className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
-                    >
-                      Show All Receipts
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => addFilesInputRef.current?.click()}
-                      className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
-                    >
-                      Upload Receipts or PDFs
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => addFilesInputRef.current?.click()}
+                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[14px] font-medium cursor-pointer"
+                  >
+                    Upload Receipts or PDFs
+                  </button>
                 </div>
+              ) : receiptsViewMode === "gallery" ? (
+                filteredGalleryItems.length === 0 ? (
+                  <div className="p-10 text-center text-[#006EFF]/70 space-y-2">
+                    <p className="m-0 text-[15px]">
+                      No receipts match the current filter.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setReceiptsFilter("all");
+                        setCategoryFilter("all");
+                        setSectionFilter("all");
+                        setSearchQuery("");
+                      }}
+                      className="shoebox-link text-[13.5px] text-[#006EFF] cursor-pointer"
+                    >
+                      Clear filters
+                    </button>
+                  </div>
+                ) : (
+                  <div className="p-6 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+                    {filteredGalleryItems.map(
+                      ({
+                        photo,
+                        matchedForYear,
+                        primaryRow,
+                        isParsing,
+                        isError,
+                        isUnparsed,
+                        photoTotal,
+                      }) => {
+                        const isPdf =
+                          photo.mimeType === "application/pdf" ||
+                          photo.name.toLowerCase().endsWith(".pdf");
+                        const firstMethod = primaryRow?.parse_method;
+
+                        return (
+                          <div
+                            key={photo.id}
+                            onClick={() => handleInspectPhoto(photo)}
+                            className="group bg-[#F2F7FF]/70 rounded-[12px] border border-[#006EFF]/20 hover:border-[#006EFF] overflow-hidden cursor-pointer transition shadow-xs flex flex-col"
+                          >
+                            {/* Thumbnail Preview Area */}
+                            <div className="w-full h-44 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                              {isPdf ? (
+                                <div className="flex flex-col items-center justify-center text-[#006EFF] px-3 text-center">
+                                  <span className="font-mono text-[12px] bg-[#006EFF] text-white px-2.5 py-0.5 rounded">
+                                    PDF
+                                  </span>
+                                  <span className="text-[12px] mt-2 truncate max-w-[180px]">
+                                    {photo.displayName}
+                                  </span>
+                                </div>
+                              ) : (
+                                <GalleryImageThumb photo={photo} />
+                              )}
+
+                              <span className="absolute top-2 left-2 bg-[#006EFF] text-white text-[11px] px-2 py-0.5 rounded font-mono">
+                                #{photo.globalIndex}
+                              </span>
+
+                              {isParsing ? (
+                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-amber-500 text-white">
+                                  Parsing…
+                                </span>
+                              ) : isError ? (
+                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-red-600 text-white">
+                                  Parse Error
+                                </span>
+                              ) : isUnparsed ? (
+                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-slate-700 text-white">
+                                  Unparsed
+                                </span>
+                              ) : firstMethod ? (
+                                <span
+                                  className={`absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium ${
+                                    firstMethod === "ai_fallback"
+                                      ? "bg-blue-600 text-white"
+                                      : "bg-emerald-600 text-white"
+                                  }`}
+                                >
+                                  {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
+                                </span>
+                              ) : null}
+
+                              {/* Zoom & Rotate overlay controls */}
+                              <div
+                                className="absolute bottom-2 right-2 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {!isPdf && onRotatePhoto && (
+                                  <button
+                                    type="button"
+                                    title="Rotate 90°"
+                                    onClick={() => onRotatePhoto(photo.id, 90)}
+                                    className="bg-white/95 hover:bg-white text-[#006EFF] border border-[#006EFF]/30 text-[12px] px-2 py-1 rounded shadow-sm cursor-pointer font-medium"
+                                  >
+                                    ↻
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  title="Zoom & Preview"
+                                  onClick={() => setPreviewPhotoId(photo.id)}
+                                  className="bg-[#006EFF] hover:bg-[#0052cc] text-white text-[11.5px] px-2.5 py-1 rounded shadow-sm cursor-pointer font-medium"
+                                >
+                                  ⤢ Zoom
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Metadata & Quick Actions */}
+                            <div className="p-3.5 flex flex-col justify-between flex-1 gap-2 bg-white">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="text-[14px] font-medium text-[#006EFF] truncate">
+                                    {primaryRow?.merchant || photo.displayName}
+                                  </div>
+                                  <div className="text-[12px] text-[#006EFF]/70 tabular-nums mt-0.5">
+                                    {primaryRow?.date
+                                      ? formatDisplayDate(primaryRow.date)
+                                      : isParsing
+                                      ? "Parsing in progress…"
+                                      : "No date extracted yet"}
+                                  </div>
+                                </div>
+                                <div className="text-[15px] font-semibold text-[#006EFF] tabular-nums shrink-0">
+                                  {formatCurrencyAmount(
+                                    photoTotal,
+                                    reconciliation.mainCurrency
+                                  )}
+                                </div>
+                              </div>
+
+                              {/* Inline Category + Schedule C Section + Actions */}
+                              <div
+                                className="flex flex-col gap-2 pt-2 border-t border-[#006EFF]/10"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {primaryRow ? (
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <select
+                                      value={primaryRow.category}
+                                      aria-label="Receipt category"
+                                      onChange={(e) =>
+                                        onUpdateRow(primaryRow.row, (prev) => ({
+                                          ...prev,
+                                          category: e.target.value as ReceiptCategory,
+                                        }))
+                                      }
+                                      className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[11.5px] font-medium outline-none w-full"
+                                    >
+                                      {CATEGORIES.map((c) => (
+                                        <option key={c} value={c}>
+                                          {c}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <select
+                                      value={resolveScheduleCLine(
+                                        primaryRow.schedule_c_line,
+                                        primaryRow.merchant,
+                                        primaryRow.category
+                                      )}
+                                      aria-label="Schedule C section"
+                                      onChange={(e) => {
+                                        const nextLine = Number(e.target.value);
+                                        onUpdateRow(primaryRow.row, (prev) => ({
+                                          ...prev,
+                                          schedule_c_line: nextLine,
+                                        }));
+                                      }}
+                                      className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[11.5px] font-medium outline-none w-full"
+                                    >
+                                      {SCHEDULE_C_SECTIONS.map((sec) => (
+                                        <option key={sec.line} value={sec.line}>
+                                          {sec.line}. {sec.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11.5px] text-[#006EFF]/75">
+                                    {matchedForYear.length} items
+                                  </span>
+                                )}
+
+                                <div className="flex items-center justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectPhoto(photo)}
+                                    className="shoebox-link text-[12.5px] text-[#006EFF] font-medium cursor-pointer"
+                                  >
+                                    Inspect / Edit
+                                  </button>
+
+                                  {onDeletePhoto &&
+                                    (confirmDeletePhotoId === photo.id ? (
+                                      <span className="inline-flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            onDeletePhoto(photo.id);
+                                            setConfirmDeletePhotoId(null);
+                                          }}
+                                          className="bg-red-600 text-white px-1.5 py-0.5 rounded text-[11px] font-medium cursor-pointer"
+                                        >
+                                          Confirm
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setConfirmDeletePhotoId(null)}
+                                          className="text-[11px] text-[#006EFF]/70 cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </span>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        onClick={() => setConfirmDeletePhotoId(photo.id)}
+                                        className="text-[12px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
+                                      >
+                                        Delete
+                                      </button>
+                                    ))}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+                    )}
+                  </div>
+                )
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-[13.5px]">
                     <thead>
                       <tr className="bg-[#F2F7FF] text-[#006EFF] border-b border-[#006EFF]/15">
-                        <th className="py-3 pl-4 pr-2 w-10">
-                          <input
-                            type="checkbox"
-                            aria-label="Select all visible receipts"
-                            checked={allDisplayedSelected}
-                            onChange={(e) => {
-                              const visibleIds = displayedReceiptRows.map(
-                                (r) => r.id
-                              );
-                              if (e.target.checked) {
-                                setSelectedRowIds((prev) =>
-                                  Array.from(new Set([...prev, ...visibleIds]))
-                                );
-                              } else {
-                                const visibleSet = new Set(visibleIds);
-                                setSelectedRowIds((prev) =>
-                                  prev.filter((id) => !visibleSet.has(id))
-                                );
-                              }
-                            }}
-                            className="w-4 h-4 accent-[#006EFF] cursor-pointer align-middle"
-                          />
-                        </th>
-                        <th className="py-3 px-3 font-medium">#</th>
+                        <th className="py-3 px-4 font-medium">#</th>
                         <th className="py-3 px-4 font-medium">Date</th>
-                        <th className="py-3 px-4 font-medium">Merchant</th>
+                        <th className="py-3 px-4 font-medium">Merchant / File</th>
                         <th className="py-3 px-4 font-medium">Category</th>
-                        <th className="py-3 px-4 font-medium">Parsed By</th>
+                        <th className="py-3 px-4 font-medium">Schedule C Section</th>
+                        <th className="py-3 px-4 font-medium">Status</th>
                         <th className="py-3 px-4 font-medium text-right">Total</th>
                         <th className="py-3 px-4 font-medium text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#006EFF]/10">
-                      {displayedReceiptRows.map((row) => {
-                        const isChecked = validSelectedIdSet.has(row.id);
-                        const isKeptOriginal = keptOriginalIdSet.has(row.id);
-                        const duplicateOfOrigRowNum =
-                          duplicateOfOriginalRowNumById.get(row.id);
-                        const isRawSameAmountMatch =
-                          rawSameDateTotalOnlyIdSet.has(row.id);
-
+                      {filteredTableRows.map((row) => {
+                        const matchedPhoto = photos.find((p) =>
+                          row.source_photo_id
+                            ? p.id === row.source_photo_id
+                            : p.globalIndex === row.photo_index
+                        );
                         return (
                           <tr
                             key={row.id}
                             onClick={() => setSelectedRowNumber(row.row)}
-                            className={`hover:bg-[#F2F7FF]/70 transition cursor-pointer ${
-                              isChecked
-                                ? "bg-[#E5F0FF]/55"
-                                : duplicateOfOrigRowNum !== undefined
-                                ? "bg-amber-50/45"
-                                : isKeptOriginal
-                                ? "bg-emerald-50/35"
-                                : ""
-                            } ${row.excluded ? "opacity-50 line-through" : ""}`}
+                            className={`hover:bg-[#F2F7FF]/60 transition cursor-pointer ${
+                              row.excluded ? "opacity-50 line-through" : ""
+                            }`}
                           >
-                            <td
-                              className="py-3 pl-4 pr-2"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <input
-                                type="checkbox"
-                                aria-label={`Select receipt #${row.row}`}
-                                checked={isChecked}
-                                onChange={(e) => {
-                                  if (e.target.checked) {
-                                    setSelectedRowIds((prev) =>
-                                      prev.includes(row.id)
-                                        ? prev
-                                        : [...prev, row.id]
-                                    );
-                                  } else {
-                                    setSelectedRowIds((prev) =>
-                                      prev.filter((id) => id !== row.id)
-                                    );
-                                  }
-                                }}
-                                className="w-4 h-4 accent-[#006EFF] cursor-pointer align-middle"
-                              />
-                            </td>
-                            <td className="py-3 px-3 font-mono text-[#006EFF]/80">
+                            <td className="py-3 px-4 font-mono text-[#006EFF]/80">
                               {row.row}
                             </td>
                             <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]">
@@ -862,31 +1225,11 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             </td>
                             <td className="py-3 px-4 font-medium text-[#006EFF]">
                               <div>{row.merchant || "Needs review"}</div>
-                              {isKeptOriginal ? (
-                                <>
-                                  <span className="inline-block text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded mt-0.5">
-                                    Original · keeping
-                                  </span>
-                                  {row.primary_flag_label &&
-                                    !row.duplicate_of && (
-                                      <span className="text-[11.5px] text-amber-700 font-normal block mt-0.5">
-                                        {row.primary_flag_label}
-                                      </span>
-                                    )}
-                                </>
-                              ) : duplicateOfOrigRowNum !== undefined ? (
-                                <span className="text-[11.5px] text-amber-800 font-medium block">
-                                  Duplicate of #{duplicateOfOrigRowNum} · safe to remove
-                                </span>
-                              ) : row.primary_flag_label ? (
-                                <span className="text-[11.5px] text-amber-700 font-normal block">
+                              {row.primary_flag_label && (
+                                <span className="text-[11.5px] text-amber-700 font-normal">
                                   {row.primary_flag_label}
                                 </span>
-                              ) : isRawSameAmountMatch ? (
-                                <span className="text-[11.5px] text-amber-700 font-normal block">
-                                  same date &amp; total match
-                                </span>
-                              ) : null}
+                              )}
                             </td>
                             <td
                               className="py-3 px-4"
@@ -900,11 +1243,37 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                     category: e.target.value as ReceiptCategory,
                                   }))
                                 }
-                                className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[13px] outline-none cursor-pointer"
+                                className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[13px] outline-none"
                               >
                                 {CATEGORIES.map((c) => (
                                   <option key={c} value={c}>
                                     {c}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td
+                              className="py-3 px-4"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <select
+                                value={resolveScheduleCLine(
+                                  row.schedule_c_line,
+                                  row.merchant,
+                                  row.category
+                                )}
+                                onChange={(e) => {
+                                  const nextLine = Number(e.target.value);
+                                  onUpdateRow(row.row, (prev) => ({
+                                    ...prev,
+                                    schedule_c_line: nextLine,
+                                  }));
+                                }}
+                                className="bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/20 rounded px-2 py-1 text-[12.5px] outline-none max-w-[200px]"
+                              >
+                                {SCHEDULE_C_SECTIONS.map((sec) => (
+                                  <option key={sec.line} value={sec.line}>
+                                    {sec.line}. {sec.name}
                                   </option>
                                 ))}
                               </select>
@@ -933,25 +1302,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-3">
-                                {duplicateOfOrigRowNum !== undefined &&
-                                  (onDeleteRows || onDeleteRow) && (
-                                    <button
-                                      type="button"
-                                      onClick={() => executeBulkDelete([row.id])}
-                                      className="bg-amber-100 hover:bg-red-600 text-amber-900 hover:text-white border border-amber-300 hover:border-red-600 px-2.5 py-1 rounded text-[12px] font-medium transition cursor-pointer"
-                                    >
-                                      Remove Dup
-                                    </button>
-                                  )}
+                                {matchedPhoto && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewPhotoId(matchedPhoto.id)}
+                                    className="text-[12.5px] text-[#006EFF] bg-[#F2F7FF] hover:bg-[#E5F0FF] px-2 py-1 rounded border border-[#006EFF]/25 cursor-pointer"
+                                  >
+                                    ⤢ Zoom
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setSelectedRowNumber(row.row)}
-                                  className="text-[13px] text-[#006EFF] hover:underline font-medium cursor-pointer"
+                                  className="shoebox-link text-[13px] text-[#006EFF] font-medium cursor-pointer"
                                 >
-                                  View / Edit
+                                  Inspect / Edit
                                 </button>
                                 {onDeleteRow &&
-                                  duplicateOfOrigRowNum === undefined &&
                                   (confirmDeleteRowId === row.id ? (
                                     <span className="inline-flex items-center gap-1.5">
                                       <button
@@ -989,6 +1356,93 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                           </tr>
                         );
                       })}
+
+                      {/* Also include any parsing / unparsed / error photos that don't have a parsed row yet */}
+                      {categoryFilter === "all" &&
+                        sectionFilter === "all" &&
+                        receiptsFilter !== "needs_check" &&
+                        unparsedOrParsingPhotos
+                          .filter(({ photo }) => {
+                            const q = searchQuery.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              photo.displayName.toLowerCase().includes(q) ||
+                              photo.name.toLowerCase().includes(q) ||
+                              `#${photo.globalIndex}`.includes(q)
+                            );
+                          })
+                          .map(({ photo, isParsing, isError }) => (
+                            <tr
+                              key={photo.id}
+                              onClick={() => handleInspectPhoto(photo)}
+                              className="bg-[#F2F7FF]/35 hover:bg-[#F2F7FF]/70 transition cursor-pointer"
+                            >
+                              <td className="py-3 px-4 font-mono text-[#006EFF]/70">
+                                #{photo.globalIndex}
+                              </td>
+                              <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]/60">
+                                —
+                              </td>
+                              <td className="py-3 px-4 font-medium text-[#006EFF]">
+                                <div>{photo.displayName}</div>
+                                <span className="text-[11.5px] text-[#006EFF]/65 font-normal">
+                                  {isParsing
+                                    ? "Parsing in progress — click to preview or edit"
+                                    : isError
+                                    ? photo.errorText || "Parse error — click to inspect"
+                                    : "Unparsed — click to preview or enter manually"}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-[#006EFF]/60">—</td>
+                              <td className="py-3 px-4 text-[#006EFF]/60">—</td>
+                              <td className="py-3 px-4">
+                                <span
+                                  className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
+                                    isParsing
+                                      ? "bg-amber-100 text-amber-800"
+                                      : isError
+                                      ? "bg-red-100 text-red-800"
+                                      : "bg-slate-100 text-slate-700"
+                                  }`}
+                                >
+                                  {isParsing ? "Parsing…" : isError ? "Error" : "Unparsed"}
+                                </span>
+                              </td>
+                              <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]/60">
+                                —
+                              </td>
+                              <td
+                                className="py-3 px-4 text-right whitespace-nowrap"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <div className="inline-flex items-center justify-end gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => setPreviewPhotoId(photo.id)}
+                                    className="text-[12.5px] text-[#006EFF] bg-[#F2F7FF] hover:bg-[#E5F0FF] px-2 py-1 rounded border border-[#006EFF]/25 cursor-pointer"
+                                  >
+                                    ⤢ Zoom
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectPhoto(photo)}
+                                    className="shoebox-link text-[13px] text-[#006EFF] font-medium cursor-pointer"
+                                  >
+                                    Inspect / Edit
+                                  </button>
+                                  {onDeletePhoto && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeletePhoto(photo.id)}
+                                      className="text-[13px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
                     </tbody>
                   </table>
                 </div>
@@ -1009,19 +1463,30 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       )
                     </h2>
                     <p className="m-0 text-[13px] text-[#006EFF]/70 mt-0.5">
-                      Automatically grouped for IRS Schedule C deductions.
+                      Automatically grouped into 7 IRS Schedule C categories. Click any card to view those receipts.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsScheduleCModalOpen(true)}
-                    className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer"
-                  >
-                    Open Schedule C Form
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {onRecategorizeAll && computedRows.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={onRecategorizeAll}
+                        className="bg-[#F2F7FF] hover:bg-[#E5F0FF] text-[#006EFF] border border-[#006EFF]/30 px-4 py-2 rounded-[8px] text-[13.5px] font-medium cursor-pointer"
+                      >
+                        Auto-Categorize All
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsScheduleCModalOpen(true)}
+                      className="bg-[#006EFF] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium hover:bg-[#0052cc] cursor-pointer"
+                    >
+                      Open Schedule C Form
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
                   {CATEGORIES.map((cat) => {
                     const catRows = filteredRows.filter(
                       (r) => !r.excluded && r.category === cat
@@ -1035,9 +1500,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       0
                     );
                     return (
-                      <div
+                      <button
                         key={cat}
-                        className="bg-[#F2F7FF]/60 p-5 rounded-[12px] border border-[#006EFF]/15 flex flex-col justify-between"
+                        type="button"
+                        onClick={() => {
+                          setCategoryFilter(cat);
+                          setReceiptsFilter("all");
+                          setActiveSaasTab("receipts");
+                        }}
+                        className="text-left bg-[#F2F7FF]/60 hover:bg-[#E5F0FF] p-5 rounded-[12px] border border-[#006EFF]/15 hover:border-[#006EFF]/40 flex flex-col justify-between transition cursor-pointer"
                       >
                         <div>
                           <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
@@ -1052,12 +1523,79 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         </div>
                         <span className="text-[12.5px] text-[#006EFF]/75 mt-2">
                           {catRows.length}{" "}
-                          {catRows.length === 1 ? "receipt" : "receipts"}
+                          {catRows.length === 1 ? "receipt" : "receipts"} →
                         </span>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
+              </div>
+
+              {/* Learned Vendor Category Rules Panel */}
+              <div className="bg-white p-6 rounded-[16px] border border-[#006EFF]/15 shadow-sm">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                  <div>
+                    <h3 className="text-[17px] font-medium text-[#006EFF] m-0">
+                      Learned Vendor Category &amp; Schedule C Rules ({Object.keys(vendorRules).length})
+                    </h3>
+                    <p className="m-0 text-[13px] text-[#006EFF]/70 mt-0.5">
+                      Whenever you set a receipt&apos;s Category or Schedule C Section manually, SnapTax remembers that vendor and applies both across existing and future imports.
+                    </p>
+                  </div>
+                </div>
+
+                {Object.keys(vendorRules).length === 0 ? (
+                  <p className="m-0 text-[13px] text-[#006EFF]/60 py-2">
+                    No custom vendor rules yet — change any receipt&apos;s Category or Schedule C Section to teach SnapTax that vendor automatically.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#006EFF]/10 border border-[#006EFF]/15 rounded-[10px] overflow-hidden">
+                    {Object.entries(vendorRules)
+                      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+                      .map(([vKey, entry]) => {
+                        const sec = getScheduleCSectionInfo(
+                          entry.scheduleCLine ??
+                            resolveScheduleCLine(
+                              null,
+                              entry.vendorName,
+                              entry.category
+                            )
+                        );
+                        return (
+                          <div
+                            key={vKey}
+                            className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[13.5px] bg-[#F2F7FF]/40"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-medium text-[#006EFF] truncate">
+                                {entry.vendorName}
+                              </span>
+                              <span className="text-[#006EFF]/50 text-[12px] font-mono">
+                                ({vKey})
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <span className="bg-[#E5F0FF] text-[#006EFF] px-2.5 py-0.5 rounded font-medium text-[12px]">
+                                Line {sec.line} · {sec.name}
+                              </span>
+                              <span className="bg-white border border-[#006EFF]/20 text-[#006EFF] px-2.5 py-0.5 rounded font-medium text-[12px]">
+                                {entry.category}
+                              </span>
+                              {onDeleteVendorRule && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteVendorRule(vKey)}
+                                  className="text-[12.5px] text-red-600 hover:text-red-700 font-medium cursor-pointer ml-1"
+                                >
+                                  Remove Rule
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -1080,14 +1618,8 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
       {/* Receipt Inspection / Editing Proof Drawer */}
       {selectedRow && (
-        <div
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end"
-          onClick={() => setSelectedRowNumber(null)}
-        >
-          <div
-            className="w-full max-w-3xl h-full shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end">
+          <div className="w-full max-w-3xl h-full shadow-2xl">
             <ProofPanel
               row={selectedRow}
               allRowsInPhoto={selectedPhotoRows}
@@ -1098,6 +1630,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               phase="active"
               onSelectRow={(rowNum) => setSelectedRowNumber(rowNum)}
               onUpdateRow={onUpdateRow}
+              onRotatePhoto={onRotatePhoto}
+              onOpenLightbox={
+                selectedRowPhoto
+                  ? () => setPreviewPhotoId(selectedRowPhoto.id)
+                  : undefined
+              }
               onDeleteRow={
                 onDeleteRow
                   ? (rowId) => {
@@ -1112,6 +1650,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         </div>
       )}
 
+      {/* Fullscreen Zoom & Rotate Preview Modal */}
+      {previewPhoto && (
+        <ReceiptPreviewModal
+          photo={previewPhoto}
+          photos={photos}
+          matchedRows={previewPhotoMatchedRows}
+          mainCurrency={reconciliation.mainCurrency}
+          onSelectPhoto={(photoId) => setPreviewPhotoId(photoId)}
+          onRotatePhoto={onRotatePhoto}
+          onInspectPhoto={(photo) => {
+            setPreviewPhotoId(null);
+            handleInspectPhoto(photo);
+          }}
+          onClose={() => setPreviewPhotoId(null)}
+        />
+      )}
+
       <TaxReportModal
         computedRows={computedRows}
         reconciliation={reconciliation}
@@ -1123,9 +1678,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       <ScheduleCFormModal
         computedRows={computedRows}
         reconciliation={reconciliation}
-        initialYear={selectedTaxYear === "all" ? "2025" : selectedTaxYear}
+        initialYear={selectedTaxYear}
         isOpen={isScheduleCModalOpen}
         onClose={() => setIsScheduleCModalOpen(false)}
+        onSelectScheduleCLine={(line) => {
+          setSectionFilter(String(line));
+          setCategoryFilter("all");
+          setReceiptsFilter("all");
+          setActiveSaasTab("receipts");
+        }}
       />
     </div>
   );

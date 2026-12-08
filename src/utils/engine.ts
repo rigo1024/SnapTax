@@ -8,16 +8,16 @@ import type {
   ReceiptRow,
   ReconciliationResult,
   TileColorToken,
-  UploadedPhoto,
 } from "../types";
 
-const VALID_CATEGORIES: ReceiptCategory[] = [
-  "Meals",
-  "Travel",
-  "Lodging",
-  "Office",
-  "Other",
-];
+import {
+  ALL_RECEIPT_CATEGORIES,
+  getScheduleCSectionInfo,
+  resolveReceiptCategory,
+  resolveScheduleCLine,
+} from "./categorizer";
+
+const VALID_CATEGORIES: ReceiptCategory[] = ALL_RECEIPT_CATEGORIES;
 
 const ZERO_DECIMAL_CURRENCIES = new Set(["JPY", "KRW", "VND", "CLP", "ISK"]);
 
@@ -228,25 +228,9 @@ export function areDatesWithinOneDay(d1: string | null, d2: string | null): bool
   return diffDays <= 1.1;
 }
 
-function normalizeTimeMinutes(timeStr: string | null | undefined): number | null {
-  if (!timeStr) return null;
-  const cleaned = timeStr.trim().toUpperCase();
-  if (!cleaned) return null;
-  const match = /^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?$/i.exec(cleaned);
-  if (!match) return null;
-  let hours = parseInt(match[1], 10);
-  const mins = parseInt(match[2], 10);
-  const meridiem = match[3]?.toUpperCase();
-  if (Number.isNaN(hours) || Number.isNaN(mins) || mins > 59) return null;
-  if (meridiem === "PM" && hours < 12) hours += 12;
-  if (meridiem === "AM" && hours === 12) hours = 0;
-  if (hours > 23) return null;
-  return hours * 60 + mins;
-}
-
 /**
  * Verifies model-suggested duplicate pairs in code AND checks all row pairs
- * using B1 rule: same amount, date within 1 day, similar merchant (or exact same date + total when merchant unreadable).
+ * using B1 rule: same amount, date within 1 day, similar merchant.
  */
 export function applyCodeVerifiedDuplicates(
   rows: ReceiptRow[],
@@ -348,237 +332,33 @@ export function applyCodeVerifiedDuplicates(
         earlier.date !== null &&
         later.date !== null &&
         areDatesWithinOneDay(earlier.date, later.date);
-      const exactSameDate =
-        Boolean(earlier.date?.trim() && later.date?.trim()) &&
-        earlier.date!.trim() === later.date!.trim();
-
       const simMerchant = areMerchantsSimilar(earlier.merchant, later.merchant);
-      const hasUnreadableMerchant =
-        !earlier.merchant?.trim() || !later.merchant?.trim();
 
-      const minA = normalizeTimeMinutes(earlier.time);
-      const minB = normalizeTimeMinutes(later.time);
       const conflictingTime =
-        minA !== null && minB !== null && Math.abs(minA - minB) > 5;
-
+        Boolean(earlier.time?.trim() && later.time?.trim()) &&
+        earlier.time!.trim() !== later.time!.trim();
       const conflictingCard =
         Boolean(earlier.card_last4?.trim() && later.card_last4?.trim()) &&
         earlier.card_last4!.trim() !== later.card_last4!.trim();
 
+      // If in different photos (or same time) without conflicting time/card
       const sameTimeOrDiffPhoto =
         !conflictingTime &&
         !conflictingCard &&
         (earlier.photo_index !== later.photo_index ||
-          (minA !== null && minB !== null && Math.abs(minA - minB) <= 5));
+          (earlier.time !== null && earlier.time === later.time));
 
-      if (
-        sameAmount &&
-        sameCurrency &&
-        sameTimeOrDiffPhoto &&
-        ((closeDate && simMerchant) || (exactSameDate && hasUnreadableMerchant))
-      ) {
+      if (sameAmount && sameCurrency && closeDate && simMerchant && sameTimeOrDiffPhoto) {
         markDuplicatePair(
           earlier,
           later,
-          hasUnreadableMerchant && !simMerchant
-            ? `Same date and total as row #${earlier.row}`
-            : `Same merchant, date, and total as row #${earlier.row}`
+          `Same merchant, date, and total as row #${earlier.row}`
         );
       }
     }
   }
 
   return sortedRows;
-}
-
-export interface DuplicateCleanupPlan {
-  keptOriginalIdSet: Set<string>;
-  duplicateOfOriginalRowNumById: Map<string, number>;
-  duplicateCopyIds: string[];
-  rawSameDateTotalOnlyIdSet: Set<string>;
-  potentialDuplicateIdSet: Set<string>;
-  groupCount: number;
-}
-
-export function computeDuplicateCleanupPlan(
-  rows: ComputedRow[],
-  photos: UploadedPhoto[]
-): DuplicateCleanupPlan {
-  const n = rows.length;
-  const keptOriginalIdSet = new Set<string>();
-  const duplicateOfOriginalRowNumById = new Map<string, number>();
-  const duplicateCopyIdSet = new Set<string>();
-  const rawSameDateTotalOnlyIdSet = new Set<string>();
-  const potentialDuplicateIdSet = new Set<string>();
-
-  if (n === 0) {
-    return {
-      keptOriginalIdSet,
-      duplicateOfOriginalRowNumById,
-      duplicateCopyIds: [],
-      rawSameDateTotalOnlyIdSet,
-      potentialDuplicateIdSet,
-      groupCount: 0,
-    };
-  }
-
-  const parent = Array.from({ length: n }, (_, i) => i);
-  const find = (x: number): number => {
-    let curr = x;
-    while (parent[curr] !== curr) {
-      parent[curr] = parent[parent[curr]];
-      curr = parent[curr];
-    }
-    return curr;
-  };
-  const union = (a: number, b: number) => {
-    const ra = find(a);
-    const rb = find(b);
-    if (ra !== rb) {
-      parent[rb] = ra;
-    }
-  };
-
-  const rowIndexByRowNum = new Map<number, number>();
-  for (let i = 0; i < n; i++) {
-    rowIndexByRowNum.set(rows[i].row, i);
-  }
-
-  // 1. Link rows explicitly flagged via duplicate_of
-  for (let i = 0; i < n; i++) {
-    const dupOf = rows[i].duplicate_of;
-    if (dupOf !== null && dupOf !== undefined) {
-      const targetIdx = rowIndexByRowNum.get(dupOf);
-      if (targetIdx !== undefined && targetIdx !== i) {
-        union(i, targetIdx);
-      }
-    }
-  }
-
-  // 2. Link rows sharing exact date, total, and currency when merchant is similar or unreadable
-  const byDateTotal = new Map<string, number[]>();
-  for (let i = 0; i < n; i++) {
-    const r = rows[i];
-    if (!r.date || !r.date.trim() || r.code_calculated_total <= 0) continue;
-    const key = `${r.date.trim()}__${r.code_calculated_total.toFixed(2)}__${r.effective_currency}`;
-    const list = byDateTotal.get(key) || [];
-    list.push(i);
-    byDateTotal.set(key, list);
-  }
-
-  const rawSameDateTotalCandidateIds = new Set<string>();
-  for (const bucket of byDateTotal.values()) {
-    if (bucket.length < 2) continue;
-    for (const idx of bucket) {
-      rawSameDateTotalCandidateIds.add(rows[idx].id);
-    }
-    for (let aPos = 0; aPos < bucket.length; aPos++) {
-      for (let bPos = aPos + 1; bPos < bucket.length; bPos++) {
-        const idxA = bucket[aPos];
-        const idxB = bucket[bPos];
-        const a = rows[idxA];
-        const b = rows[idxB];
-
-        const simMerchant = areMerchantsSimilar(a.merchant, b.merchant);
-        const hasUnreadableMerchant =
-          !a.merchant?.trim() || !b.merchant?.trim();
-        const conflictingCard =
-          Boolean(a.card_last4?.trim() && b.card_last4?.trim()) &&
-          a.card_last4!.trim() !== b.card_last4!.trim();
-        const minA = normalizeTimeMinutes(a.time);
-        const minB = normalizeTimeMinutes(b.time);
-        const conflictingTime =
-          minA !== null && minB !== null && Math.abs(minA - minB) > 15;
-
-        if (
-          !conflictingCard &&
-          !conflictingTime &&
-          (simMerchant || hasUnreadableMerchant)
-        ) {
-          union(idxA, idxB);
-        }
-      }
-    }
-  }
-
-  // 3. Collect duplicate groups and pick the single best surviving original per group
-  const components = new Map<number, ComputedRow[]>();
-  for (let i = 0; i < n; i++) {
-    const root = find(i);
-    const list = components.get(root) || [];
-    list.push(rows[i]);
-    components.set(root, list);
-  }
-
-  const photoIdSet = new Set(photos.map((p) => p.id));
-  const photoIndexSet = new Set(photos.map((p) => p.globalIndex));
-
-  const scoreRow = (r: ComputedRow): number => {
-    const hasMerchant = Boolean(r.merchant && r.merchant.trim().length > 0);
-    const hasPhoto =
-      (r.source_photo_id ? photoIdSet.has(r.source_photo_id) : false) ||
-      photoIndexSet.has(r.photo_index);
-    const conf = r.confidence || {
-      merchant: 0.9,
-      date: 0.9,
-      printed_total: 0.9,
-    };
-    const avgConf =
-      ((conf.merchant ?? 0.9) +
-        (conf.date ?? 0.9) +
-        (conf.printed_total ?? 0.9)) /
-      3;
-    return (
-      (hasMerchant ? 1000 : 0) +
-      (hasPhoto ? 500 : 0) +
-      (!r.excluded ? 200 : 0) +
-      (!r.needs_check ? 100 : 0) +
-      Math.round(avgConf * 30) +
-      (r.tax !== null ? 10 : 0) +
-      (r.card_last4?.trim() ? 5 : 0)
-    );
-  };
-
-  let groupCount = 0;
-  for (const group of components.values()) {
-    if (group.length < 2) continue;
-    groupCount++;
-    const sorted = [...group].sort((a, b) => {
-      const scoreDiff = scoreRow(b) - scoreRow(a);
-      if (scoreDiff !== 0) return scoreDiff;
-      return a.row - b.row;
-    });
-    const winner = sorted[0];
-    keptOriginalIdSet.add(winner.id);
-    potentialDuplicateIdSet.add(winner.id);
-
-    for (let k = 1; k < sorted.length; k++) {
-      const dup = sorted[k];
-      duplicateOfOriginalRowNumById.set(dup.id, winner.row);
-      duplicateCopyIdSet.add(dup.id);
-      potentialDuplicateIdSet.add(dup.id);
-    }
-  }
-
-  for (const id of rawSameDateTotalCandidateIds) {
-    if (!potentialDuplicateIdSet.has(id)) {
-      rawSameDateTotalOnlyIdSet.add(id);
-      potentialDuplicateIdSet.add(id);
-    }
-  }
-
-  const duplicateCopyIds = rows
-    .filter((r) => duplicateCopyIdSet.has(r.id))
-    .map((r) => r.id);
-
-  return {
-    keptOriginalIdSet,
-    duplicateOfOriginalRowNumById,
-    duplicateCopyIds,
-    rawSameDateTotalOnlyIdSet,
-    potentialDuplicateIdSet,
-    groupCount,
-  };
 }
 
 export function isBoxValid(box: [number, number, number, number]): boolean {
@@ -1084,7 +864,7 @@ export function computeShoeboxEngine(
       row.category as ReceiptCategory
     )
       ? (row.category as ReceiptCategory)
-      : "Other";
+      : resolveReceiptCategory(row.category, row.merchant);
 
     return {
       ...row,
@@ -1104,9 +884,11 @@ export function computeShoeboxEngine(
   let sumOfRowsCents = 0;
   const categoryTotalsCents: Record<ReceiptCategory, number> = {
     Meals: 0,
+    "Fuel & Auto": 0,
     Travel: 0,
     Lodging: 0,
-    Office: 0,
+    "Supplies & Tools": 0,
+    "Office & Utilities": 0,
     Other: 0,
   };
 
@@ -1732,6 +1514,7 @@ export function generateReceiptsCsv(rows: ComputedRow[]): string {
     "Tax",
     "Tax Label",
     "Category",
+    "Schedule C Section",
     "Card Last 4",
     "Duplicate Of Row",
     "Excluded",
@@ -1769,6 +1552,10 @@ export function generateReceiptsCsv(rows: ComputedRow[]): string {
         : r.is_tax_invoice === false
         ? "No"
         : "";
+    const scheduleCSec = getScheduleCSectionInfo(
+      resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category)
+    );
+    const scheduleCSectionLabel = `${scheduleCSec.line}. ${scheduleCSec.name}`;
 
     const rowValues = [
       r.row,
@@ -1785,6 +1572,7 @@ export function generateReceiptsCsv(rows: ComputedRow[]): string {
       r.tax ?? "",
       r.tax_label || "",
       r.category,
+      scheduleCSectionLabel,
       r.card_last4 || "",
       r.duplicate_of ?? "",
       r.excluded ? "Yes" : "No",

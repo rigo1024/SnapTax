@@ -6,11 +6,15 @@ import type {
   UploadedPhoto,
 } from "../types";
 import {
+  ALL_RECEIPT_CATEGORIES,
+  SCHEDULE_C_SECTIONS,
+  resolveScheduleCLine,
+} from "../utils/categorizer";
+import {
   clearResolvedModelFlags,
   formatCurrencyAmount,
   getCurrencySymbol,
 } from "../utils/engine";
-import { authorizedFetch } from "../utils/authSession";
 import { RollingNumber, usePrefersReducedMotion } from "./MotionPrimitives";
 import { COST_CENTER_OPTIONS } from "./WorkspaceSyncModal";
 
@@ -27,17 +31,13 @@ interface ProofPanelProps {
     rowNumber: number,
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
+  onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
+  onOpenLightbox?: () => void;
   onDeleteRow?: (rowId: string) => void;
   onClose: () => void;
 }
 
-const CATEGORIES: ReceiptCategory[] = [
-  "Meals",
-  "Travel",
-  "Lodging",
-  "Office",
-  "Other",
-];
+const CATEGORIES: ReceiptCategory[] = ALL_RECEIPT_CATEGORIES;
 
 export const ProofPanel: React.FC<ProofPanelProps> = ({
   row,
@@ -49,12 +49,27 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   phase,
   onSelectRow,
   onUpdateRow,
+  onRotatePhoto,
+  onOpenLightbox,
   onDeleteRow,
   onClose,
 }) => {
   const reducedMotion = usePrefersReducedMotion();
   const [stage, setStage] = useState<number>(reducedMotion ? 5 : 0);
   const [zoomToBox, setZoomToBox] = useState<boolean>(true);
+  const [manualZoom, setManualZoom] = useState<number>(1);
+  const [panOffsetPx, setPanOffsetPx] = useState<{ x: number; y: number }>({
+    x: 0,
+    y: 0,
+  });
+  const [isPanningImage, setIsPanningImage] = useState<boolean>(false);
+  const [useBase64Fallback, setUseBase64Fallback] = useState<boolean>(false);
+  const panStartRef = useRef<{
+    startX: number;
+    startY: number;
+    origPanX: number;
+    origPanY: number;
+  } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const imageContainerRef = useRef<HTMLDivElement | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<
@@ -65,48 +80,23 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     panX: number;
     panY: number;
   } | null>(null);
-  const [fallbackPreviewUrl, setFallbackPreviewUrl] = useState<string | null>(
-    null
+
+  const rotation = (((photo?.rotation ?? 0) % 360) + 360) % 360;
+  const isRotatedSideways = rotation === 90 || rotation === 270;
+  const isPdf = Boolean(
+    photo &&
+      (photo.mimeType === "application/pdf" ||
+        photo.name.toLowerCase().endsWith(".pdf"))
   );
-  const [imageLoadFailed, setImageLoadFailed] = useState<boolean>(false);
 
-  useEffect(() => {
-    setImageLoadFailed(false);
-    setFallbackPreviewUrl((prev) => {
-      if (prev && prev.startsWith("blob:")) {
-        URL.revokeObjectURL(prev);
-      }
-      return null;
-    });
-  }, [photo?.id, photo?.objectUrl]);
-
-  useEffect(() => {
-    if (!photo?.id) return;
-    if (photo.objectUrl && !imageLoadFailed) return;
-
-    let cancelled = false;
-    let createdBlobUrl: string | null = null;
-    void authorizedFetch(`/api/storage/files/${encodeURIComponent(photo.id)}`)
-      .then(async (res) => {
-        if (!res.ok) return;
-        const blob = await res.blob();
-        if (cancelled || blob.size === 0) return;
-        createdBlobUrl = URL.createObjectURL(blob);
-        setFallbackPreviewUrl(createdBlobUrl);
-      })
-      .catch(() => {
-        // ignore fallback load failure
-      });
-
-    return () => {
-      cancelled = true;
-      if (createdBlobUrl) {
-        URL.revokeObjectURL(createdBlobUrl);
-      }
-    };
-  }, [photo?.id, photo?.objectUrl, imageLoadFailed]);
-
-  const effectivePreviewUrl = fallbackPreviewUrl || photo?.objectUrl || "";
+  const resolvedImageSrc = useMemo(() => {
+    if (!photo) return "";
+    if (!useBase64Fallback && photo.objectUrl) return photo.objectUrl;
+    if (photo.base64Data) {
+      return `data:${photo.mimeType || "image/jpeg"};base64,${photo.base64Data}`;
+    }
+    return photo.objectUrl || "";
+  }, [photo, useBase64Fallback]);
 
   const orderedNavRows = useMemo(
     () =>
@@ -233,7 +223,34 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     setDraftBox(null);
     draftBoxRef.current = null;
     setConfirmDelete(false);
-  }, [row.row]);
+    setManualZoom(1);
+    setPanOffsetPx({ x: 0, y: 0 });
+    setUseBase64Fallback(false);
+  }, [row.row, photo?.id]);
+
+  // Drag-to-pan viewport when zoomed in
+  useEffect(() => {
+    if (!isPanningImage) return;
+    const handleMove = (e: PointerEvent) => {
+      if (!panStartRef.current) return;
+      setPanOffsetPx({
+        x: panStartRef.current.origPanX + (e.clientX - panStartRef.current.startX),
+        y: panStartRef.current.origPanY + (e.clientY - panStartRef.current.startY),
+      });
+    };
+    const handleUp = () => {
+      panStartRef.current = null;
+      setIsPanningImage(false);
+    };
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    window.addEventListener("pointercancel", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+      window.removeEventListener("pointercancel", handleUp);
+    };
+  }, [isPanningImage]);
 
   useEffect(() => {
     if (!draggingCorner) return;
@@ -244,13 +261,29 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
       const rect = container.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
 
+      const screenNormX = (e.clientX - rect.left) / rect.width;
+      const screenNormY = (e.clientY - rect.top) / rect.height;
+
+      let unrotatedX = screenNormX;
+      let unrotatedY = screenNormY;
+      if (rotation === 90) {
+        unrotatedX = screenNormY;
+        unrotatedY = 1 - screenNormX;
+      } else if (rotation === 180) {
+        unrotatedX = 1 - screenNormX;
+        unrotatedY = 1 - screenNormY;
+      } else if (rotation === 270) {
+        unrotatedX = 1 - screenNormY;
+        unrotatedY = screenNormX;
+      }
+
       const relX = Math.max(
         0,
-        Math.min(1000, Math.round(((e.clientX - rect.left) / rect.width) * 1000))
+        Math.min(1000, Math.round(unrotatedX * 1000))
       );
       const relY = Math.max(
         0,
-        Math.min(1000, Math.round(((e.clientY - rect.top) / rect.height) * 1000))
+        Math.min(1000, Math.round(unrotatedY * 1000))
       );
 
       let [ymin, xmin, ymax, xmax] = draftBoxRef.current ?? row.box_2d;
@@ -300,7 +333,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
       window.removeEventListener("pointerup", handlePointerUp);
       window.removeEventListener("pointercancel", handlePointerUp);
     };
-  }, [draggingCorner, row.row, row.box_2d, onUpdateRow]);
+  }, [draggingCorner, row.row, row.box_2d, onUpdateRow, rotation]);
 
   const [ymin, xmin, ymax, xmax] = draftBox ?? row.box_2d;
   const boxCenterX = (xmin + xmax) / 20; // 0..100%
@@ -308,29 +341,51 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   const boxWPercent = Math.max(8, (xmax - xmin) / 10);
   const boxHPercent = Math.max(8, (ymax - ymin) / 10);
 
-  // Camera pan & scale to centre the receipt box when stage >= 3
+  const isManualZoomActive =
+    Math.abs(manualZoom - 1) > 0.01 ||
+    panOffsetPx.x !== 0 ||
+    panOffsetPx.y !== 0;
+
+  // Camera pan & scale to centre the receipt box when stage >= 3 (unless manual zoom is active)
   const shouldCameraPan =
+    !isManualZoomActive &&
     !reducedMotion &&
     stage >= 3 &&
     zoomToBox &&
     ymin >= 0 &&
     ymax <= 1000;
 
-  const computedScale = shouldCameraPan
+  const computedScale = isManualZoomActive
+    ? manualZoom
+    : shouldCameraPan
     ? Math.min(2.15, Math.max(1.18, 72 / Math.max(boxWPercent, boxHPercent)))
     : 1;
   const computedPanX = shouldCameraPan ? (50 - boxCenterX) * 0.55 : 0;
   const computedPanY = shouldCameraPan ? (50 - boxCenterY) * 0.55 : 0;
 
-  const targetScale = draggingCorner && frozenCameraRef.current
-    ? frozenCameraRef.current.scale
-    : computedScale;
-  const panX = draggingCorner && frozenCameraRef.current
-    ? frozenCameraRef.current.panX
-    : computedPanX;
-  const panY = draggingCorner && frozenCameraRef.current
-    ? frozenCameraRef.current.panY
-    : computedPanY;
+  const targetScale =
+    draggingCorner && frozenCameraRef.current
+      ? frozenCameraRef.current.scale
+      : computedScale;
+  const panX =
+    draggingCorner && frozenCameraRef.current
+      ? frozenCameraRef.current.panX
+      : computedPanX;
+  const panY =
+    draggingCorner && frozenCameraRef.current
+      ? frozenCameraRef.current.panY
+      : computedPanY;
+
+  const handleManualZoomStep = (delta: number) => {
+    setZoomToBox(false);
+    setManualZoom((prev) => {
+      const next = Math.min(5, Math.max(0.75, Number((prev + delta).toFixed(2))));
+      if (next <= 1) {
+        setPanOffsetPx({ x: 0, y: 0 });
+      }
+      return next;
+    });
+  };
 
   const relevantConfidence =
     row.handwritten_tip !== null && row.handwritten_tip > 0
@@ -373,18 +428,11 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     >
       {/* Top bar inside proof panel */}
       <div className="flex flex-wrap items-center justify-between gap-3 pb-2 shrink-0">
-        <div className="flex flex-wrap items-center gap-3.5 text-[16px] lg:text-[18px] tabular-nums">
+        <div className="flex flex-wrap items-center gap-3 text-[16px] lg:text-[18px] tabular-nums">
           <span>
             Row {row.row} · Photo {row.photo_index}
             {photo?.displayName ? ` · ${photo.displayName}` : ""}
           </span>
-          <button
-            type="button"
-            onClick={() => setZoomToBox((z) => !z)}
-            className="shoebox-link text-[16px] lg:text-[18px]"
-          >
-            {zoomToBox ? "full photo" : "focus box"}
-          </button>
         </div>
 
         <div className="flex items-center gap-4 text-[16px] lg:text-[18px] tabular-nums">
@@ -427,78 +475,210 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
         </div>
       </div>
 
-      {/* Architectural Provenance Bar above the receipt image crop */}
-      <div className="mb-2.5 px-3 py-2 bg-white/85 border border-[#006EFF]/30 flex flex-wrap items-center justify-between gap-2 text-[13px] text-[#006EFF] shrink-0">
+      {/* Preview Zoom, Rotate & Lightbox Controls Bar */}
+      <div className="mb-2 px-3 py-2 bg-white/90 border border-[#006EFF]/25 rounded-[8px] flex flex-wrap items-center justify-between gap-2 text-[13px] text-[#006EFF] shrink-0">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <span className="truncate">
-            File: <strong>{photo?.name || `Photo ${row.photo_index}`}</strong>{" "}
-            · Cost Center: <strong>{effectiveCostCenter}</strong>
+          <span className="truncate max-w-[260px]">
+            File: <strong>{photo?.name || `Photo ${row.photo_index}`}</strong>
           </span>
-        </div>
-
-        <div className="flex items-center gap-4 shrink-0">
           {row.duplicate_of && (
             <button
               type="button"
               onClick={() => onSelectRow(row.duplicate_of!)}
-              className="shoebox-link text-[13px] text-[#006EFF]"
+              className="shoebox-link text-[12.5px] text-[#006EFF]"
             >
-              compare with #{row.duplicate_of}
+              compare #{row.duplicate_of}
+            </button>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0 tabular-nums">
+          {photo && !isPdf && onRotatePhoto && (
+            <div className="inline-flex items-center bg-[#F2F7FF] border border-[#006EFF]/25 rounded-[6px] p-0.5">
+              <button
+                type="button"
+                onClick={() => onRotatePhoto(photo.id, -90)}
+                title="Rotate Left 90°"
+                className="px-2 py-1 text-[12px] font-medium hover:bg-white rounded transition cursor-pointer whitespace-nowrap"
+              >
+                ↺ Rotate
+              </button>
+              <button
+                type="button"
+                onClick={() => onRotatePhoto(photo.id, 90)}
+                title="Rotate Right 90°"
+                className="px-2 py-1 text-[12px] font-medium hover:bg-white rounded transition cursor-pointer whitespace-nowrap border-l border-[#006EFF]/15"
+              >
+                ↻ Rotate
+              </button>
+            </div>
+          )}
+
+          {photo && !isPdf && (
+            <div className="inline-flex items-center bg-[#F2F7FF] border border-[#006EFF]/25 rounded-[6px] p-0.5">
+              <button
+                type="button"
+                onClick={() => handleManualZoomStep(-0.35)}
+                title="Zoom Out"
+                className="px-2 py-1 text-[13px] font-bold hover:bg-white rounded transition cursor-pointer"
+              >
+                −
+              </button>
+              <span className="px-1.5 text-[12px] font-mono min-w-[44px] text-center">
+                {Math.round(targetScale * 100)}%
+              </span>
+              <button
+                type="button"
+                onClick={() => handleManualZoomStep(0.35)}
+                title="Zoom In"
+                className="px-2 py-1 text-[13px] font-bold hover:bg-white rounded transition cursor-pointer"
+              >
+                +
+              </button>
+            </div>
+          )}
+
+          {!isPdf && (
+            <button
+              type="button"
+              onClick={() => {
+                setManualZoom(1);
+                setPanOffsetPx({ x: 0, y: 0 });
+                setZoomToBox((z) => !z);
+              }}
+              className="px-2.5 py-1 text-[12px] font-medium bg-[#F2F7FF] hover:bg-white border border-[#006EFF]/25 rounded-[6px] transition cursor-pointer whitespace-nowrap"
+            >
+              {zoomToBox && !isManualZoomActive ? "Full Photo" : "Focus Box"}
+            </button>
+          )}
+
+          {isManualZoomActive && (
+            <button
+              type="button"
+              onClick={() => {
+                setManualZoom(1);
+                setPanOffsetPx({ x: 0, y: 0 });
+              }}
+              className="px-2 py-1 text-[12px] font-medium bg-[#F2F7FF] hover:bg-white border border-[#006EFF]/25 rounded-[6px] transition cursor-pointer whitespace-nowrap"
+            >
+              Reset
+            </button>
+          )}
+
+          {photo && onOpenLightbox && (
+            <button
+              type="button"
+              onClick={onOpenLightbox}
+              title="Open fullscreen zoom & rotate preview"
+              className="px-2.5 py-1 text-[12px] font-medium bg-[#006EFF] hover:bg-[#0052cc] text-white rounded-[6px] transition cursor-pointer whitespace-nowrap"
+            >
+              ⤢ Fullscreen Zoom
             </button>
           )}
         </div>
       </div>
 
       {/* Photo viewport with receipt bounding boxes */}
-      <div className="relative flex-1 min-h-[150px] w-full overflow-hidden flex items-center justify-center bg-[#B0D2FC]">
-        {effectivePreviewUrl ? (
+      <div
+        onWheel={(e) => {
+          if (isPdf || !photo) return;
+          e.preventDefault();
+          handleManualZoomStep(e.deltaY < 0 ? 0.25 : -0.25);
+        }}
+        onDoubleClick={() => {
+          if (isPdf || !photo) return;
+          if (targetScale > 1.25 && isManualZoomActive) {
+            setManualZoom(1);
+            setPanOffsetPx({ x: 0, y: 0 });
+          } else {
+            setZoomToBox(false);
+            setManualZoom(2.4);
+            setPanOffsetPx({ x: 0, y: 0 });
+          }
+        }}
+        onPointerDown={(e) => {
+          if (isPdf || !photo || draggingCorner || e.button !== 0) return;
+          if (targetScale <= 1.05 && panOffsetPx.x === 0 && panOffsetPx.y === 0) {
+            return;
+          }
+          panStartRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            origPanX: panOffsetPx.x,
+            origPanY: panOffsetPx.y,
+          };
+          setIsPanningImage(true);
+        }}
+        className={`relative flex-1 min-h-[220px] w-full overflow-hidden flex items-center justify-center bg-[#B0D2FC] rounded-[8px] ${
+          !isPdf && targetScale > 1.05
+            ? isPanningImage
+              ? "cursor-grabbing"
+              : "cursor-grab"
+            : ""
+        }`}
+      >
+        {photo && (resolvedImageSrc || isPdf) ? (
           <div
             className="relative max-w-full max-h-full flex items-center justify-center"
             style={{
               opacity: stage >= 1 ? 1 : 0,
-              transform: `scale(${targetScale}) translate(${panX}%, ${panY}%)`,
-              transition: draggingCorner
-                ? "none"
-                : reducedMotion
-                ? "opacity 150ms linear"
-                : "opacity 250ms var(--ease-out), transform 500ms var(--ease-in-out)",
+              transform: `translate3d(${panOffsetPx.x}px, ${panOffsetPx.y}px, 0) scale(${targetScale}) translate(${panX}%, ${panY}%)`,
+              transition:
+                draggingCorner || isPanningImage
+                  ? "none"
+                  : reducedMotion
+                  ? "opacity 150ms linear"
+                  : "opacity 250ms var(--ease-out), transform 350ms var(--ease-in-out)",
             }}
           >
-            <div ref={imageContainerRef} className="relative inline-block">
-              {photo?.mimeType === "application/pdf" ||
-              photo?.name.toLowerCase().endsWith(".pdf") ? (
+            <div
+              ref={imageContainerRef}
+              className="relative inline-block origin-center"
+              style={{
+                transform: rotation ? `rotate(${rotation}deg)` : undefined,
+                transition: reducedMotion ? "none" : "transform 220ms ease-out",
+              }}
+            >
+              {isPdf ? (
                 <div className="w-[340px] sm:w-[440px] h-[30vh] lg:h-[36vh] bg-white border border-[#006EFF] flex flex-col overflow-hidden">
                   <div className="px-3 py-1.5 bg-[#F5F9FF] border-b border-[#006EFF]/30 flex items-center justify-between gap-2 text-[12px] text-[#006EFF] shrink-0">
                     <span className="font-mono-badge px-1.5 py-0.5 bg-[#006EFF] text-white">
                       PDF RECEIPT
                     </span>
-                    <span className="truncate flex-1">{photo?.name}</span>
-                    <a
-                      href={effectivePreviewUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="shoebox-link text-[12px] shrink-0"
-                    >
-                      open pdf ↗
-                    </a>
+                    <span className="truncate flex-1">{photo.name}</span>
+                    {photo.objectUrl && (
+                      <a
+                        href={photo.objectUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="shoebox-link text-[12px] shrink-0"
+                      >
+                        open pdf ↗
+                      </a>
+                    )}
                   </div>
                   <iframe
-                    src={effectivePreviewUrl}
+                    src={photo.objectUrl}
                     title={`Receipt PDF ${row.photo_index}`}
                     className="w-full flex-1 border-0 bg-white"
                   />
                 </div>
               ) : (
                 <img
-                  src={effectivePreviewUrl}
+                  src={resolvedImageSrc}
                   alt={`Receipt photo ${row.photo_index}`}
                   referrerPolicy="no-referrer"
+                  draggable={false}
                   onError={() => {
-                    if (!imageLoadFailed) {
-                      setImageLoadFailed(true);
+                    if (!useBase64Fallback && photo.base64Data) {
+                      setUseBase64Fallback(true);
                     }
                   }}
-                  className="block max-h-[32vh] lg:max-h-[38vh] w-auto max-w-full object-contain select-none pointer-events-none"
+                  className={`block object-contain select-none pointer-events-none ${
+                    isRotatedSideways
+                      ? "max-h-[30vh] lg:max-h-[34vh] max-w-[30vh] lg:max-w-[34vh]"
+                      : "max-h-[34vh] lg:max-h-[42vh] w-auto max-w-full"
+                  }`}
                 />
               )}
 
@@ -691,7 +871,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
           </div>
         )}
 
-        {/* Editable Merchant, Date, Category, Cost Center, Tax/VAT ID, Currency */}
+        {/* Editable Merchant, Date, Category, Schedule C Section, Cost Center, Tax/VAT ID, Currency */}
         <div
           className="grid grid-cols-2 md:grid-cols-12 gap-2.5 pb-2.5 border-b border-[#006EFF]/25"
           style={{
@@ -702,7 +882,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
               : "opacity 300ms var(--ease-out), transform 300ms var(--ease-out)",
           }}
         >
-          <label className="col-span-2 md:col-span-3 flex flex-col gap-0.5">
+          <label className="col-span-2 md:col-span-4 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Merchant</span>
             <input
               type="text"
@@ -748,7 +928,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                   category: e.target.value as ReceiptCategory,
                 }))
               }
-              className="bg-white/75 focus:bg-white text-[#006EFF] px-2 py-1 text-[16px] outline-none border border-transparent focus:border-[#006EFF]"
+              className="bg-white/75 focus:bg-white text-[#006EFF] px-2 py-1 text-[15px] outline-none border border-transparent focus:border-[#006EFF]"
             >
               {CATEGORIES.map((cat) => (
                 <option key={cat} value={cat}>
@@ -758,7 +938,32 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             </select>
           </label>
 
-          <label className="col-span-1 md:col-span-2 flex flex-col gap-0.5">
+          <label className="col-span-2 md:col-span-4 flex flex-col gap-0.5">
+            <span className="text-[13px] text-[#006EFF]/75">Schedule C Section</span>
+            <select
+              value={resolveScheduleCLine(
+                row.schedule_c_line,
+                row.merchant,
+                row.category
+              )}
+              onChange={(e) => {
+                const nextLine = Number(e.target.value);
+                onUpdateRow(row.row, (prev) => ({
+                  ...prev,
+                  schedule_c_line: nextLine,
+                }));
+              }}
+              className="bg-white/75 focus:bg-white text-[#006EFF] px-2 py-1 text-[15px] font-medium outline-none border border-transparent focus:border-[#006EFF]"
+            >
+              {SCHEDULE_C_SECTIONS.map((sec) => (
+                <option key={sec.line} value={sec.line}>
+                  {sec.line}. {sec.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label className="col-span-1 md:col-span-4 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Cost Center</span>
             <select
               value={effectiveCostCenter}
@@ -778,7 +983,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             </select>
           </label>
 
-          <label className="col-span-1 md:col-span-2 flex flex-col gap-0.5">
+          <label className="col-span-1 md:col-span-6 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Tax / VAT ID</span>
             <input
               type="text"
@@ -797,7 +1002,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             />
           </label>
 
-          <label className="col-span-2 md:col-span-1 flex flex-col gap-0.5">
+          <label className="col-span-2 md:col-span-2 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Curr</span>
             <input
               type="text"

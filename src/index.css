@@ -52,69 +52,67 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-@layer components {
-  /* Underlined action links (not buttons) */
-  .shoebox-link {
-    position: relative;
-    display: inline-block;
-    background: none;
-    border: none;
-    padding: 0;
-    margin: 0;
-    font: inherit;
-    color: inherit;
-    cursor: pointer;
-    text-decoration: none;
-    white-space: nowrap;
-    transition:
-      transform var(--dur-xs) var(--ease-out),
-      opacity var(--dur-s) var(--ease-out),
-      color var(--dur-xs) var(--ease-out);
-  }
+/* Underlined action links (not buttons) */
+.shoebox-link {
+  position: relative;
+  display: inline-block;
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    transform var(--dur-xs) var(--ease-out),
+    opacity var(--dur-s) var(--ease-out),
+    color var(--dur-xs) var(--ease-out);
+}
 
-  .shoebox-link::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: -4px;
-    height: 2px;
-    background-color: currentColor;
-    transform-origin: left center;
-    transform: scaleX(1);
-    transition:
-      height var(--dur-xs) var(--ease-out),
-      opacity var(--dur-xs) var(--ease-out),
-      filter var(--dur-xs) var(--ease-out),
-      transform 250ms var(--ease-out);
-  }
+.shoebox-link::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 2px;
+  background-color: currentColor;
+  transform-origin: left center;
+  transform: scaleX(1);
+  transition:
+    height var(--dur-xs) var(--ease-out),
+    opacity var(--dur-xs) var(--ease-out),
+    filter var(--dur-xs) var(--ease-out),
+    transform 250ms var(--ease-out);
+}
 
-  .shoebox-link.underline-draw-hidden::after {
-    transform: scaleX(0);
-  }
+.shoebox-link.underline-draw-hidden::after {
+  transform: scaleX(0);
+}
 
-  .shoebox-link:hover:not(:disabled) {
-    filter: brightness(1.1);
-  }
+.shoebox-link:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
 
-  .shoebox-link:hover:not(:disabled)::after {
-    height: 3px;
-    opacity: 0.9;
-  }
+.shoebox-link:hover:not(:disabled)::after {
+  height: 3px;
+  opacity: 0.9;
+}
 
-  .shoebox-link:active:not(:disabled) {
-    transform: scale(0.97);
-    transition: transform var(--dur-xs) var(--ease-spring);
-  }
+.shoebox-link:active:not(:disabled) {
+  transform: scale(0.97);
+  transition: transform var(--dur-xs) var(--ease-spring);
+}
 
-  .shoebox-link:disabled {
-    cursor: not-allowed;
-  }
+.shoebox-link:disabled {
+  cursor: not-allowed;
+}
 
-  .shoebox-link:focus-visible {
-    outline: 2px solid currentColor;
-    outline-offset: 6px;
-  }
+.shoebox-link:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 6px;
 }
 
 /* Foreign currency diagonal hatch: 1px white lines at 45deg, 8px apart, 30% opacity */

@@ -1,12 +1,12 @@
 {
-  "projectId": "gen-lang-client-0059269250",
-  "appId": "1:685608126552:web:f571f32d886c2ad088e22d",
-  "apiKey": "AIzaSyCrym9efGqWbIpkmbpQhSdR0dX3ayAwssk",
-  "authDomain": "gen-lang-client-0059269250.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-remixsnaptax-5dddfbef-36e7-4543-b522-4904e3dde417",
-  "storageBucket": "gen-lang-client-0059269250.firebasestorage.app",
-  "messagingSenderId": "685608126552",
+  "projectId": "scouthub-cdt",
+  "appId": "1:509900008841:web:5580af21c2716b451e0558",
+  "apiKey": "AIzaSyA2p0YclE164cNsU6YXVNmAbXJLLXH8_DE",
+  "authDomain": "scouthub-cdt.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-expensetracker-07b432b8-3979-444f-bd53-9903ee0fa6cd",
+  "storageBucket": "scouthub-cdt.firebasestorage.app",
+  "messagingSenderId": "509900008841",
   "measurementId": "",
-  "oAuthClientId": "685608126552-et1tnvn05lkagc3p3b3vl1o7mj9qncck.apps.googleusercontent.com",
+  "oAuthClientId": "509900008841-caf1o0gmg5fig4ekmc6qmgnc5h7h1jn1.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }
