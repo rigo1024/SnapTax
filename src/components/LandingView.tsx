@@ -125,7 +125,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
     setIsDraggingOver(false);
     if (isReading || isExiting) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onAddFiles(e.dataTransfer.files);
+      onAddFiles(Array.from(e.dataTransfer.files));
     }
   };
 
@@ -172,8 +172,9 @@ export const LandingView: React.FC<LandingViewProps> = ({
         className="hidden"
         onChange={(e) => {
           if (e.target.files && e.target.files.length > 0) {
-            onAddFiles(e.target.files);
+            const picked = Array.from(e.target.files);
             e.target.value = "";
+            onAddFiles(picked);
           }
         }}
       />

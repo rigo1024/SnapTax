@@ -119,6 +119,7 @@ export interface ReceiptRow {
   source_photo_id?: string;
   receipt_index_in_photo?: number;
   parse_method?: ParseMethod;
+  updatedAt?: number;
 }
 
 export interface ComputedRow extends ReceiptRow {
@@ -199,6 +200,43 @@ export interface UploadedPhoto {
   batchId?: number;
   errorText?: string;
   sourceMeta?: WorkspaceSourceMeta;
+  updatedAt?: number;
+}
+
+export interface PersistedPhotoMeta {
+  id: string;
+  globalIndex: number;
+  name: string;
+  displayName: string;
+  rotation?: number;
+  mimeType?: string;
+  width?: number;
+  height?: number;
+  byteSize?: number;
+  status: "idle" | "reading" | "done" | "error";
+  receiptsCount: number;
+  errorText?: string;
+  sourceMeta?: WorkspaceSourceMeta;
+  likelySideways?: boolean;
+  updatedAt?: number;
+}
+
+export interface PersistedSessionState {
+  version: number;
+  updatedAt: number;
+  photos: PersistedPhotoMeta[];
+  rows: ReceiptRow[];
+  vendorRules: Record<
+    string,
+    {
+      category: ReceiptCategory;
+      scheduleCLine?: number;
+      vendorName: string;
+      updatedAt: number;
+    }
+  >;
+  deletedPhotoIds?: string[];
+  deletedRowIds?: string[];
 }
 
 export interface FailedBatchInfo {

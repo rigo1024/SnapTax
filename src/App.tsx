@@ -5,12 +5,27 @@ import { ResultsView } from "./components/ResultsView";
 import { WorkspaceSyncModal } from "./components/WorkspaceSyncModal";
 import type {
   FailedBatchInfo,
+  PersistedSessionState,
   RawReceiptFromModel,
   ReceiptCategory,
   ReceiptRow,
   UploadedPhoto,
   WorkspaceSourceMeta,
 } from "./types";
+import {
+  buildServerPhotoUrl,
+  clearLocalSessionStorage,
+  clearServerSessionState,
+  deleteLocalPhotoBlob,
+  fetchServerSessionState,
+  hydratePhotoFromPersistedMeta,
+  loadLocalSessionSnapshot,
+  photoToPersistedMeta,
+  pushServerSessionState,
+  saveLocalPhotoBlob,
+  saveLocalSessionSnapshot,
+  uploadPhotoPayloadToServer,
+} from "./utils/localSessionStore";
 import {
   applyCodeVerifiedDuplicates,
   computeShoeboxEngine,
@@ -56,6 +71,86 @@ import {
 } from "./utils/workspaceLiveSync";
 
 const MAX_PARALLEL_BATCHES = 3;
+
+function receiptRowToRaw(r: ReceiptRow): RawReceiptFromModel {
+  return {
+    photo_index: r.photo_index,
+    box_2d: r.box_2d,
+    merchant: r.merchant,
+    date: r.date,
+    time: r.time,
+    item_count: r.item_count,
+    printed_total: r.printed_total,
+    handwritten_tip: r.handwritten_tip,
+    final_total: r.final_total,
+    currency: r.currency,
+    tax: r.tax,
+    tax_label: r.tax_label,
+    tax_id_or_vat: r.tax_id_or_vat,
+    is_tax_invoice: r.is_tax_invoice,
+    category: r.category,
+    schedule_c_line: r.schedule_c_line ?? null,
+    card_last4: r.card_last4,
+    confidence: r.confidence,
+    flags: r.flags,
+    parse_method: r.parse_method,
+  };
+}
+
+function rebuildReceiptsByPhotoIdMap(
+  loadedRows: ReceiptRow[],
+  targetMap: Map<string, RawReceiptFromModel[]>
+): void {
+  targetMap.clear();
+  for (const r of loadedRows) {
+    if (!r.source_photo_id) continue;
+    const list = targetMap.get(r.source_photo_id) || [];
+    list.push(receiptRowToRaw(r));
+    targetMap.set(r.source_photo_id, list);
+  }
+}
+
+function mergeVendorRuleMaps(
+  base: VendorCategoryRuleMap,
+  incoming: VendorCategoryRuleMap
+): VendorCategoryRuleMap {
+  const merged: VendorCategoryRuleMap = { ...base };
+  for (const [k, entry] of Object.entries(incoming)) {
+    if (!k || !entry) continue;
+    const prev = merged[k];
+    if (!prev || (entry.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+      merged[k] = entry;
+    }
+  }
+  return merged;
+}
+
+function computeSyncStateDigest(
+  photos: UploadedPhoto[],
+  rows: ReceiptRow[],
+  vendorRules: VendorCategoryRuleMap
+): string {
+  const photoSig = photos
+    .map(
+      (p) =>
+        `${p.id}|${p.globalIndex}|${p.rotation ?? 0}|${p.status}|${p.receiptsCount}|${p.updatedAt ?? 0}`
+    )
+    .join(";");
+  const rowSig = rows
+    .map(
+      (r) =>
+        `${r.id}|${r.row}|${r.photo_index}|${r.updatedAt ?? 0}|${r.excluded}|${r.checked}|${r.category}|${r.schedule_c_line ?? ""}`
+    )
+    .join(";");
+  const ruleSig = Object.keys(vendorRules)
+    .sort()
+    .map((k) => {
+      const v = vendorRules[k];
+      return `${k}|${v?.category ?? ""}|${v?.scheduleCLine ?? ""}|${v?.updatedAt ?? 0}`;
+    })
+    .join(";");
+  return `${photoSig}#${rowSig}#${ruleSig}`;
+}
 
 export interface LearnedVendorNotice {
   vendorKey: string;
@@ -158,6 +253,7 @@ function sanitizeRawReceipt(
     source_photo_id: sourcePhotoId,
     receipt_index_in_photo: receiptIndexInPhoto,
     parse_method: raw.parse_method,
+    updatedAt: Date.now(),
   };
 }
 
@@ -230,12 +326,525 @@ export default function App() {
     vendorRulesRef.current = vendorRules;
   }, [vendorRules]);
 
+  const readingPhaseRef = useRef<ReadingPhase>(readingPhase);
+  useEffect(() => {
+    readingPhaseRef.current = readingPhase;
+  }, [readingPhase]);
+
   const pipelineRunIdRef = useRef<number>(0);
 
   // Store raw receipts by photo.id so adding/removing/re-indexing photos or retrying failed batches merges cleanly
   const receiptsByPhotoIdRef = useRef<Map<string, RawReceiptFromModel[]>>(
     new Map()
   );
+
+  // Local IndexedDB + Shared Server persistence refs
+  const isHydratedRef = useRef<boolean>(false);
+  const lastSyncedDigestRef = useRef<string>("");
+  const serverVersionRef = useRef<number>(0);
+  const syncedBlobIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedPhotoIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedRowIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedRuleKeysRef = useRef<Set<string>>(new Set());
+  const syncTimeoutRef = useRef<number | null>(null);
+  const isSyncingRef = useRef<boolean>(false);
+  const queuedSyncAfterFinishRef = useRef<boolean>(false);
+
+  const persistPhotoBlobNow = useCallback(
+    (photo: UploadedPhoto, forceUpload = false) => {
+      if (!photo.base64Data) return;
+      void saveLocalPhotoBlob(
+        photo.id,
+        photo.mimeType || "image/jpeg",
+        photo.base64Data
+      );
+      if (forceUpload || !syncedBlobIdsRef.current.has(photo.id)) {
+        void uploadPhotoPayloadToServer(photo).then((ok) => {
+          if (ok) {
+            syncedBlobIdsRef.current.add(photo.id);
+          }
+        });
+      }
+    },
+    []
+  );
+
+  const applyMergedSessionToState = useCallback(
+    (
+      remoteState: PersistedSessionState,
+      options?: {
+        isRemoteSource?: boolean;
+        localPhotoLookup?: Map<string, UploadedPhoto>;
+      }
+    ) => {
+      const deletedPhotoSet = new Set<string>([
+        ...(remoteState.deletedPhotoIds || []),
+        ...Array.from(pendingDeletedPhotoIdsRef.current),
+      ]);
+      const deletedRowSet = new Set<string>([
+        ...(remoteState.deletedRowIds || []),
+        ...Array.from(pendingDeletedRowIdsRef.current),
+      ]);
+      const deletedRuleKeys = pendingDeletedRuleKeysRef.current;
+
+      // Merge vendor rules
+      const mergedRules = mergeVendorRuleMaps(
+        remoteState.vendorRules || {},
+        vendorRulesRef.current
+      );
+      for (const rk of deletedRuleKeys) {
+        delete mergedRules[rk];
+      }
+      persistVendorCategoryRules(mergedRules);
+
+      // Merge photos by ID (preserve in-memory blob/base64 unless remote image bytes/rotation actually changed)
+      const currentPhotosById = new Map<string, UploadedPhoto>();
+      for (const p of photosRef.current) {
+        if (!deletedPhotoSet.has(p.id)) {
+          currentPhotosById.set(p.id, p);
+        }
+      }
+
+      const mergedPhotoList: UploadedPhoto[] = [];
+      const seenPhotoIds = new Set<string>();
+
+      for (const remoteMeta of remoteState.photos || []) {
+        if (!remoteMeta?.id || deletedPhotoSet.has(remoteMeta.id)) continue;
+        seenPhotoIds.add(remoteMeta.id);
+        if (options?.isRemoteSource) {
+          syncedBlobIdsRef.current.add(remoteMeta.id);
+        }
+
+        const localExisting = currentPhotosById.get(remoteMeta.id);
+        if (localExisting) {
+          const remoteTs = remoteMeta.updatedAt ?? 0;
+          const localTs = localExisting.updatedAt ?? 0;
+          const remoteNewer = remoteTs > localTs;
+          const remoteVisualChanged =
+            (remoteMeta.rotation ?? 0) !== (localExisting.rotation ?? 0) ||
+            (typeof remoteMeta.width === "number" &&
+              typeof localExisting.width === "number" &&
+              remoteMeta.width !== localExisting.width) ||
+            (typeof remoteMeta.height === "number" &&
+              typeof localExisting.height === "number" &&
+              remoteMeta.height !== localExisting.height) ||
+            (typeof remoteMeta.byteSize === "number" &&
+              typeof localExisting.byteSize === "number" &&
+              remoteMeta.byteSize !== localExisting.byteSize);
+
+          const shouldReplaceMedia =
+            Boolean(options?.isRemoteSource) &&
+            remoteNewer &&
+            remoteVisualChanged;
+
+          const updatedUrl = shouldReplaceMedia
+            ? buildServerPhotoUrl(remoteMeta.id, remoteMeta.updatedAt)
+            : localExisting.objectUrl ||
+              buildServerPhotoUrl(remoteMeta.id, remoteMeta.updatedAt);
+
+          if (
+            shouldReplaceMedia &&
+            localExisting.objectUrl.startsWith("blob:") &&
+            updatedUrl !== localExisting.objectUrl
+          ) {
+            URL.revokeObjectURL(localExisting.objectUrl);
+          }
+
+          mergedPhotoList.push({
+            ...localExisting,
+            globalIndex: remoteMeta.globalIndex,
+            rotation: remoteNewer
+              ? remoteMeta.rotation ?? 0
+              : localExisting.rotation ?? remoteMeta.rotation ?? 0,
+            status:
+              remoteMeta.status === "done" || localExisting.status === "done"
+                ? "done"
+                : localExisting.status === "reading"
+                ? "reading"
+                : remoteMeta.status === "reading"
+                ? "idle"
+                : localExisting.status,
+            receiptsCount: Math.max(
+              localExisting.receiptsCount ?? 0,
+              remoteMeta.receiptsCount ?? 0
+            ),
+            objectUrl: updatedUrl,
+            base64Data: shouldReplaceMedia ? undefined : localExisting.base64Data,
+            updatedAt: Math.max(localTs, remoteTs),
+          });
+        } else {
+          const preloaded = options?.localPhotoLookup?.get(remoteMeta.id);
+          mergedPhotoList.push(
+            preloaded ?? hydratePhotoFromPersistedMeta(remoteMeta)
+          );
+        }
+      }
+
+      // Append any local-only photos that haven't been deleted remotely
+      for (const localPhoto of photosRef.current) {
+        if (!seenPhotoIds.has(localPhoto.id) && !deletedPhotoSet.has(localPhoto.id)) {
+          mergedPhotoList.push(localPhoto);
+        }
+      }
+
+      const indexedPhotos = mergedPhotoList
+        .sort((a, b) => a.globalIndex - b.globalIndex)
+        .map((p, idx) => ({
+          ...p,
+          globalIndex: idx + 1,
+        }));
+
+      const photoIndexById = new Map<string, number>();
+      indexedPhotos.forEach((p) => photoIndexById.set(p.id, p.globalIndex));
+
+      // Merge rows by ID (newest updatedAt wins)
+      const rowMap = new Map<string, ReceiptRow>();
+      for (const r of remoteState.rows || []) {
+        if (!r?.id || deletedRowSet.has(r.id)) continue;
+        if (r.source_photo_id && deletedPhotoSet.has(r.source_photo_id)) continue;
+        rowMap.set(r.id, r);
+      }
+      for (const r of rowsRef.current) {
+        if (!r?.id || deletedRowSet.has(r.id)) continue;
+        if (r.source_photo_id && deletedPhotoSet.has(r.source_photo_id)) continue;
+        const prev = rowMap.get(r.id);
+        if (!prev || (r.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          rowMap.set(r.id, r);
+        }
+      }
+
+      const combinedRows: ReceiptRow[] = Array.from(rowMap.values())
+        .map((r) => ({
+          ...r,
+          photo_index:
+            (r.source_photo_id
+              ? photoIndexById.get(r.source_photo_id)
+              : undefined) ?? r.photo_index,
+        }))
+        .sort((a, b) => {
+          if (a.photo_index !== b.photo_index) {
+            return a.photo_index - b.photo_index;
+          }
+          const idxA = a.receipt_index_in_photo ?? 0;
+          const idxB = b.receipt_index_in_photo ?? 0;
+          if (idxA !== idxB) return idxA - idxB;
+          return a.row - b.row;
+        })
+        .map((r, idx) => ({
+          ...r,
+          row: idx + 1,
+        }));
+
+      const verifiedRows = applyCodeVerifiedDuplicates(combinedRows, []);
+      rebuildReceiptsByPhotoIdMap(verifiedRows, receiptsByPhotoIdRef.current);
+
+      if (options?.isRemoteSource) {
+        lastSyncedDigestRef.current = computeSyncStateDigest(
+          indexedPhotos,
+          verifiedRows,
+          mergedRules
+        );
+      }
+      vendorRulesRef.current = mergedRules;
+      photosRef.current = indexedPhotos;
+      rowsRef.current = verifiedRows;
+      setVendorRules(mergedRules);
+      setPhotos(indexedPhotos);
+      setRows(verifiedRows);
+      setTotalReceiptsFound(verifiedRows.length);
+
+      const recent = verifiedRows
+        .filter((r) => r.merchant)
+        .slice(-6)
+        .map((r) => ({
+          merchant: r.merchant as string,
+          total: r.final_total ?? r.printed_total ?? null,
+          currency: r.currency || "USD",
+        }));
+      setRecentDiscoveries(recent);
+
+      void saveLocalSessionSnapshot({
+        version: remoteState.version,
+        photos: indexedPhotos.map(photoToPersistedMeta),
+        rows: verifiedRows,
+        vendorRules: mergedRules,
+        deletedPhotoIds: Array.from(deletedPhotoSet),
+        deletedRowIds: Array.from(deletedRowSet),
+      });
+    },
+    []
+  );
+
+  const syncWithServerAndSaveLocal = useCallback(async () => {
+    if (!isHydratedRef.current) return;
+    if (isSyncingRef.current) {
+      queuedSyncAfterFinishRef.current = true;
+      return;
+    }
+
+    isSyncingRef.current = true;
+    try {
+      const currentPhotos = photosRef.current;
+      const currentRows = rowsRef.current;
+      const currentRules = vendorRulesRef.current;
+      const syncedDigest = computeSyncStateDigest(
+        currentPhotos,
+        currentRows,
+        currentRules
+      );
+
+      await saveLocalSessionSnapshot({
+        version: serverVersionRef.current,
+        photos: currentPhotos.map(photoToPersistedMeta),
+        rows: currentRows,
+        vendorRules: currentRules,
+        deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
+        deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+      });
+
+      const removePhotoIds = Array.from(pendingDeletedPhotoIdsRef.current);
+      const removeRowIds = Array.from(pendingDeletedRowIdsRef.current);
+      const removeRuleKeys = Array.from(pendingDeletedRuleKeysRef.current);
+
+      // Push fast state metadata & rows in parallel with pending photo binary uploads
+      const photosToUpload = currentPhotos.filter(
+        (p) => p.base64Data && !syncedBlobIdsRef.current.has(p.id)
+      );
+
+      const uploadBlobsTask = (async () => {
+        for (let i = 0; i < photosToUpload.length; i += 4) {
+          const chunk = photosToUpload.slice(i, i + 4);
+          await Promise.all(
+            chunk.map(async (p) => {
+              const ok = await uploadPhotoPayloadToServer(p);
+              if (ok) {
+                syncedBlobIdsRef.current.add(p.id);
+              }
+            })
+          );
+        }
+      })();
+
+      const [serverResult] = await Promise.all([
+        pushServerSessionState({
+          photos: currentPhotos.map(photoToPersistedMeta),
+          rows: currentRows,
+          vendorRules: currentRules,
+          removePhotoIds: removePhotoIds.length > 0 ? removePhotoIds : undefined,
+          removeRowIds: removeRowIds.length > 0 ? removeRowIds : undefined,
+          removeRuleKeys: removeRuleKeys.length > 0 ? removeRuleKeys : undefined,
+        }),
+        uploadBlobsTask,
+      ]);
+
+      if (serverResult) {
+        for (const id of removePhotoIds) {
+          pendingDeletedPhotoIdsRef.current.delete(id);
+        }
+        for (const id of removeRowIds) {
+          pendingDeletedRowIdsRef.current.delete(id);
+        }
+        for (const k of removeRuleKeys) {
+          pendingDeletedRuleKeysRef.current.delete(k);
+        }
+
+        serverVersionRef.current = serverResult.version;
+
+        const nowDigest = computeSyncStateDigest(
+          photosRef.current,
+          rowsRef.current,
+          vendorRulesRef.current
+        );
+        if (nowDigest !== syncedDigest) {
+          queuedSyncAfterFinishRef.current = true;
+        } else {
+          lastSyncedDigestRef.current = syncedDigest;
+        }
+
+        // Only merge if the server actually holds receipts/photos added externally that we don't have locally
+        const localPhotoIds = new Set(photosRef.current.map((p) => p.id));
+        const localRowIds = new Set(rowsRef.current.map((r) => r.id));
+        const serverPhotoIds = new Set(serverResult.photos.map((p) => p.id));
+        const serverRowIds = new Set(serverResult.rows.map((r) => r.id));
+
+        if (
+          photosRef.current.some((p) => !serverPhotoIds.has(p.id)) ||
+          rowsRef.current.some((r) => !serverRowIds.has(r.id))
+        ) {
+          queuedSyncAfterFinishRef.current = true;
+        }
+
+        const hasTrueRemoteAdditions =
+          serverResult.photos.some(
+            (p) =>
+              !localPhotoIds.has(p.id) &&
+              !pendingDeletedPhotoIdsRef.current.has(p.id)
+          ) ||
+          serverResult.rows.some(
+            (r) =>
+              !localRowIds.has(r.id) &&
+              !pendingDeletedRowIdsRef.current.has(r.id) &&
+              (!r.source_photo_id ||
+                !pendingDeletedPhotoIdsRef.current.has(r.source_photo_id))
+          );
+
+        if (hasTrueRemoteAdditions && readingPhaseRef.current === "idle") {
+          applyMergedSessionToState(serverResult, { isRemoteSource: true });
+        } else {
+          await saveLocalSessionSnapshot({
+            version: serverResult.version,
+            photos: photosRef.current.map(photoToPersistedMeta),
+            rows: rowsRef.current,
+            vendorRules: vendorRulesRef.current,
+            deletedPhotoIds: serverResult.deletedPhotoIds,
+            deletedRowIds: serverResult.deletedRowIds,
+          });
+        }
+      }
+    } finally {
+      isSyncingRef.current = false;
+      if (queuedSyncAfterFinishRef.current) {
+        queuedSyncAfterFinishRef.current = false;
+        void syncWithServerAndSaveLocal();
+      }
+    }
+  }, [applyMergedSessionToState]);
+
+  const schedulePersistenceSync = useCallback(
+    (delayMs = 350) => {
+      if (!isHydratedRef.current) return;
+      if (syncTimeoutRef.current !== null) {
+        window.clearTimeout(syncTimeoutRef.current);
+      }
+      syncTimeoutRef.current = window.setTimeout(() => {
+        syncTimeoutRef.current = null;
+        void syncWithServerAndSaveLocal();
+      }, delayMs);
+    },
+    [syncWithServerAndSaveLocal]
+  );
+
+  // Hydrate saved receipts from IndexedDB & shared server store on startup (non-clobbering merge)
+  useEffect(() => {
+    let cancelled = false;
+
+    const hydrate = async () => {
+      try {
+        const localSnap = await loadLocalSessionSnapshot();
+        if (cancelled) return;
+
+        if (
+          localSnap &&
+          (localSnap.photos.length > 0 ||
+            localSnap.rows.length > 0 ||
+            Object.keys(localSnap.vendorRules || {}).length > 0)
+        ) {
+          const localPhotoLookup = new Map<string, UploadedPhoto>();
+          for (const p of localSnap.photos) {
+            localPhotoLookup.set(p.id, p);
+          }
+          applyMergedSessionToState(
+            {
+              version: localSnap.version,
+              updatedAt: localSnap.updatedAt,
+              photos: localSnap.photos.map(photoToPersistedMeta),
+              rows: localSnap.rows,
+              vendorRules: localSnap.vendorRules,
+              deletedPhotoIds: localSnap.deletedPhotoIds,
+              deletedRowIds: localSnap.deletedRowIds,
+            },
+            { isRemoteSource: false, localPhotoLookup }
+          );
+        }
+
+        const serverState = await fetchServerSessionState();
+        if (cancelled) return;
+
+        if (serverState && !serverState.unchanged) {
+          serverVersionRef.current = serverState.version ?? 0;
+
+          const deletedPhotoSet = new Set(serverState.deletedPhotoIds || []);
+          const localHasUnsyncedData =
+            photosRef.current.some(
+              (p) =>
+                !deletedPhotoSet.has(p.id) &&
+                !serverState.photos.some((sp) => sp.id === p.id)
+            ) ||
+            rowsRef.current.some(
+              (r) =>
+                (!r.source_photo_id || !deletedPhotoSet.has(r.source_photo_id)) &&
+                !serverState.rows.some((sr) => sr.id === r.id)
+            ) ||
+            Object.keys(vendorRulesRef.current).some(
+              (k) => !serverState.vendorRules?.[k]
+            );
+
+          applyMergedSessionToState(serverState, { isRemoteSource: true });
+          isHydratedRef.current = true;
+
+          if (localHasUnsyncedData) {
+            void syncWithServerAndSaveLocal();
+          }
+        } else {
+          isHydratedRef.current = true;
+          if (photosRef.current.length > 0 || rowsRef.current.length > 0) {
+            void syncWithServerAndSaveLocal();
+          }
+        }
+      } catch {
+        isHydratedRef.current = true;
+        if (photosRef.current.length > 0 || rowsRef.current.length > 0) {
+          void syncWithServerAndSaveLocal();
+        }
+      }
+    };
+
+    void hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyMergedSessionToState, syncWithServerAndSaveLocal]);
+
+  // Persist changes to IndexedDB + shared server whenever receipts, photos, or vendor rules change
+  useEffect(() => {
+    if (!isHydratedRef.current) return;
+    const digest = computeSyncStateDigest(photos, rows, vendorRules);
+    if (digest === lastSyncedDigestRef.current) return;
+    schedulePersistenceSync(350);
+  }, [photos, rows, vendorRules, schedulePersistenceSync]);
+
+  // Poll shared server store periodically & on window focus so uploads from other browsers/logins appear automatically
+  useEffect(() => {
+    const checkForRemoteUpdates = async () => {
+      if (!isHydratedRef.current) return;
+      if (readingPhaseRef.current !== "idle") return;
+      if (isSyncingRef.current) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+
+      const remote = await fetchServerSessionState(serverVersionRef.current);
+      if (!remote || remote.unchanged) return;
+      if (typeof remote.version === "number" && remote.version > serverVersionRef.current) {
+        serverVersionRef.current = remote.version;
+        applyMergedSessionToState(remote, { isRemoteSource: true });
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      void checkForRemoteUpdates();
+    };
+
+    const intervalId = window.setInterval(() => {
+      void checkForRemoteUpdates();
+    }, 8000);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [applyMergedSessionToState]);
 
   const allowAiFallbackRef = useRef<boolean>(allowAiFallback);
   useEffect(() => {
@@ -505,6 +1114,7 @@ export default function App() {
       if (res.ok) {
         processedPhotos.push(res.photo);
         processedById.set(res.photo.id, res.photo);
+        persistPhotoBlobNow(res.photo);
       } else {
         failedPrepIds.set(res.photo.id, res.message);
         newFailedBatches.push({
@@ -608,7 +1218,13 @@ export default function App() {
                     currentPhoto,
                     firstRot
                   );
-                  bakedPhotosById.set(photo.id, rotatedPhoto);
+                  const stampedRotated: UploadedPhoto = {
+                    ...rotatedPhoto,
+                    updatedAt: Date.now(),
+                  };
+                  syncedBlobIdsRef.current.delete(photo.id);
+                  persistPhotoBlobNow(stampedRotated, true);
+                  bakedPhotosById.set(photo.id, stampedRotated);
                   byPhotoId.set(
                     photo.id,
                     list.map((r) => ({
@@ -739,8 +1355,9 @@ export default function App() {
     if (incoming.length === 0) return;
 
     const startIdx = photosRef.current.length;
+    const nowTs = Date.now();
     const newlyAdded: UploadedPhoto[] = incoming.map((file, idx) => ({
-      id: `${file.name}-${file.size}-${Date.now()}-${idx}-${Math.random()
+      id: `${file.name}-${file.size}-${nowTs}-${idx}-${Math.random()
         .toString(36)
         .slice(2, 7)}`,
       globalIndex: startIdx + idx + 1,
@@ -750,6 +1367,7 @@ export default function App() {
       objectUrl: URL.createObjectURL(file),
       status: "idle",
       receiptsCount: 0,
+      updatedAt: nowTs,
       sourceMeta: {
         sourceType: "manual_upload",
         costCenter: "Unassigned",
@@ -762,6 +1380,15 @@ export default function App() {
     }));
     photosRef.current = combined;
     setPhotos(combined);
+
+    void saveLocalSessionSnapshot({
+      version: serverVersionRef.current,
+      photos: combined.map(photoToPersistedMeta),
+      rows: rowsRef.current,
+      vendorRules: vendorRulesRef.current,
+      deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
+      deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+    });
 
     if (screenRef.current === "results") {
       const pendingPhotos = combined.filter(
@@ -777,6 +1404,7 @@ export default function App() {
 
     // Pre-shrink & strip EXIF concurrently in the background while user is on Landing screen
     void processPhotosConcurrently(newlyAdded, 4, (processed) => {
+      persistPhotoBlobNow(processed);
       setPhotos((prev) => {
         const next = prev.map((p) =>
           p.id === processed.id
@@ -791,6 +1419,7 @@ export default function App() {
                 width: processed.width,
                 height: processed.height,
                 byteSize: processed.byteSize,
+                updatedAt: Date.now(),
               }
             : p
         );
@@ -800,7 +1429,7 @@ export default function App() {
     }).catch(() => {
       // Any individual decode error will be caught and surfaced during batch pipeline
     });
-  }, []);
+  }, [persistPhotoBlobNow]);
 
   const handleIngestWorkspaceFiles = useCallback(
     (items: IngestedWorkspaceFile[]) => {
@@ -808,8 +1437,9 @@ export default function App() {
       if (validItems.length === 0) return;
 
       const startIdx = photosRef.current.length;
+      const nowTs = Date.now();
       const newlyAdded: UploadedPhoto[] = validItems.map((item, idx) => ({
-        id: `ws-${item.file.name}-${item.file.size}-${Date.now()}-${idx}-${Math.random()
+        id: `ws-${item.file.name}-${item.file.size}-${nowTs}-${idx}-${Math.random()
           .toString(36)
           .slice(2, 7)}`,
         globalIndex: startIdx + idx + 1,
@@ -819,6 +1449,7 @@ export default function App() {
         objectUrl: URL.createObjectURL(item.file),
         status: "idle",
         receiptsCount: 0,
+        updatedAt: nowTs,
         sourceMeta: item.sourceMeta,
       }));
 
@@ -829,6 +1460,15 @@ export default function App() {
       photosRef.current = combined;
       setPhotos(combined);
       setPrivacyAccepted(true);
+
+      void saveLocalSessionSnapshot({
+        version: serverVersionRef.current,
+        photos: combined.map(photoToPersistedMeta),
+        rows: rowsRef.current,
+        vendorRules: vendorRulesRef.current,
+        deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
+        deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+      });
 
       if (screenRef.current === "results") {
         const pendingPhotos = combined.filter(
@@ -864,69 +1504,85 @@ export default function App() {
     []
   );
 
-  const handleRemovePhoto = useCallback((id: string) => {
-    receiptsByPhotoIdRef.current.delete(id);
-    let runningTotal = 0;
-    receiptsByPhotoIdRef.current.forEach((list) => {
-      runningTotal += list.length;
-    });
-    setTotalReceiptsFound(runningTotal);
-    if (runningTotal === 0) {
-      setRecentDiscoveries([]);
-    }
-
-    setFailedBatches((prev) =>
-      prev
-        .map((b) => ({
-          ...b,
-          photoIds: b.photoIds.filter((pid) => pid !== id),
-        }))
-        .filter((b) => b.photoIds.length > 0)
-    );
-
-    setPhotos((prev) => {
-      const removedPhoto = prev.find((p) => p.id === id);
-      if (removedPhoto?.objectUrl.startsWith("blob:")) {
-        URL.revokeObjectURL(removedPhoto.objectUrl);
+  const handleRemovePhoto = useCallback(
+    (id: string) => {
+      pendingDeletedPhotoIdsRef.current.add(id);
+      syncedBlobIdsRef.current.delete(id);
+      void deleteLocalPhotoBlob(id);
+      for (const r of rowsRef.current) {
+        if (r.source_photo_id === id) {
+          pendingDeletedRowIdsRef.current.add(r.id);
+        }
       }
-      const next = prev
-        .filter((p) => p.id !== id)
-        .map((p, i) => ({
-          ...p,
-          globalIndex: i + 1,
-        }));
-      photosRef.current = next;
 
-      // Sync rows: remove receipts belonging to the deleted photo and update photo_index + row numbers
-      const newIndexByPhotoId = new Map<string, number>();
-      next.forEach((p) => newIndexByPhotoId.set(p.id, p.globalIndex));
+      receiptsByPhotoIdRef.current.delete(id);
+      let runningTotal = 0;
+      receiptsByPhotoIdRef.current.forEach((list) => {
+        runningTotal += list.length;
+      });
+      setTotalReceiptsFound(runningTotal);
+      if (runningTotal === 0) {
+        setRecentDiscoveries([]);
+      }
 
-      const remainingRows = rowsRef.current
-        .filter((r) => {
-          if (r.source_photo_id) return r.source_photo_id !== id;
-          return removedPhoto ? r.photo_index !== removedPhoto.globalIndex : true;
-        })
-        .map((r, idx) => ({
-          ...r,
-          row: idx + 1,
-          photo_index:
-            (r.source_photo_id
-              ? newIndexByPhotoId.get(r.source_photo_id)
-              : undefined) ?? r.photo_index,
-        }));
+      setFailedBatches((prev) =>
+        prev
+          .map((b) => ({
+            ...b,
+            photoIds: b.photoIds.filter((pid) => pid !== id),
+          }))
+          .filter((b) => b.photoIds.length > 0)
+      );
 
-      const verifiedRemaining = applyCodeVerifiedDuplicates(remainingRows, []);
-      rowsRef.current = verifiedRemaining;
-      setRows(verifiedRemaining);
+      setPhotos((prev) => {
+        const removedPhoto = prev.find((p) => p.id === id);
+        if (removedPhoto?.objectUrl.startsWith("blob:")) {
+          URL.revokeObjectURL(removedPhoto.objectUrl);
+        }
+        const next = prev
+          .filter((p) => p.id !== id)
+          .map((p, i) => ({
+            ...p,
+            globalIndex: i + 1,
+          }));
+        photosRef.current = next;
 
-      return next;
-    });
-  }, []);
+        // Sync rows: remove receipts belonging to the deleted photo and update photo_index + row numbers
+        const newIndexByPhotoId = new Map<string, number>();
+        next.forEach((p) => newIndexByPhotoId.set(p.id, p.globalIndex));
+
+        const remainingRows = rowsRef.current
+          .filter((r) => {
+            if (r.source_photo_id) return r.source_photo_id !== id;
+            return removedPhoto
+              ? r.photo_index !== removedPhoto.globalIndex
+              : true;
+          })
+          .map((r, idx) => ({
+            ...r,
+            row: idx + 1,
+            photo_index:
+              (r.source_photo_id
+                ? newIndexByPhotoId.get(r.source_photo_id)
+                : undefined) ?? r.photo_index,
+          }));
+
+        const verifiedRemaining = applyCodeVerifiedDuplicates(remainingRows, []);
+        rowsRef.current = verifiedRemaining;
+        setRows(verifiedRemaining);
+
+        return next;
+      });
+    },
+    []
+  );
 
   const handleDeleteRow = useCallback(
     (rowId: string) => {
       const target = rowsRef.current.find((r) => r.id === rowId);
       if (!target) return;
+
+      pendingDeletedRowIdsRef.current.add(rowId);
 
       const remainingRaw = rowsRef.current.filter((r) => r.id !== rowId);
       const photoId = target.source_photo_id;
@@ -951,7 +1607,11 @@ export default function App() {
         setPhotos((prev) => {
           const next = prev.map((p) =>
             p.id === photoId
-              ? { ...p, receiptsCount: Math.max(0, p.receiptsCount - 1) }
+              ? {
+                  ...p,
+                  receiptsCount: Math.max(0, p.receiptsCount - 1),
+                  updatedAt: Date.now(),
+                }
               : p
           );
           photosRef.current = next;
@@ -1020,7 +1680,10 @@ export default function App() {
       const prevTarget = prevRows.find((r) => r.row === rowNumber);
       if (!prevTarget) return;
 
-      let updatedTarget = updater(prevTarget);
+      let updatedTarget = {
+        ...updater(prevTarget),
+        updatedAt: Date.now(),
+      };
       const categoryChanged = updatedTarget.category !== prevTarget.category;
       const sectionChanged =
         updatedTarget.schedule_c_line !== prevTarget.schedule_c_line;
@@ -1081,6 +1744,7 @@ export default function App() {
         );
 
         if (saved) {
+          pendingDeletedRuleKeysRef.current.delete(saved.vendorKey);
           vendorRulesRef.current = saved.rules;
           setVendorRules(saved.rules);
 
@@ -1109,6 +1773,7 @@ export default function App() {
                 ...r,
                 category: updatedTarget.category,
                 schedule_c_line: resolvedLine,
+                updatedAt: Date.now(),
               };
             }
             return r;
@@ -1142,6 +1807,7 @@ export default function App() {
             ...updatedTarget,
             category: learned.category,
             schedule_c_line: nextLine,
+            updatedAt: Date.now(),
           };
           finalRows = finalRows.map((r) =>
             r.row === rowNumber ? updatedTarget : r
@@ -1158,6 +1824,7 @@ export default function App() {
               ...updatedTarget,
               category: autoCat,
               schedule_c_line: inferScheduleCLine(updatedTarget.merchant, autoCat),
+              updatedAt: Date.now(),
             };
             finalRows = finalRows.map((r) =>
               r.row === rowNumber ? updatedTarget : r
@@ -1187,6 +1854,7 @@ export default function App() {
       };
       persistVendorCategoryRules(nextRules);
     } else {
+      pendingDeletedRuleKeysRef.current.add(notice.vendorKey);
       nextRules = removeVendorCategoryRule(
         vendorRulesRef.current,
         notice.vendorKey
@@ -1208,6 +1876,7 @@ export default function App() {
           schedule_c_line: hasSec
             ? notice.previousSectionsByRowId[r.id]
             : r.schedule_c_line,
+          updatedAt: Date.now(),
         };
       });
       rowsRef.current = nextRows;
@@ -1217,6 +1886,7 @@ export default function App() {
   }, []);
 
   const handleDeleteVendorRule = useCallback((vendorKey: string) => {
+    pendingDeletedRuleKeysRef.current.add(vendorKey);
     const nextRules = removeVendorCategoryRule(vendorRulesRef.current, vendorKey);
     vendorRulesRef.current = nextRules;
     setVendorRules(nextRules);
@@ -1226,7 +1896,9 @@ export default function App() {
     (rowId: string, newCostCenter: string) => {
       setRows((prevRows) => {
         const next = prevRows.map((r) =>
-          r.id === rowId ? { ...r, cost_center: newCostCenter } : r
+          r.id === rowId
+            ? { ...r, cost_center: newCostCenter, updatedAt: Date.now() }
+            : r
         );
         rowsRef.current = next;
         return next;
@@ -1243,6 +1915,7 @@ export default function App() {
             ? {
                 ...p,
                 rotation: (((p.rotation ?? 0) + deltaDeg) % 360 + 360) % 360,
+                updatedAt: Date.now(),
               }
             : p
         );
@@ -1332,6 +2005,7 @@ export default function App() {
         source_photo_id: photo.id,
         receipt_index_in_photo: 0,
         parse_method: isPdf ? "local_pdf" : "local_ocr",
+        updatedAt: Date.now(),
       };
 
       const nextRows = [...rowsRef.current, draftRow];
@@ -1356,10 +2030,13 @@ export default function App() {
           learned && isValidScheduleCLine(learned.scheduleCLine)
             ? learned.scheduleCLine
             : inferScheduleCLine(r.merchant, resolvedCat);
+        const changed =
+          resolvedCat !== r.category || resolvedLine !== r.schedule_c_line;
         return {
           ...r,
           category: resolvedCat,
           schedule_c_line: resolvedLine,
+          updatedAt: changed ? Date.now() : r.updatedAt,
         };
       });
       rowsRef.current = next;
@@ -1369,12 +2046,25 @@ export default function App() {
 
   const handleNewPile = useCallback(() => {
     pipelineRunIdRef.current++;
+    if (syncTimeoutRef.current !== null) {
+      window.clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
     photosRef.current.forEach((p) => {
       if (p.objectUrl.startsWith("blob:")) {
         URL.revokeObjectURL(p.objectUrl);
       }
     });
     receiptsByPhotoIdRef.current.clear();
+    syncedBlobIdsRef.current.clear();
+    pendingDeletedPhotoIdsRef.current.clear();
+    pendingDeletedRowIdsRef.current.clear();
+    pendingDeletedRuleKeysRef.current.clear();
+    lastSyncedDigestRef.current = computeSyncStateDigest(
+      [],
+      [],
+      vendorRulesRef.current
+    );
     photosRef.current = [];
     rowsRef.current = [];
     setPhotos([]);
@@ -1383,6 +2073,12 @@ export default function App() {
     setRecentDiscoveries([]);
     setFailedBatches([]);
     setReadingPhase("idle");
+    void clearLocalSessionStorage();
+    void clearServerSessionState().then((cleared) => {
+      if (cleared) {
+        serverVersionRef.current = cleared.version;
+      }
+    });
   }, []);
 
   const engineOutput = useMemo(

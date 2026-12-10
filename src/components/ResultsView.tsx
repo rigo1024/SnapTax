@@ -164,6 +164,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const [previewPhotoId, setPreviewPhotoId] = useState<string | null>(null);
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
   const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
+  const [confirmClearPile, setConfirmClearPile] = useState<boolean>(false);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const isReading = readingPhase !== "idle";
@@ -414,7 +415,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     setIsDraggingOver(false);
     if (!onAddFiles) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      onAddFiles(e.dataTransfer.files);
+      onAddFiles(Array.from(e.dataTransfer.files));
     }
   };
 
@@ -442,8 +443,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                onAddFiles(e.target.files);
+                const picked = Array.from(e.target.files);
                 e.target.value = "";
+                onAddFiles(picked);
               }
             }}
           />
@@ -455,8 +457,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             className="hidden"
             onChange={(e) => {
               if (e.target.files && e.target.files.length > 0) {
-                onAddFiles(e.target.files);
+                const picked = Array.from(e.target.files);
                 e.target.value = "";
+                onAddFiles(picked);
               }
             }}
           />
@@ -615,15 +618,41 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           >
             <span>Take Photo (Camera)</span>
           </button>
-          {photos.length > 0 && (
-            <button
-              type="button"
-              onClick={onNewPile}
-              className="w-full text-white/75 hover:text-white text-[13px] text-center block py-1 cursor-pointer"
-            >
-              Clear &amp; Start New Pile
-            </button>
-          )}
+          {photos.length > 0 &&
+            (confirmClearPile ? (
+              <div className="bg-white/15 rounded-[10px] p-2.5 space-y-2 border border-white/25">
+                <p className="m-0 text-[12px] text-white text-center leading-snug">
+                  Clear all saved receipts for everyone?
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmClearPile(false);
+                      onNewPile();
+                    }}
+                    className="flex-1 bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium py-1.5 rounded-[6px] cursor-pointer"
+                  >
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearPile(false)}
+                    className="flex-1 bg-white/20 hover:bg-white/30 text-white text-[12px] font-medium py-1.5 rounded-[6px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmClearPile(true)}
+                className="w-full text-white/75 hover:text-white text-[13px] text-center block py-1 cursor-pointer"
+              >
+                Clear &amp; Start New Pile
+              </button>
+            ))}
         </div>
       </aside>
 

@@ -20,6 +20,15 @@ import {
   SCHEDULE_C_SECTIONS,
   type VendorCategoryRuleMap,
 } from "./src/utils/categorizer.ts";
+import {
+  clearAllStoredState,
+  isValidEntityId,
+  mergeAndSaveState,
+  readStoredPhotoFile,
+  readStoredState,
+  saveStoredPhotoFile,
+  type MergeStateInput,
+} from "./src/server/persistentStore.ts";
 
 function stripHttpOptions(val: any): any {
   if (!val || typeof val !== "object") return val;
@@ -654,6 +663,110 @@ async function startServer() {
       firebaseConfig,
       googleClientId: cleanId,
     });
+  });
+
+  app.get("/api/store/state", (req, res) => {
+    try {
+      const state = readStoredState();
+      const sinceVersionRaw = req.query.sinceVersion;
+      const sinceVersion =
+        typeof sinceVersionRaw === "string" && sinceVersionRaw !== ""
+          ? Number(sinceVersionRaw)
+          : NaN;
+      if (Number.isFinite(sinceVersion) && sinceVersion === state.version) {
+        res.json({
+          unchanged: true,
+          version: state.version,
+          updatedAt: state.updatedAt,
+        });
+        return;
+      }
+      res.json(state);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : "Failed to read store state";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.put("/api/store/state", async (req, res) => {
+    try {
+      const body = (req.body || {}) as MergeStateInput;
+      const updated = await mergeAndSaveState(body);
+      res.json(updated);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : "Failed to save store state";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/store/photos", async (req, res) => {
+    try {
+      const { id, mimeType, base64Data, width, height, byteSize } = (req.body ||
+        {}) as {
+        id?: string;
+        mimeType?: string;
+        base64Data?: string;
+        width?: number;
+        height?: number;
+        byteSize?: number;
+      };
+      if (!isValidEntityId(id) || typeof base64Data !== "string" || !base64Data.trim()) {
+        res.status(400).json({ error: "Valid photo id and base64Data required" });
+        return;
+      }
+      const saved = await saveStoredPhotoFile({
+        id,
+        mimeType: typeof mimeType === "string" ? mimeType : "image/jpeg",
+        base64Data,
+        width: typeof width === "number" ? width : undefined,
+        height: typeof height === "number" ? height : undefined,
+        byteSize: typeof byteSize === "number" ? byteSize : undefined,
+      });
+      if (!saved) {
+        res.status(400).json({ error: "Failed to persist photo payload" });
+        return;
+      }
+      res.json({ ok: true, id });
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : "Failed to save photo";
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get("/api/store/photo-file/:id", (req, res) => {
+    const rawId = req.params.id;
+    let decodedId = rawId;
+    try {
+      decodedId = decodeURIComponent(rawId);
+    } catch {
+      decodedId = rawId;
+    }
+    if (!isValidEntityId(decodedId)) {
+      res.status(400).json({ error: "Invalid photo id" });
+      return;
+    }
+    const stored = readStoredPhotoFile(decodedId);
+    if (!stored) {
+      res.status(404).json({ error: "Photo not found" });
+      return;
+    }
+    res.setHeader("Content-Type", stored.mimeType);
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    res.send(stored.buffer);
+  });
+
+  app.post("/api/store/clear", async (_req, res) => {
+    try {
+      const cleared = await clearAllStoredState();
+      res.json(cleared);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : "Failed to clear stored state";
+      res.status(500).json({ error: message });
+    }
   });
 
   app.get("/api/logs", (_req, res) => {

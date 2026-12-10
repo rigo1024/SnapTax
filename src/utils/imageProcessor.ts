@@ -12,6 +12,22 @@ export function stripFileExtension(filename: string): string {
   return filename.replace(/\.[^/.]+$/, "");
 }
 
+const SUPPORTED_RECEIPT_EXTENSIONS = new Set([
+  "jpg",
+  "jpeg",
+  "jfif",
+  "png",
+  "webp",
+  "heic",
+  "heif",
+  "gif",
+  "bmp",
+  "tif",
+  "tiff",
+  "avif",
+  "pdf",
+]);
+
 export function inferMimeTypeFromFile(file: File): string {
   const rawType = (file.type || "").toLowerCase().trim();
   if (
@@ -26,11 +42,21 @@ export function inferMimeTypeFromFile(file: File): string {
   switch (ext) {
     case "jpg":
     case "jpeg":
+    case "jfif":
       return "image/jpeg";
     case "png":
       return "image/png";
     case "webp":
       return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "bmp":
+      return "image/bmp";
+    case "avif":
+      return "image/avif";
+    case "tif":
+    case "tiff":
+      return "image/tiff";
     case "heic":
       return "image/heic";
     case "heif":
@@ -49,23 +75,12 @@ export function isPdfFile(file: File): boolean {
 }
 
 export function isSupportedImageFile(file: File): boolean {
-  const type = (file.type || "").toLowerCase();
+  const type = (file.type || "").toLowerCase().trim();
   const ext = file.name.split(".").pop()?.toLowerCase() || "";
   return (
-    type === "image/jpeg" ||
-    type === "image/jpg" ||
-    type === "image/png" ||
-    type === "image/webp" ||
-    type === "image/heic" ||
-    type === "image/heif" ||
+    (type.startsWith("image/") && type !== "image/svg+xml") ||
     type === "application/pdf" ||
-    ext === "jpg" ||
-    ext === "jpeg" ||
-    ext === "png" ||
-    ext === "webp" ||
-    ext === "heic" ||
-    ext === "heif" ||
-    ext === "pdf"
+    SUPPORTED_RECEIPT_EXTENSIONS.has(ext)
   );
 }
 
@@ -459,11 +474,26 @@ export async function processPhotoInBrowser(
   }
 
   const task = (async (): Promise<UploadedPhoto> => {
+    if (photo.base64Data && photo.file.size === 0) {
+      return photo;
+    }
+
+    let sourceFile = photo.file;
+    if (sourceFile.size === 0 && photo.objectUrl) {
+      const resp = await fetch(photo.objectUrl);
+      if (resp.ok) {
+        const fetchedBlob = await resp.blob();
+        sourceFile = new File([fetchedBlob], photo.name, {
+          type: fetchedBlob.type || photo.mimeType || "image/jpeg",
+        });
+      }
+    }
+
     // Handle PDF receipts directly for local PDF text / embedded scan extraction
-    if (isPdfFile(photo.file)) {
-      const base64Data = await readBlobAsBase64(photo.file);
+    if (isPdfFile(sourceFile)) {
+      const base64Data = await readBlobAsBase64(sourceFile);
       const byteSize =
-        photo.file.size || Math.ceil((base64Data.length * 3) / 4);
+        sourceFile.size || Math.ceil((base64Data.length * 3) / 4);
       return {
         ...photo,
         base64Data,
@@ -474,7 +504,7 @@ export async function processPhotoInBrowser(
       };
     }
 
-    const decodableBlob = await ensureBrowserDecodableBlob(photo.file);
+    const decodableBlob = await ensureBrowserDecodableBlob(sourceFile);
     const bitmapUrl = URL.createObjectURL(decodableBlob);
 
     try {
@@ -523,7 +553,7 @@ export async function processPhotoInBrowser(
       const byteSize = Math.ceil((base64Data.length * 3) / 4);
 
       // If the original file was HEIC, update objectUrl so the browser can render it in Proof view
-      const ext = photo.file.name.split(".").pop()?.toLowerCase() || "";
+      const ext = sourceFile.name.split(".").pop()?.toLowerCase() || "";
       let displayObjectUrl = photo.objectUrl;
       if (ext === "heic" || ext === "heif") {
         if (photo.objectUrl.startsWith("blob:")) {
@@ -547,16 +577,16 @@ export async function processPhotoInBrowser(
     } catch (err) {
       // Fallback: if browser Image decode failed on a non-empty file within size limits,
       // pass raw bytes with inferred MIME type to Gemini rather than dropping the file.
-      if (photo.file.size > 0 && photo.file.size <= MAX_BATCH_BYTES) {
-        const base64Data = await readBlobAsBase64(photo.file);
-        const inferredMime = inferMimeTypeFromFile(photo.file);
+      if (sourceFile.size > 0 && sourceFile.size <= MAX_BATCH_BYTES) {
+        const base64Data = await readBlobAsBase64(sourceFile);
+        const inferredMime = inferMimeTypeFromFile(sourceFile);
         return {
           ...photo,
           base64Data,
           mimeType: inferredMime,
           width: 1000,
           height: 1300,
-          byteSize: photo.file.size,
+          byteSize: sourceFile.size,
         };
       }
       throw err;

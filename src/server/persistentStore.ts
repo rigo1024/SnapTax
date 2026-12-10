@@ -1,0 +1,379 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import type { PersistedPhotoMeta, PersistedSessionState, ReceiptRow } from "../types.ts";
+import type { VendorCategoryRuleMap } from "../utils/categorizer.ts";
+
+export interface StoredPhotoPayload {
+  id: string;
+  mimeType: string;
+  base64Data: string;
+  width?: number;
+  height?: number;
+  byteSize?: number;
+  updatedAt: number;
+}
+
+export interface MergeStateInput {
+  photos?: PersistedPhotoMeta[];
+  rows?: ReceiptRow[];
+  vendorRules?: VendorCategoryRuleMap;
+  removePhotoIds?: string[];
+  removeRowIds?: string[];
+  removeRuleKeys?: string[];
+}
+
+const MAX_DELETED_HISTORY = 800;
+
+export function getDataDir(): string {
+  const envDir = process.env.SNAPTAX_DATA_DIR?.trim();
+  return envDir ? path.resolve(envDir) : path.resolve(process.cwd(), "data");
+}
+
+function getStateFilePath(): string {
+  return path.join(getDataDir(), "snaptax-state.json");
+}
+
+function getPhotosDir(): string {
+  return path.join(getDataDir(), "photos");
+}
+
+function ensureStorageDirs(): void {
+  const photosDir = getPhotosDir();
+  if (!fs.existsSync(photosDir)) {
+    fs.mkdirSync(photosDir, { recursive: true });
+  }
+}
+
+export function isValidEntityId(id: unknown): id is string {
+  if (typeof id !== "string") return false;
+  const trimmed = id.trim();
+  if (!trimmed || trimmed.length > 300) return false;
+  // Reject control chars and null bytes
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) return false;
+  return true;
+}
+
+function photoStoragePath(photoId: string): string {
+  const hash = crypto
+    .createHash("sha256")
+    .update(photoId)
+    .digest("hex")
+    .slice(0, 32);
+  return path.join(getPhotosDir(), `${hash}.json`);
+}
+
+function emptyState(version = 0): PersistedSessionState {
+  return {
+    version,
+    updatedAt: Date.now(),
+    photos: [],
+    rows: [],
+    vendorRules: {},
+    deletedPhotoIds: [],
+    deletedRowIds: [],
+  };
+}
+
+function atomicWriteJson(targetPath: string, data: unknown): void {
+  ensureStorageDirs();
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data), "utf8");
+  fs.renameSync(tmpPath, targetPath);
+}
+
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+function withStoreLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const next = writeQueue.then(() => fn());
+  writeQueue = next.catch(() => {});
+  return next;
+}
+
+export function readStoredState(): PersistedSessionState {
+  try {
+    const filePath = getStateFilePath();
+    if (!fs.existsSync(filePath)) {
+      return emptyState(0);
+    }
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<PersistedSessionState>;
+    return {
+      version: typeof parsed.version === "number" ? parsed.version : 0,
+      updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : Date.now(),
+      photos: Array.isArray(parsed.photos) ? parsed.photos : [],
+      rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+      vendorRules:
+        parsed.vendorRules && typeof parsed.vendorRules === "object"
+          ? (parsed.vendorRules as VendorCategoryRuleMap)
+          : {},
+      deletedPhotoIds: Array.isArray(parsed.deletedPhotoIds)
+        ? parsed.deletedPhotoIds
+        : [],
+      deletedRowIds: Array.isArray(parsed.deletedRowIds)
+        ? parsed.deletedRowIds
+        : [],
+    };
+  } catch {
+    return emptyState(0);
+  }
+}
+
+export async function mergeAndSaveState(
+  input: MergeStateInput
+): Promise<PersistedSessionState> {
+  return withStoreLock(() => {
+    const existing = readStoredState();
+
+    const deletedPhotoSet = new Set<string>(existing.deletedPhotoIds || []);
+    const deletedRowSet = new Set<string>(existing.deletedRowIds || []);
+
+    if (Array.isArray(input.removePhotoIds)) {
+      for (const id of input.removePhotoIds) {
+        if (isValidEntityId(id)) {
+          deletedPhotoSet.add(id);
+          deleteStoredPhotoFileSync(id);
+        }
+      }
+    }
+
+    if (Array.isArray(input.removeRowIds)) {
+      for (const id of input.removeRowIds) {
+        if (isValidEntityId(id)) {
+          deletedRowSet.add(id);
+        }
+      }
+    }
+
+    // Merge photos by ID
+    const photoMap = new Map<string, PersistedPhotoMeta>();
+    for (const p of existing.photos) {
+      if (isValidEntityId(p?.id) && !deletedPhotoSet.has(p.id)) {
+        photoMap.set(p.id, p);
+      }
+    }
+
+    if (Array.isArray(input.photos)) {
+      for (const incomingPhoto of input.photos) {
+        if (!isValidEntityId(incomingPhoto?.id)) continue;
+        if (deletedPhotoSet.has(incomingPhoto.id)) continue;
+        const prev = photoMap.get(incomingPhoto.id);
+        if (!prev) {
+          photoMap.set(incomingPhoto.id, {
+            ...incomingPhoto,
+            updatedAt: incomingPhoto.updatedAt ?? Date.now(),
+          });
+          continue;
+        }
+        const prevTs = prev.updatedAt ?? 0;
+        const incTs = incomingPhoto.updatedAt ?? 0;
+        const statusUpgrade =
+          prev.status !== "done" && incomingPhoto.status === "done";
+        if (statusUpgrade || incTs >= prevTs) {
+          const mergedUpdatedAt =
+            statusUpgrade && incTs <= prevTs
+              ? Math.max(prevTs, Date.now())
+              : Math.max(prevTs, incTs || Date.now());
+          photoMap.set(incomingPhoto.id, {
+            ...prev,
+            ...incomingPhoto,
+            updatedAt: mergedUpdatedAt,
+          });
+        }
+      }
+    }
+
+    const mergedPhotos: PersistedPhotoMeta[] = Array.from(photoMap.values())
+      .sort((a, b) => (a.globalIndex ?? 999999) - (b.globalIndex ?? 999999))
+      .map((p, idx) => ({
+        ...p,
+        globalIndex: idx + 1,
+      }));
+
+    const photoIndexById = new Map<string, number>();
+    mergedPhotos.forEach((p) => photoIndexById.set(p.id, p.globalIndex));
+
+    // Merge rows by ID
+    const rowMap = new Map<string, ReceiptRow>();
+    for (const r of existing.rows) {
+      if (!isValidEntityId(r?.id)) continue;
+      if (deletedRowSet.has(r.id)) continue;
+      if (r.source_photo_id && deletedPhotoSet.has(r.source_photo_id)) continue;
+      rowMap.set(r.id, r);
+    }
+
+    if (Array.isArray(input.rows)) {
+      for (const incRow of input.rows) {
+        if (!isValidEntityId(incRow?.id)) continue;
+        if (deletedRowSet.has(incRow.id)) continue;
+        if (incRow.source_photo_id && deletedPhotoSet.has(incRow.source_photo_id)) {
+          continue;
+        }
+        const prev = rowMap.get(incRow.id);
+        if (!prev) {
+          rowMap.set(incRow.id, {
+            ...incRow,
+            updatedAt: incRow.updatedAt ?? Date.now(),
+          });
+          continue;
+        }
+        const prevTs = prev.updatedAt ?? 0;
+        const incTs = incRow.updatedAt ?? 0;
+        if (incTs >= prevTs) {
+          rowMap.set(incRow.id, {
+            ...prev,
+            ...incRow,
+            updatedAt: Math.max(prevTs, incTs),
+          });
+        }
+      }
+    }
+
+    const mergedRows: ReceiptRow[] = Array.from(rowMap.values())
+      .map((r) => ({
+        ...r,
+        photo_index:
+          (r.source_photo_id ? photoIndexById.get(r.source_photo_id) : undefined) ??
+          r.photo_index,
+      }))
+      .sort((a, b) => {
+        if (a.photo_index !== b.photo_index) {
+          return a.photo_index - b.photo_index;
+        }
+        const idxA = a.receipt_index_in_photo ?? 0;
+        const idxB = b.receipt_index_in_photo ?? 0;
+        if (idxA !== idxB) return idxA - idxB;
+        return a.row - b.row;
+      })
+      .map((r, idx) => ({
+        ...r,
+        row: idx + 1,
+      }));
+
+    // Merge vendor rules (newest updatedAt wins)
+    const mergedVendorRules: VendorCategoryRuleMap = {
+      ...(existing.vendorRules || {}),
+    };
+    if (input.vendorRules && typeof input.vendorRules === "object") {
+      for (const [key, entry] of Object.entries(input.vendorRules)) {
+        if (!key || !entry || typeof entry !== "object") continue;
+        const prevRule = mergedVendorRules[key];
+        if (!prevRule || (entry.updatedAt ?? 0) >= (prevRule.updatedAt ?? 0)) {
+          mergedVendorRules[key] = entry;
+        }
+      }
+    }
+    if (Array.isArray(input.removeRuleKeys)) {
+      for (const key of input.removeRuleKeys) {
+        delete mergedVendorRules[key];
+      }
+    }
+
+    const nextState: PersistedSessionState = {
+      version: existing.version + 1,
+      updatedAt: Date.now(),
+      photos: mergedPhotos,
+      rows: mergedRows,
+      vendorRules: mergedVendorRules,
+      deletedPhotoIds: Array.from(deletedPhotoSet).slice(-MAX_DELETED_HISTORY),
+      deletedRowIds: Array.from(deletedRowSet).slice(-MAX_DELETED_HISTORY),
+    };
+
+    atomicWriteJson(getStateFilePath(), nextState);
+    return nextState;
+  });
+}
+
+export async function saveStoredPhotoFile(params: {
+  id: string;
+  mimeType: string;
+  base64Data: string;
+  width?: number;
+  height?: number;
+  byteSize?: number;
+}): Promise<boolean> {
+  if (!isValidEntityId(params.id)) return false;
+  const cleanBase64 = (params.base64Data || "").trim();
+  if (!cleanBase64) return false;
+
+  const target = photoStoragePath(params.id);
+  const payload: StoredPhotoPayload = {
+    id: params.id,
+    mimeType: params.mimeType || "image/jpeg",
+    base64Data: cleanBase64,
+    width: params.width,
+    height: params.height,
+    byteSize: params.byteSize,
+    updatedAt: Date.now(),
+  };
+
+  atomicWriteJson(target, payload);
+  return true;
+}
+
+export function readStoredPhotoFile(photoId: string): {
+  mimeType: string;
+  buffer: Buffer;
+} | null {
+  if (!isValidEntityId(photoId)) return null;
+  try {
+    const filePath = photoStoragePath(photoId);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<StoredPhotoPayload>;
+    if (!parsed.base64Data) return null;
+    return {
+      mimeType: parsed.mimeType || "image/jpeg",
+      buffer: Buffer.from(parsed.base64Data, "base64"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function hasStoredPhotoFile(photoId: string): boolean {
+  if (!isValidEntityId(photoId)) return false;
+  return fs.existsSync(photoStoragePath(photoId));
+}
+
+function deleteStoredPhotoFileSync(photoId: string): void {
+  try {
+    const target = photoStoragePath(photoId);
+    if (fs.existsSync(target)) {
+      fs.unlinkSync(target);
+    }
+  } catch {
+    // ignore unlink failure
+  }
+}
+
+export async function clearAllStoredState(): Promise<PersistedSessionState> {
+  return withStoreLock(() => {
+    const existing = readStoredState();
+    const cleared: PersistedSessionState = {
+      version: existing.version + 1,
+      updatedAt: Date.now(),
+      photos: [],
+      rows: [],
+      vendorRules: existing.vendorRules || {},
+      deletedPhotoIds: existing.photos.map((p) => p.id).slice(-MAX_DELETED_HISTORY),
+      deletedRowIds: existing.rows.map((r) => r.id).slice(-MAX_DELETED_HISTORY),
+    };
+    atomicWriteJson(getStateFilePath(), cleared);
+
+    try {
+      const photosDir = getPhotosDir();
+      if (fs.existsSync(photosDir)) {
+        for (const fname of fs.readdirSync(photosDir)) {
+          if (fname.endsWith(".json")) {
+            fs.unlinkSync(path.join(photosDir, fname));
+          }
+        }
+      }
+    } catch {
+      // ignore cleanup error
+    }
+
+    return cleared;
+  });
+}
