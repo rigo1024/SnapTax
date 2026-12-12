@@ -430,42 +430,14 @@ export function computeShoeboxEngine(
   merchantTiles: MerchantTileData[];
   reconciliation: ReconciliationResult;
 } {
-  // Determine main currency: the currency with the highest total spend (or highest receipt count if 0 spend)
-  const currencySpend = new Map<string, number>();
-  const currencyCount = new Map<string, number>();
-
-  for (const r of rows) {
-    if (r.excluded) continue;
-    const code = (r.currency || "USD").toUpperCase().trim() || "USD";
-    const rawTotal =
-      r.printed_total !== null && r.handwritten_tip !== null && r.handwritten_tip > 0
-        ? r.printed_total + r.handwritten_tip
-        : r.final_total ?? r.printed_total ?? 0;
-    currencySpend.set(code, (currencySpend.get(code) || 0) + Math.max(0, rawTotal));
-    currencyCount.set(code, (currencyCount.get(code) || 0) + 1);
-  }
-
-  let mainCurrency =
-    (rows.find((r) => r.currency && r.currency.trim())?.currency || "USD")
-      .toUpperCase()
-      .trim() || "USD";
-  let maxCount = -1;
-  let maxSpend = -1;
-  // Choose currency with most receipts / spend in normalized terms
-  for (const [code, count] of currencyCount.entries()) {
-    const spend = currencySpend.get(code) || 0;
-    if (count > maxCount || (count === maxCount && spend > maxSpend)) {
-      maxCount = count;
-      maxSpend = spend;
-      mainCurrency = code;
-    }
-  }
+  // All receipts in SnapTax are USD
+  const mainCurrency = "USD";
 
   const CONFIDENCE_THRESHOLD = 0.85;
 
   const computedRows: ComputedRow[] = rows.map((row) => {
-    const effectiveCurrency = (row.currency || mainCurrency).toUpperCase().trim() || mainCurrency;
-    const isForeign = effectiveCurrency !== mainCurrency;
+    const effectiveCurrency = "USD";
+    const isForeign = false;
 
     const conf = row.confidence || {
       merchant: 1,
@@ -479,7 +451,11 @@ export function computeShoeboxEngine(
     const codeFlags: ReceiptFlag[] = [];
     const modelFlags: ReceiptFlag[] = (row.flags || [])
       .filter((f) => {
+        if (f.type === "foreign_currency") return false;
         const note = (f.note || "").toLowerCase();
+        if (note.includes("currency") || note.startsWith("kept in ")) {
+          return false;
+        }
         // Ignore model flags complaining about optional fields simply not being printed
         if (
           (f.type === "unreadable_field" || f.type === "low_confidence") &&
@@ -647,19 +623,7 @@ export function computeShoeboxEngine(
       });
     }
 
-    if (!row.currency || !row.currency.trim()) {
-      codeFlags.push({
-        type: "unreadable_field",
-        note: "check: currency unreadable",
-        source: "code",
-      });
-    } else if (conf.currency < CONFIDENCE_THRESHOLD) {
-      codeFlags.push({
-        type: "low_confidence",
-        note: `check: currency (${Math.round(conf.currency * 100)}%)`,
-        source: "code",
-      });
-    }
+    // Currency is always USD; never flag currency unreadable or low confidence.
 
     if (row.tax === null && row.tax_label !== null && row.tax_label.trim() !== "") {
       if (!modelFlags.some((f) => f.note.toLowerCase().includes("tax"))) {
@@ -861,6 +825,7 @@ export function computeShoeboxEngine(
 
     return {
       ...row,
+      currency: "USD",
       category: safeCategory,
       code_calculated_total: codeCalculatedTotal,
       tip_mismatch: tipMismatch,

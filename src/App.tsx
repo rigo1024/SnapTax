@@ -226,7 +226,7 @@ function sanitizeRawReceipt(
       typeof raw.final_total === "number" && !Number.isNaN(raw.final_total)
         ? raw.final_total
         : null,
-    currency: raw.currency ? raw.currency.toUpperCase().trim() : null,
+    currency: "USD",
     tax:
       typeof raw.tax === "number" && !Number.isNaN(raw.tax) ? raw.tax : null,
     tax_label: raw.tax_label ?? null,
@@ -241,10 +241,12 @@ function sanitizeRawReceipt(
       date: raw.confidence?.date ?? 0.9,
       printed_total: raw.confidence?.printed_total ?? 0.9,
       handwritten_tip: raw.confidence?.handwritten_tip ?? 0.9,
-      currency: raw.confidence?.currency ?? 0.95,
+      currency: 1,
       tax: raw.confidence?.tax ?? 0.9,
     },
-    flags: Array.isArray(raw.flags) ? raw.flags : [],
+    flags: Array.isArray(raw.flags)
+      ? raw.flags.filter((f) => f && f.type !== "foreign_currency")
+      : [],
     duplicate_of: null,
     duplicate_reason: null,
     excluded: false,
@@ -525,6 +527,21 @@ export default function App() {
       const combinedRows: ReceiptRow[] = Array.from(rowMap.values())
         .map((r) => ({
           ...r,
+          currency: "USD",
+          confidence: {
+            ...(r.confidence || {
+              merchant: 0.9,
+              date: 0.9,
+              printed_total: 0.9,
+              handwritten_tip: 0.9,
+              currency: 1,
+              tax: 0.9,
+            }),
+            currency: 1,
+          },
+          flags: Array.isArray(r.flags)
+            ? r.flags.filter((f) => f && f.type !== "foreign_currency")
+            : [],
           photo_index:
             (r.source_photo_id
               ? photoIndexById.get(r.source_photo_id)

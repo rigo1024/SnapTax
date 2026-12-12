@@ -355,7 +355,7 @@ What to look for and catch that a basic scanner misses:
 - Several receipts per photo: Box each physical receipt separately using box_2d = [ymin, xmin, ymax, xmax] normalised 0–1000 relative to the photo, even when receipts overlap or are tilted.
 - Which number is the total: Find the true total charged, NOT the subtotal, NOT "cash tendered", and NOT "change". When there is no handwritten tip, set both printed_total and final_total to the same true total charged.
 - Handwritten tips on card slips that change the printed total: Return printed_total, handwritten_tip, and final_total separately. If there is a handwritten tip that changes the total, add a flag with type "tip_changes_total". If there is no handwritten tip on the receipt, simply return null for handwritten_tip with NO flag.
-- Foreign currency: Read the ISO 3-letter currency code (e.g., USD, GBP, EUR, NZD, AUD, JPY, CAD) from currency symbols, words, tax labels, or shop address. Never convert currencies.
+- Currency: Every receipt is in US Dollars (USD). ALWAYS set currency to "USD" with confidence 1.0, and NEVER emit a "foreign_currency" flag.
 - Tax lines (VAT, GST, consumption tax): Read the tax amount and tax_label (e.g. "VAT 20%", "GST 15%"). If a tax line is visibly printed on the receipt but blurred/unreadable, return null for tax, lower tax confidence, and add a flag with type "unreadable_field" and note "tax unreadable". If the receipt simply has no tax line, return null for tax and tax_label with NO flag.
 - B2B Tax & Invoice compliance fields:
   - tax_id_or_vat: Extract the merchant's VAT, GST, EIN, or ABN tax registration ID if printed on the receipt (e.g. "GB 123 4567 89", "GST 12-345-678"), or null if not printed.
@@ -436,7 +436,7 @@ const READ_RESPONSE_SCHEMA = {
           currency: {
             type: Type.STRING,
             nullable: true,
-            description: "3-letter currency code read from symbols, words, or address (e.g. USD, GBP, JPY, NZD, EUR).",
+            description: "Always return 'USD' (all receipts are in US Dollars).",
           },
           tax: {
             type: Type.NUMBER,
@@ -1072,8 +1072,23 @@ async function startServer() {
           const rawRot = Number(r.rotation_needed_deg);
           const detectedRotation =
             rawRot === 90 || rawRot === 180 || rawRot === 270 ? rawRot : 0;
+          const rawFlags = Array.isArray(r.flags)
+            ? (r.flags as Array<{ type?: string; note?: string }>).filter(
+                (f) => f && f.type !== "foreign_currency"
+              )
+            : [];
+          const rawConfidence =
+            r.confidence && typeof r.confidence === "object"
+              ? (r.confidence as Record<string, number>)
+              : {};
           return {
             ...r,
+            currency: "USD",
+            confidence: {
+              ...rawConfidence,
+              currency: 1,
+            },
+            flags: rawFlags,
             category: resolvedCategory,
             schedule_c_line: resolvedSection,
             parse_method: "ai_fallback",

@@ -302,15 +302,8 @@ const NOISE_HEADER_PATTERNS = [
   /^save\s*money\.?\s*live\s*better/i,
 ];
 
-function detectCurrency(text: string): string {
-  if (/\bEUR\b|€/.test(text)) return "EUR";
-  if (/\bGBP\b|£/.test(text)) return "GBP";
-  if (/\bCAD\b|C\$/.test(text)) return "CAD";
-  if (/\bMXN\b/.test(text)) return "MXN";
-  if (/\bAUD\b|A\$/.test(text)) return "AUD";
-  if (/\bNZD\b|NZ\$/.test(text)) return "NZD";
-  if (/\bJPY\b|¥/.test(text)) return "JPY";
-  if (/\$|\bUSD\b|\bTX\b|\bTEXAS\b|\bUSA\b/i.test(text)) return "USD";
+function detectCurrency(_text: string): string {
+  // All uploaded receipts are USD; ignore noisy OCR symbols like ¥ or £.
   return "USD";
 }
 
@@ -1231,7 +1224,7 @@ function fuseTwoPassAttempts(
     printed_total: printedTotal,
     handwritten_tip: tip,
     final_total: finalTotal,
-    currency: r1.currency || r2.currency || "USD",
+    currency: "USD",
     tax,
     tax_label: taxLabel,
     tax_id_or_vat: r1.tax_id_or_vat ?? r2.tax_id_or_vat,
@@ -1247,7 +1240,7 @@ function fuseTwoPassAttempts(
       date: dateConf,
       printed_total: totalConf,
       handwritten_tip: r1.confidence.handwritten_tip,
-      currency: Math.max(r1.confidence.currency, r2.confidence.currency),
+      currency: 1,
       tax: tax !== null ? 0.92 : 0.95,
     },
     flags,

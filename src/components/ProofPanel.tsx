@@ -1002,23 +1002,12 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             />
           </label>
 
-          <label className="col-span-2 md:col-span-2 flex flex-col gap-0.5">
+          <div className="col-span-2 md:col-span-2 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Curr</span>
-            <input
-              type="text"
-              value={row.currency ?? ""}
-              maxLength={4}
-              onChange={(e) =>
-                onUpdateRow(row.row, (prev) => ({
-                  ...prev,
-                  currency: e.target.value.toUpperCase() || null,
-                  confidence: { ...prev.confidence, currency: 1 },
-                  flags: clearResolvedModelFlags(prev.flags, "currency"),
-                }))
-              }
-              className="bg-white/75 focus:bg-white text-[#006EFF] px-2 py-1 text-[16px] uppercase tabular-nums outline-none border border-transparent focus:border-[#006EFF]"
-            />
-          </label>
+            <div className="bg-white/60 text-[#006EFF] px-2 py-1 text-[16px] font-medium uppercase tabular-nums border border-transparent select-none">
+              USD
+            </div>
+          </div>
         </div>
 
         {/* Three-line sum (printed total, handwritten tip, final total) + metadata */}
