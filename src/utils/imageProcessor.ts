@@ -455,7 +455,8 @@ async function generateOcrEnhancedBase64(
  * For PDF receipts (application/pdf), preserves native PDF bytes.
  */
 export async function processPhotoInBrowser(
-  photo: UploadedPhoto
+  photo: UploadedPhoto,
+  options?: { skipOcrEnhancement?: boolean }
 ): Promise<UploadedPhoto> {
   if (photo.base64Data && photo.width && photo.height) {
     return photo;
@@ -486,7 +487,14 @@ export async function processPhotoInBrowser(
         sourceFile = new File([fetchedBlob], photo.name, {
           type: fetchedBlob.type || photo.mimeType || "image/jpeg",
         });
+      } else {
+        throw new Error(
+          `Receipt image for ${photo.displayName} is unavailable on server — re-upload to re-parse`
+        );
       }
+    }
+    if (sourceFile.size === 0) {
+      throw new Error(`No image data found for ${photo.displayName}`);
     }
 
     // Handle PDF receipts directly for local PDF text / embedded scan extraction
@@ -548,7 +556,13 @@ export async function processPhotoInBrowser(
       // Export clean display/AI copy and shadow-removed OCR copy (+90° CW uncropped copy) in parallel
       const [{ dataUrl, base64Data }, ocrResult] = await Promise.all([
         canvasToBase64Jpeg(canvas, JPEG_QUALITY),
-        generateOcrEnhancedBase64(img, origW, origH),
+        options?.skipOcrEnhancement
+          ? Promise.resolve({
+              ocrBase64Data: undefined,
+              ocrRotated90Base64Data: undefined,
+              likelySideways: origW > origH * 1.25,
+            })
+          : generateOcrEnhancedBase64(img, origW, origH),
       ]);
       const byteSize = Math.ceil((base64Data.length * 3) / 4);
 
@@ -638,14 +652,14 @@ export async function processPhotosConcurrently(
  * Groups processed photos into batches of up to 10 photos and < 18MB payload size (B2).
  * Balances across 3 parallel workers so a 24-photo pile runs in 3 concurrent batches of 8.
  */
-export function buildPhotoBatches(photos: UploadedPhoto[]): UploadedPhoto[][] {
+export function buildPhotoBatches(
+  photos: UploadedPhoto[],
+  maxPhotosPerBatch = 3
+): UploadedPhoto[][] {
   const batches: UploadedPhoto[][] = [];
   let currentBatch: UploadedPhoto[] = [];
   let currentBytes = 0;
-  const maxBatchPhotos = Math.min(
-    10,
-    Math.max(1, Math.ceil(photos.length / 3))
-  );
+  const maxBatchPhotos = Math.max(1, Math.min(maxPhotosPerBatch, 8));
 
   for (const photo of photos) {
     const photoPayloadBytes =

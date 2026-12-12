@@ -22,6 +22,9 @@ interface SaaSOverviewProps {
   onPreviewPhoto?: (photoId: string) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
   onDeletePhoto?: (photoId: string) => void;
+  unparsedCount?: number;
+  isReading?: boolean;
+  onParseUnparsed?: (forceAi: boolean) => void;
 }
 
 const PhotoThumb: React.FC<{ photo: UploadedPhoto }> = ({ photo }) => {
@@ -75,6 +78,9 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   onPreviewPhoto,
   onRotatePhoto,
   onDeletePhoto,
+  unparsedCount = 0,
+  isReading = false,
+  onParseUnparsed,
 }) => {
   const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
   const activeRows = useMemo(
@@ -219,6 +225,39 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
           </span>
         </div>
       </div>
+
+      {/* Unparsed Receipts Quick-Action Banner */}
+      {unparsedCount > 0 && !isReading && onParseUnparsed && (
+        <div className="bg-amber-50 border border-amber-200 rounded-[14px] px-5 py-4 flex flex-wrap items-center justify-between gap-4 shadow-xs">
+          <div>
+            <div className="text-[15px] font-medium text-amber-950">
+              {unparsedCount}{" "}
+              {unparsedCount === 1
+                ? "uploaded receipt hasn't been parsed yet"
+                : "uploaded receipts haven't been parsed yet"}
+            </div>
+            <p className="m-0 text-[13px] text-amber-800 mt-0.5">
+              Start parsing in fast streaming batches — every batch saves automatically as it completes.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => onParseUnparsed(true)}
+              className="bg-[#006EFF] hover:bg-[#0052cc] text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+            >
+              Parse All with AI ({unparsedCount})
+            </button>
+            <button
+              type="button"
+              onClick={() => onParseUnparsed(false)}
+              className="bg-white hover:bg-amber-100/70 text-amber-950 border border-amber-300 px-3.5 py-2 rounded-[8px] text-[13px] font-medium cursor-pointer transition whitespace-nowrap"
+            >
+              Parse Locally (0 AI)
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Grid: Imported Receipts Gallery (Left) & Category Breakdown (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

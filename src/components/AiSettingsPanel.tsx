@@ -299,8 +299,8 @@ export const AiSettingsPanel: React.FC<AiSettingsPanelProps> = ({
             }
             className="w-full bg-white border border-indigo-200 rounded-[10px] px-3.5 py-2.5 text-[14px] font-medium text-slate-900 outline-none focus:ring-2 focus:ring-violet-500/40"
           >
-            <option value="gemini-3.1-flash-lite">
-              gemini-3.1-flash-lite — Ultra-fast &amp; lowest token cost (Free Tier, failover to gemini-4-hydrogen)
+            <option value="gemini-3.5-flash-lite">
+              gemini-3.5-flash-lite — Ultra-fast &amp; lowest token cost (Free Tier, failover to gemini-4-hydrogen)
             </option>
             <option value="gemini-4-hydrogen">
               gemini-4-hydrogen — Higher vision accuracy for messy/handwritten receipts (Free Tier, failover to flash-lite)

@@ -1,4 +1,4 @@
-export type FreeGeminiModel = "gemini-3.1-flash-lite" | "gemini-4-hydrogen";
+export type FreeGeminiModel = "gemini-3.5-flash-lite" | "gemini-4-hydrogen";
 
 export interface TokenUsageDelta {
   promptTokens: number;
@@ -130,13 +130,13 @@ export function resetTokenMeter(): TokenMeterState {
 export function getPreferredGeminiModel(): FreeGeminiModel {
   try {
     const saved = window.localStorage.getItem(MODEL_STORAGE_KEY);
-    if (saved === "gemini-3.1-flash-lite" || saved === "gemini-4-hydrogen") {
+    if (saved === "gemini-3.5-flash-lite" || saved === "gemini-4-hydrogen") {
       return saved;
     }
   } catch {
     // ignore
   }
-  return "gemini-3.1-flash-lite";
+  return "gemini-3.5-flash-lite";
 }
 
 export function savePreferredGeminiModel(model: FreeGeminiModel): void {

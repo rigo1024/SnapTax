@@ -36,6 +36,12 @@ interface ResultsViewProps {
   merchantTiles: MerchantTileData[];
   reconciliation: ReconciliationResult;
   readingPhase?: ReadingPhase;
+  parseProgress?: { completed: number; total: number; mode: "ai" | "local" } | null;
+  parseFallbackNotice?: string | null;
+  onDismissParseFallbackNotice?: () => void;
+  onReparsePhotos?: (photoIds: string[], options?: { forceAi?: boolean }) => void;
+  onStopParsing?: () => void;
+  onDeletePhotosBatch?: (photoIds: string[]) => void;
   failedBatches?: FailedBatchInfo[];
   allowAiFallback?: boolean;
   preferredModel?: FreeGeminiModel;
@@ -119,9 +125,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   computedRows,
   reconciliation,
   readingPhase = "idle",
+  parseProgress = null,
+  parseFallbackNotice = null,
+  onDismissParseFallbackNotice,
+  onReparsePhotos,
+  onStopParsing,
+  onDeletePhotosBatch,
   failedBatches = [],
   allowAiFallback = true,
-  preferredModel = "gemini-3.1-flash-lite",
+  preferredModel = "gemini-3.5-flash-lite",
   tokenMeter,
   onChangePreferredModel,
   onRecordTokenUsage,
@@ -165,6 +177,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const [confirmDeleteRowId, setConfirmDeleteRowId] = useState<string | null>(null);
   const [confirmDeletePhotoId, setConfirmDeletePhotoId] = useState<string | null>(null);
   const [confirmClearPile, setConfirmClearPile] = useState<boolean>(false);
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [confirmDeleteSelected, setConfirmDeleteSelected] = useState<boolean>(false);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const isReading = readingPhase !== "idle";
@@ -321,6 +337,66 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     () => allGalleryItems.filter((item) => item.needsCheck).length,
     [allGalleryItems]
   );
+
+  const activeSelectedIds = useMemo(() => {
+    if (selectedPhotoIds.size === 0) return [] as string[];
+    const existing = new Set(photos.map((p) => p.id));
+    return Array.from(selectedPhotoIds).filter((id) => existing.has(id));
+  }, [selectedPhotoIds, photos]);
+
+  const visiblePhotoIds = useMemo(
+    () => filteredGalleryItems.map((item) => item.photo.id),
+    [filteredGalleryItems]
+  );
+
+  const allVisibleSelected = useMemo(
+    () =>
+      visiblePhotoIds.length > 0 &&
+      visiblePhotoIds.every((id) => selectedPhotoIds.has(id)),
+    [visiblePhotoIds, selectedPhotoIds]
+  );
+
+  const toggleSelectPhoto = (photoId: string) => {
+    setConfirmDeleteSelected(false);
+    setSelectedPhotoIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(photoId)) {
+        next.delete(photoId);
+      } else {
+        next.add(photoId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllVisible = () => {
+    setConfirmDeleteSelected(false);
+    if (allVisibleSelected) {
+      setSelectedPhotoIds((prev) => {
+        const next = new Set(prev);
+        for (const id of visiblePhotoIds) next.delete(id);
+        return next;
+      });
+    } else {
+      setSelectedPhotoIds((prev) => {
+        const next = new Set(prev);
+        for (const id of visiblePhotoIds) next.add(id);
+        return next;
+      });
+    }
+  };
+
+  const handleSelectUnparsed = () => {
+    setConfirmDeleteSelected(false);
+    setSelectedPhotoIds(
+      new Set(unparsedOrParsingPhotos.map((item) => item.photo.id))
+    );
+  };
+
+  const handleClearSelection = () => {
+    setConfirmDeleteSelected(false);
+    setSelectedPhotoIds(new Set());
+  };
 
   const filteredTableRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -707,19 +783,74 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
         {/* Live Reading Progress Banner */}
         {isReading && (
-          <div className="bg-[#E5F0FF] border-b border-[#006EFF]/20 px-6 py-3 flex items-center justify-between gap-4 text-[#006EFF] shrink-0">
-            <div className="flex items-center gap-3 text-[14px] font-medium">
-              <span className="inline-block w-3 h-3 rounded-full bg-[#006EFF] animate-pulse" />
-              <span>
-                {readingPhase === "reading_photos"
-                  ? `Parsing ${completedPhotosCount} of ${photos.length} files locally first (PDF & OCR)${
-                      allowAiFallback ? " — Gemini Free Tier only if needed" : ""
-                    }…`
-                  : readingPhase === "checking_duplicates"
-                  ? "Checking duplicates in code (0 AI tokens)…"
-                  : "Calculating totals & sorting by tax year…"}
-              </span>
+          <div className="bg-[#E5F0FF] border-b border-[#006EFF]/20 px-6 py-3 flex flex-col gap-2 text-[#006EFF] shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 text-[14px] font-medium">
+                <span className="inline-block w-3 h-3 rounded-full bg-[#006EFF] animate-pulse shrink-0" />
+                <span>
+                  {readingPhase === "reading_photos"
+                    ? parseProgress
+                      ? `Parsing ${parseProgress.completed} of ${parseProgress.total} ${
+                          parseProgress.total === 1 ? "receipt" : "receipts"
+                        } (${
+                          parseProgress.mode === "ai"
+                            ? "Gemini AI"
+                            : allowAiFallback
+                            ? "Local OCR + AI fallback"
+                            : "Local OCR only"
+                        }) — results save live as each batch finishes…`
+                      : `Parsing ${completedPhotosCount} of ${photos.length} files…`
+                    : readingPhase === "checking_duplicates"
+                    ? "Checking duplicates in code (0 AI tokens)…"
+                    : "Calculating totals & sorting by tax year…"}
+                </span>
+              </div>
+              {onStopParsing && (
+                <button
+                  type="button"
+                  onClick={onStopParsing}
+                  className="bg-white hover:bg-red-50 text-red-600 border border-red-200 px-3 py-1 rounded-[7px] text-[12.5px] font-medium cursor-pointer shrink-0 transition"
+                >
+                  Stop Parsing
+                </button>
+              )}
             </div>
+            {parseProgress && parseProgress.total > 0 && (
+              <div className="w-full h-1.5 bg-white/80 rounded-full overflow-hidden border border-[#006EFF]/15">
+                <div
+                  className="h-full bg-[#006EFF] rounded-full transition-all duration-300"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(
+                        4,
+                        Math.round(
+                          (parseProgress.completed / parseProgress.total) * 100
+                        )
+                      )
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Gemini Fallback Notice Banner */}
+        {parseFallbackNotice && (
+          <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-amber-900 text-[13px] shrink-0">
+            <div>
+              <strong>AI Fallback Notice:</strong> {parseFallbackNotice}
+            </div>
+            {onDismissParseFallbackNotice && (
+              <button
+                type="button"
+                onClick={onDismissParseFallbackNotice}
+                className="text-amber-800 hover:text-amber-950 font-medium text-[12.5px] cursor-pointer shrink-0"
+              >
+                Dismiss
+              </button>
+            )}
           </div>
         )}
 
@@ -823,6 +954,18 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onPreviewPhoto={(photoId) => setPreviewPhotoId(photoId)}
               onRotatePhoto={onRotatePhoto}
               onDeletePhoto={onDeletePhoto}
+              unparsedCount={unparsedOrParsingPhotos.length}
+              isReading={isReading}
+              onParseUnparsed={
+                onReparsePhotos
+                  ? (forceAi) => {
+                      const ids = unparsedOrParsingPhotos.map((i) => i.photo.id);
+                      if (ids.length > 0) {
+                        onReparsePhotos(ids, { forceAi });
+                      }
+                    }
+                  : undefined
+              }
             />
           )}
 
@@ -964,6 +1107,162 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 </div>
               </div>
 
+              {/* Bulk Selection & Re-parse Action Bar */}
+              {photos.length > 0 && (
+                <div className="px-6 py-3 bg-white border-b border-[#006EFF]/15 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-[8px] bg-[#F2F7FF] border border-[#006EFF]/25 text-[#006EFF] text-[12.5px] font-medium cursor-pointer select-none hover:bg-[#E5F0FF] transition">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={handleToggleSelectAllVisible}
+                        className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer"
+                      />
+                      <span>
+                        {allVisibleSelected
+                          ? `Deselect All (${visiblePhotoIds.length})`
+                          : `Select All (${visiblePhotoIds.length})`}
+                      </span>
+                    </label>
+
+                    {unparsedOrParsingPhotos.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleSelectUnparsed}
+                        className="px-3 py-1.5 rounded-[8px] bg-white hover:bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/25 text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                      >
+                        Select Unparsed ({unparsedOrParsingPhotos.length})
+                      </button>
+                    )}
+
+                    {activeSelectedIds.length > 0 && (
+                      <div className="inline-flex items-center gap-2 pl-1">
+                        <span className="text-[12.5px] font-semibold text-[#006EFF] bg-[#E5F0FF] px-2.5 py-1 rounded-[7px]">
+                          {activeSelectedIds.length} selected
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleClearSelection}
+                          className="text-[12.5px] text-[#006EFF]/70 hover:text-[#006EFF] underline cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {activeSelectedIds.length > 0 ? (
+                      <>
+                        {onReparsePhotos && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={isReading}
+                              onClick={() =>
+                                onReparsePhotos(activeSelectedIds, { forceAi: true })
+                              }
+                              className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                            >
+                              {isReading
+                                ? "Parsing…"
+                                : `Re-parse Selected with AI (${activeSelectedIds.length})`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isReading}
+                              onClick={() =>
+                                onReparsePhotos(activeSelectedIds, { forceAi: false })
+                              }
+                              className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                            >
+                              Re-parse Locally ({activeSelectedIds.length})
+                            </button>
+                          </>
+                        )}
+                        {onDeletePhotosBatch &&
+                          (confirmDeleteSelected ? (
+                            <span className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeletePhotosBatch(activeSelectedIds);
+                                  handleClearSelection();
+                                }}
+                                className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer whitespace-nowrap"
+                              >
+                                Confirm Delete ({activeSelectedIds.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSelected(false)}
+                                className="text-[12.5px] text-[#006EFF]/75 hover:text-[#006EFF] px-2 py-1.5 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteSelected(true)}
+                              className="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                            >
+                              Delete Selected ({activeSelectedIds.length})
+                            </button>
+                          ))}
+                      </>
+                    ) : unparsedOrParsingPhotos.length > 0 && onReparsePhotos ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isReading}
+                          onClick={() =>
+                            onReparsePhotos(
+                              unparsedOrParsingPhotos.map((item) => item.photo.id),
+                              { forceAi: true }
+                            )
+                          }
+                          className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                        >
+                          {isReading
+                            ? "Parsing…"
+                            : `Parse Unparsed with AI (${unparsedOrParsingPhotos.length})`}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isReading}
+                          onClick={() =>
+                            onReparsePhotos(
+                              unparsedOrParsingPhotos.map((item) => item.photo.id),
+                              { forceAi: false }
+                            )
+                          }
+                          className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                        >
+                          Parse Unparsed Locally ({unparsedOrParsingPhotos.length})
+                        </button>
+                      </>
+                    ) : onReparsePhotos ? (
+                      <button
+                        type="button"
+                        disabled={isReading}
+                        onClick={() =>
+                          onReparsePhotos(
+                            photos.map((p) => p.id),
+                            { forceAi: true }
+                          )
+                        }
+                        className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                      >
+                        {isReading
+                          ? "Parsing…"
+                          : `Re-parse All with AI (${photos.length})`}
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              )}
+
               {photos.length === 0 && filteredRows.length === 0 ? (
                 <div className="p-12 text-center text-[#006EFF]/70 space-y-3">
                   <p className="m-0 text-[15px]">
@@ -1016,12 +1315,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                           photo.mimeType === "application/pdf" ||
                           photo.name.toLowerCase().endsWith(".pdf");
                         const firstMethod = primaryRow?.parse_method;
+                        const isSelected = selectedPhotoIds.has(photo.id);
 
                         return (
                           <div
                             key={photo.id}
                             onClick={() => handleInspectPhoto(photo)}
-                            className="group bg-[#F2F7FF]/70 rounded-[12px] border border-[#006EFF]/20 hover:border-[#006EFF] overflow-hidden cursor-pointer transition shadow-xs flex flex-col"
+                            className={`group bg-[#F2F7FF]/70 rounded-[12px] border overflow-hidden cursor-pointer transition shadow-xs flex flex-col ${
+                              isSelected
+                                ? "border-[#006EFF] ring-2 ring-[#006EFF]"
+                                : "border-[#006EFF]/20 hover:border-[#006EFF]"
+                            }`}
                           >
                             {/* Thumbnail Preview Area */}
                             <div className="w-full h-44 bg-black/5 relative overflow-hidden flex items-center justify-center">
@@ -1038,9 +1342,29 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 <GalleryImageThumb photo={photo} />
                               )}
 
-                              <span className="absolute top-2 left-2 bg-[#006EFF] text-white text-[11px] px-2 py-0.5 rounded font-mono">
-                                #{photo.globalIndex}
-                              </span>
+                              <div
+                                className="absolute top-2 left-2 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <label
+                                  title={
+                                    isSelected
+                                      ? "Deselect receipt"
+                                      : "Select receipt for batch action"
+                                  }
+                                  className="inline-flex items-center justify-center w-6 h-6 rounded bg-white/95 hover:bg-white border border-[#006EFF]/35 shadow-sm cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectPhoto(photo.id)}
+                                    className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer"
+                                  />
+                                </label>
+                                <span className="bg-[#006EFF] text-white text-[11px] px-2 py-0.5 rounded font-mono shadow-xs">
+                                  #{photo.globalIndex}
+                                </span>
+                              </div>
 
                               {isParsing ? (
                                 <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-amber-500 text-white">
@@ -1169,13 +1493,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 )}
 
                                 <div className="flex items-center justify-between gap-2">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleInspectPhoto(photo)}
-                                    className="shoebox-link text-[12.5px] text-[#006EFF] font-medium cursor-pointer"
-                                  >
-                                    Inspect / Edit
-                                  </button>
+                                  <div className="flex items-center gap-2.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInspectPhoto(photo)}
+                                      className="shoebox-link text-[12.5px] text-[#006EFF] font-medium cursor-pointer"
+                                    >
+                                      Inspect / Edit
+                                    </button>
+                                    {onReparsePhotos && (
+                                      <button
+                                        type="button"
+                                        disabled={isReading}
+                                        onClick={() =>
+                                          onReparsePhotos([photo.id], { forceAi: true })
+                                        }
+                                        className="text-[11.5px] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 text-[#006EFF] border border-[#006EFF]/25 px-2 py-0.5 rounded font-medium cursor-pointer transition"
+                                      >
+                                        {isUnparsed ? "Parse AI" : "Re-parse"}
+                                      </button>
+                                    )}
+                                  </div>
 
                                   {onDeletePhoto &&
                                     (confirmDeletePhotoId === photo.id ? (
@@ -1221,6 +1559,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   <table className="w-full text-left border-collapse text-[13.5px]">
                     <thead>
                       <tr className="bg-[#F2F7FF] text-[#006EFF] border-b border-[#006EFF]/15">
+                        <th className="py-3 pl-4 pr-2 w-10">
+                          <input
+                            type="checkbox"
+                            aria-label="Select all visible receipts"
+                            checked={allVisibleSelected}
+                            onChange={handleToggleSelectAllVisible}
+                            className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer align-middle"
+                          />
+                        </th>
                         <th className="py-3 px-4 font-medium">#</th>
                         <th className="py-3 px-4 font-medium">Date</th>
                         <th className="py-3 px-4 font-medium">Merchant / File</th>
@@ -1238,14 +1585,31 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             ? p.id === row.source_photo_id
                             : p.globalIndex === row.photo_index
                         );
+                        const isSelected = matchedPhoto
+                          ? selectedPhotoIds.has(matchedPhoto.id)
+                          : false;
                         return (
                           <tr
                             key={row.id}
                             onClick={() => setSelectedRowNumber(row.row)}
                             className={`hover:bg-[#F2F7FF]/60 transition cursor-pointer ${
                               row.excluded ? "opacity-50 line-through" : ""
-                            }`}
+                            } ${isSelected ? "bg-[#E5F0FF]/55" : ""}`}
                           >
+                            <td
+                              className="py-3 pl-4 pr-2"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {matchedPhoto && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select receipt #${row.row}`}
+                                  checked={isSelected}
+                                  onChange={() => toggleSelectPhoto(matchedPhoto.id)}
+                                  className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer align-middle"
+                                />
+                              )}
+                            </td>
                             <td className="py-3 px-4 font-mono text-[#006EFF]/80">
                               {row.row}
                             </td>
@@ -1331,6 +1695,18 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-3">
+                                {matchedPhoto && onReparsePhotos && (
+                                  <button
+                                    type="button"
+                                    disabled={isReading}
+                                    onClick={() =>
+                                      onReparsePhotos([matchedPhoto.id], { forceAi: true })
+                                    }
+                                    className="text-[12px] text-[#006EFF] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 px-2 py-1 rounded border border-[#006EFF]/25 cursor-pointer"
+                                  >
+                                    Re-parse
+                                  </button>
+                                )}
                                 {matchedPhoto && (
                                   <button
                                     type="button"
@@ -1400,78 +1776,107 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               `#${photo.globalIndex}`.includes(q)
                             );
                           })
-                          .map(({ photo, isParsing, isError }) => (
-                            <tr
-                              key={photo.id}
-                              onClick={() => handleInspectPhoto(photo)}
-                              className="bg-[#F2F7FF]/35 hover:bg-[#F2F7FF]/70 transition cursor-pointer"
-                            >
-                              <td className="py-3 px-4 font-mono text-[#006EFF]/70">
-                                #{photo.globalIndex}
-                              </td>
-                              <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]/60">
-                                —
-                              </td>
-                              <td className="py-3 px-4 font-medium text-[#006EFF]">
-                                <div>{photo.displayName}</div>
-                                <span className="text-[11.5px] text-[#006EFF]/65 font-normal">
-                                  {isParsing
-                                    ? "Parsing in progress — click to preview or edit"
-                                    : isError
-                                    ? photo.errorText || "Parse error — click to inspect"
-                                    : "Unparsed — click to preview or enter manually"}
-                                </span>
-                              </td>
-                              <td className="py-3 px-4 text-[#006EFF]/60">—</td>
-                              <td className="py-3 px-4 text-[#006EFF]/60">—</td>
-                              <td className="py-3 px-4">
-                                <span
-                                  className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
-                                    isParsing
-                                      ? "bg-amber-100 text-amber-800"
-                                      : isError
-                                      ? "bg-red-100 text-red-800"
-                                      : "bg-slate-100 text-slate-700"
-                                  }`}
-                                >
-                                  {isParsing ? "Parsing…" : isError ? "Error" : "Unparsed"}
-                                </span>
-                              </td>
-                              <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]/60">
-                                —
-                              </td>
-                              <td
-                                className="py-3 px-4 text-right whitespace-nowrap"
-                                onClick={(e) => e.stopPropagation()}
+                          .map(({ photo, isParsing, isError }) => {
+                            const isSelected = selectedPhotoIds.has(photo.id);
+                            return (
+                              <tr
+                                key={photo.id}
+                                onClick={() => handleInspectPhoto(photo)}
+                                className={`hover:bg-[#F2F7FF]/70 transition cursor-pointer ${
+                                  isSelected ? "bg-[#E5F0FF]/65" : "bg-[#F2F7FF]/35"
+                                }`}
                               >
-                                <div className="inline-flex items-center justify-end gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => setPreviewPhotoId(photo.id)}
-                                    className="text-[12.5px] text-[#006EFF] bg-[#F2F7FF] hover:bg-[#E5F0FF] px-2 py-1 rounded border border-[#006EFF]/25 cursor-pointer"
+                                <td
+                                  className="py-3 pl-4 pr-2"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`Select file #${photo.globalIndex}`}
+                                    checked={isSelected}
+                                    onChange={() => toggleSelectPhoto(photo.id)}
+                                    className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer align-middle"
+                                  />
+                                </td>
+                                <td className="py-3 px-4 font-mono text-[#006EFF]/70">
+                                  #{photo.globalIndex}
+                                </td>
+                                <td className="py-3 px-4 whitespace-nowrap text-[#006EFF]/60">
+                                  —
+                                </td>
+                                <td className="py-3 px-4 font-medium text-[#006EFF]">
+                                  <div>{photo.displayName}</div>
+                                  <span className="text-[11.5px] text-[#006EFF]/65 font-normal">
+                                    {isParsing
+                                      ? "Parsing in progress — click to preview or edit"
+                                      : isError
+                                      ? photo.errorText || "Parse error — click to inspect"
+                                      : "Unparsed — click Parse AI or click to preview"}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-[#006EFF]/60">—</td>
+                                <td className="py-3 px-4 text-[#006EFF]/60">—</td>
+                                <td className="py-3 px-4">
+                                  <span
+                                    className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
+                                      isParsing
+                                        ? "bg-amber-100 text-amber-800"
+                                        : isError
+                                        ? "bg-red-100 text-red-800"
+                                        : "bg-slate-100 text-slate-700"
+                                    }`}
                                   >
-                                    ⤢ Zoom
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleInspectPhoto(photo)}
-                                    className="shoebox-link text-[13px] text-[#006EFF] font-medium cursor-pointer"
-                                  >
-                                    Inspect / Edit
-                                  </button>
-                                  {onDeletePhoto && (
+                                    {isParsing ? "Parsing…" : isError ? "Error" : "Unparsed"}
+                                  </span>
+                                </td>
+                                <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]/60">
+                                  —
+                                </td>
+                                <td
+                                  className="py-3 px-4 text-right whitespace-nowrap"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <div className="inline-flex items-center justify-end gap-3">
+                                    {onReparsePhotos && (
+                                      <button
+                                        type="button"
+                                        disabled={isReading}
+                                        onClick={() =>
+                                          onReparsePhotos([photo.id], { forceAi: true })
+                                        }
+                                        className="text-[12px] bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 text-white px-2.5 py-1 rounded font-medium cursor-pointer"
+                                      >
+                                        Parse AI
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
-                                      onClick={() => onDeletePhoto(photo.id)}
-                                      className="text-[13px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
+                                      onClick={() => setPreviewPhotoId(photo.id)}
+                                      className="text-[12.5px] text-[#006EFF] bg-[#F2F7FF] hover:bg-[#E5F0FF] px-2 py-1 rounded border border-[#006EFF]/25 cursor-pointer"
                                     >
-                                      Delete
+                                      ⤢ Zoom
                                     </button>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          ))}
+                                    <button
+                                      type="button"
+                                      onClick={() => handleInspectPhoto(photo)}
+                                      className="shoebox-link text-[13px] text-[#006EFF] font-medium cursor-pointer"
+                                    >
+                                      Inspect / Edit
+                                    </button>
+                                    {onDeletePhoto && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onDeletePhoto(photo.id)}
+                                        className="text-[13px] text-red-600 hover:text-red-700 font-medium cursor-pointer"
+                                      >
+                                        Delete
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
                     </tbody>
                   </table>
                 </div>

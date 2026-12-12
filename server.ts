@@ -63,8 +63,8 @@ function stripHttpOptions(val: any): any {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Free-tier Gemini models (used ONLY as fallback when local non-AI parsing cannot read a receipt)
-export const MODEL_ID = "gemini-3.1-flash-lite";
+// Free-tier Gemini models (used for AI parsing or fallback when local non-AI parsing cannot read a receipt)
+export const MODEL_ID = "gemini-3.5-flash-lite";
 const FALLBACK_MODELS = ["gemini-4-hydrogen"];
 let activeModelId: string = MODEL_ID;
 // model -> expiry timestamp (ms). Entries expire so one bad response cannot
@@ -193,7 +193,7 @@ function getGenAIClient(): GoogleGenAI {
 }
 
 const ALLOWED_FREE_MODELS = new Set([
-  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
   "gemini-4-hydrogen",
 ]);
 
@@ -292,7 +292,7 @@ async function generateWithModelFallback(
   for (const candidateModel of pool) {
     try {
       const modelThinkingLevel =
-        candidateModel === "gemini-3.1-flash-lite"
+        candidateModel === "gemini-3.5-flash-lite"
           ? ThinkingLevel.MINIMAL
           : ThinkingLevel.LOW;
       const mergedConfig = {
@@ -815,6 +815,7 @@ async function startServer() {
       const {
         photos,
         allowAiFallback = false,
+        forceAi = false,
         preferredModel,
         vendorRules = {},
       } = req.body as {
@@ -829,6 +830,7 @@ async function startServer() {
           fileName?: string;
         }>;
         allowAiFallback?: boolean;
+        forceAi?: boolean;
         preferredModel?: string;
         vendorRules?: VendorCategoryRuleMap;
       };
@@ -843,33 +845,25 @@ async function startServer() {
         photos.reduce((acc, p) => acc + (p.base64Data?.length || 0) * 0.75, 0) /
           1024
       );
-      logEvent("START /api/read-receipts (local-first)", {
-        allowAiFallback,
-        photoIndices: indices,
-        totalKB,
-      });
-
-      // Stage 1: Parse every receipt locally first (multi-page PDF, scanned PDF JPEGs, 2-pass adaptive OCR) — 0 AI tokens!
-      const localResults = await Promise.all(
-        photos.map(async (photo) => ({
-          photo,
-          attempt: await tryParsePhotoLocally(photo, vendorRules),
-        }))
+      logEvent(
+        forceAi
+          ? "START /api/read-receipts (direct AI)"
+          : "START /api/read-receipts (local-first)",
+        {
+          allowAiFallback,
+          forceAi,
+          photoIndices: indices,
+          totalKB,
+        }
       );
 
-      const solvedLocally: unknown[] = [];
-      const needsAi: typeof localResults = [];
-
-      for (const item of localResults) {
-        if (item.attempt.confident && item.attempt.receipts.length > 0) {
-          solvedLocally.push(...item.attempt.receipts);
-        } else {
-          needsAi.push(item);
-        }
-      }
-
-      const buildLocalDraftsForPending = (): LocalParsedReceipt[] =>
-        needsAi.flatMap(({ photo, attempt }): LocalParsedReceipt[] => {
+      const buildFallbackDrafts = (
+        items: Array<{
+          photo: (typeof photos)[number];
+          attempt: Awaited<ReturnType<typeof tryParsePhotoLocally>>;
+        }>
+      ): LocalParsedReceipt[] =>
+        items.flatMap(({ photo, attempt }): LocalParsedReceipt[] => {
           if (attempt.receipts.length > 0) {
             return attempt.receipts;
           }
@@ -915,56 +909,88 @@ async function startServer() {
           ];
         });
 
-      logEvent("LOCAL PARSE SUMMARY", {
-        totalFiles: photos.length,
-        solvedLocallyReceipts: solvedLocally.length,
-        needsAiFallbackFiles: needsAi.length,
-        reasons: needsAi.map((x) => ({
-          idx: x.photo.globalIndex,
-          reason: x.attempt.reason,
-        })),
-      });
+      const solvedLocally: unknown[] = [];
+      let needsAi: Array<{
+        photo: (typeof photos)[number];
+        attempt: Awaited<ReturnType<typeof tryParsePhotoLocally>> | null;
+      }> = [];
 
-      // If all receipts were parsed locally, return immediately with ZERO Gemini calls!
-      if (needsAi.length === 0) {
-        res.json({
-          receipts: solvedLocally,
-          stats: {
-            localCount: solvedLocally.length,
-            aiCount: 0,
-            modelUsed: null,
-          },
-          usage: {
-            promptTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-            requestsMade: 0,
-          },
+      if (forceAi) {
+        // Direct AI re-parse skips slow local OCR first and sends straight to Gemini
+        needsAi = photos.map((photo) => ({ photo, attempt: null }));
+      } else {
+        // Stage 1: Parse every receipt locally first (multi-page PDF, scanned PDF JPEGs, 2-pass adaptive OCR) — 0 AI tokens!
+        const localResults = await Promise.all(
+          photos.map(async (photo) => ({
+            photo,
+            attempt: await tryParsePhotoLocally(photo, vendorRules),
+          }))
+        );
+
+        for (const item of localResults) {
+          if (item.attempt.confident && item.attempt.receipts.length > 0) {
+            solvedLocally.push(...item.attempt.receipts);
+          } else {
+            needsAi.push(item);
+          }
+        }
+
+        logEvent("LOCAL PARSE SUMMARY", {
+          totalFiles: photos.length,
+          solvedLocallyReceipts: solvedLocally.length,
+          needsAiFallbackFiles: needsAi.length,
+          reasons: needsAi.map((x) => ({
+            idx: x.photo.globalIndex,
+            reason: x.attempt?.reason,
+          })),
         });
-        return;
+
+        // If all receipts were parsed locally, return immediately with ZERO Gemini calls!
+        if (needsAi.length === 0) {
+          res.json({
+            receipts: solvedLocally,
+            stats: {
+              localCount: solvedLocally.length,
+              aiCount: 0,
+              modelUsed: null,
+            },
+            usage: {
+              promptTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              requestsMade: 0,
+            },
+          });
+          return;
+        }
+
+        // If user chose Local-Only mode (no AI), return best-effort local drafts immediately
+        if (!allowAiFallback) {
+          const localDrafts = buildFallbackDrafts(
+            needsAi as Array<{
+              photo: (typeof photos)[number];
+              attempt: Awaited<ReturnType<typeof tryParsePhotoLocally>>;
+            }>
+          );
+          res.json({
+            receipts: [...solvedLocally, ...localDrafts],
+            stats: {
+              localCount: solvedLocally.length + localDrafts.length,
+              aiCount: 0,
+              modelUsed: null,
+            },
+            usage: {
+              promptTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              requestsMade: 0,
+            },
+          });
+          return;
+        }
       }
 
-      // If user chose Local-Only mode (no AI), return best-effort local drafts immediately
-      if (!allowAiFallback) {
-        const localDrafts = buildLocalDraftsForPending();
-        res.json({
-          receipts: [...solvedLocally, ...localDrafts],
-          stats: {
-            localCount: solvedLocally.length + localDrafts.length,
-            aiCount: 0,
-            modelUsed: null,
-          },
-          usage: {
-            promptTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-            requestsMade: 0,
-          },
-        });
-        return;
-      }
-
-      // Stage 2: Only send photos that local parsing couldn't read cleanly to Gemini Free Tier
+      // Stage 2: Send target photos to Gemini
       const aiPhotos = needsAi.map((x) => x.photo);
       const parts: Array<
         { text: string } | { inlineData: { mimeType: string; data: string } }
@@ -1076,11 +1102,18 @@ async function startServer() {
         });
       } catch (aiErr: unknown) {
         const info = classifyGeminiError(aiErr);
-        // Never fail the user's receipt upload if Gemini credits are depleted (402) or rate-limited (429):
-        // seamlessly return our best-effort local parsed receipts so the workflow stays uninterrupted!
+        // Never fail the user's receipt upload if Gemini credits are depleted (402), rate-limited (429), or missing key (401):
+        // automatically run local OCR/PDF extraction on any unparsed items so real values are extracted seamlessly!
         if (info.isBillingDepleted || info.httpStatus === 429 || info.httpStatus === 401) {
-          const localDrafts = buildLocalDraftsForPending();
-          logEvent("FALLBACK TO LOCAL DRAFTS /api/read-receipts", {
+          const resolvedLocalItems = await Promise.all(
+            needsAi.map(async (item) => ({
+              photo: item.photo,
+              attempt:
+                item.attempt ?? (await tryParsePhotoLocally(item.photo, vendorRules)),
+            }))
+          );
+          const localDrafts = buildFallbackDrafts(resolvedLocalItems);
+          logEvent("FALLBACK TO LOCAL OCR /api/read-receipts", {
             httpStatus: info.httpStatus,
             returnedLocalReceipts: solvedLocally.length + localDrafts.length,
           });

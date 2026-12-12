@@ -277,6 +277,14 @@ export default function App() {
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
   const [privacyAccepted, setPrivacyAccepted] = useState<boolean>(true);
   const [readingPhase, setReadingPhase] = useState<ReadingPhase>("idle");
+  const [parseProgress, setParseProgress] = useState<{
+    completed: number;
+    total: number;
+    mode: "ai" | "local";
+  } | null>(null);
+  const [parseFallbackNotice, setParseFallbackNotice] = useState<string | null>(
+    null
+  );
   const [totalReceiptsFound, setTotalReceiptsFound] = useState<number>(0);
   const [recentDiscoveries, setRecentDiscoveries] = useState<
     Array<{ merchant: string; total: number | null; currency: string }>
@@ -881,13 +889,16 @@ export default function App() {
     setTokenMeter(resetTokenMeter());
   }, []);
 
-  // Sends a single batch to /api/read-receipts (local PDF/OCR first, optional Gemini free-tier fallback)
+  // Sends a single batch to /api/read-receipts (local PDF/OCR first, optional Gemini fallback, or direct AI mode)
   const requestReadBatchWithRetry = async (
     batch: UploadedPhoto[],
-    totalPhotosCount: number
-  ): Promise<RawReceiptFromModel[]> => {
+    totalPhotosCount: number,
+    options?: { forceAi?: boolean }
+  ): Promise<{ receipts: RawReceiptFromModel[]; fallbackNotice?: string }> => {
+    const forceAi = Boolean(options?.forceAi);
     const payload = {
-      allowAiFallback: allowAiFallbackRef.current,
+      allowAiFallback: forceAi ? true : allowAiFallbackRef.current,
+      forceAi,
       preferredModel: preferredModelRef.current,
       vendorRules: vendorRulesRef.current,
       photos: batch.map((p) => ({
@@ -895,14 +906,17 @@ export default function App() {
         totalPhotos: totalPhotosCount,
         mimeType: p.mimeType || "image/jpeg",
         base64Data: p.base64Data || "",
-        ocrBase64Data: p.ocrBase64Data,
-        ocrRotated90Base64Data: p.ocrRotated90Base64Data,
+        ocrBase64Data: forceAi ? undefined : p.ocrBase64Data,
+        ocrRotated90Base64Data: forceAi ? undefined : p.ocrRotated90Base64Data,
         likelySideways: p.likelySideways,
         fileName: p.name,
       })),
     };
 
-    const attemptCall = async (): Promise<RawReceiptFromModel[]> => {
+    const attemptCall = async (): Promise<{
+      receipts: RawReceiptFromModel[];
+      fallbackNotice?: string;
+    }> => {
       const res = await fetch("/api/read-receipts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -920,7 +934,13 @@ export default function App() {
       if (data.usage && (data.usage.requestsMade > 0 || data.usage.totalTokens > 0)) {
         handleRecordTokenUsage(data.usage, data.stats?.modelUsed ?? null);
       }
-      return Array.isArray(data.receipts) ? data.receipts : [];
+      return {
+        receipts: Array.isArray(data.receipts) ? data.receipts : [],
+        fallbackNotice:
+          typeof data.stats?.fallbackNotice === "string"
+            ? data.stats.fallbackNotice
+            : undefined,
+      };
     };
 
     try {
@@ -940,108 +960,123 @@ export default function App() {
     }
   };
 
+  const commitReceiptsToRowsState = useCallback(
+    (
+      replacedPhotoIds?: Set<string>,
+      activePhotosSnapshot?: UploadedPhoto[]
+    ): ReceiptRow[] => {
+      const latestPhotos =
+        photosRef.current.length > 0
+          ? photosRef.current
+          : activePhotosSnapshot ?? [];
+      const orderedPhotos = [...latestPhotos].sort(
+        (a, b) => a.globalIndex - b.globalIndex
+      );
+
+      // Map existing rows by (source_photo_id, receipt_index_in_photo) so user edits survive adding new files,
+      // while freshly re-parsed photos cleanly replace their previous rows.
+      const existingRowsByPhotoKey = new Map<string, ReceiptRow>();
+      for (const r of rowsRef.current) {
+        if (
+          r.source_photo_id &&
+          typeof r.receipt_index_in_photo === "number" &&
+          !replacedPhotoIds?.has(r.source_photo_id)
+        ) {
+          existingRowsByPhotoKey.set(
+            `${r.source_photo_id}__${r.receipt_index_in_photo}`,
+            r
+          );
+        }
+      }
+
+      const orderedRaw: Array<{
+        raw: RawReceiptFromModel;
+        photo: UploadedPhoto;
+        receiptIndexInPhoto: number;
+      }> = [];
+
+      for (const photo of orderedPhotos) {
+        const list = receiptsByPhotoIdRef.current.get(photo.id) || [];
+        if (list.length > 0) {
+          for (let rIdx = 0; rIdx < list.length; rIdx++) {
+            orderedRaw.push({
+              raw: { ...list[rIdx], photo_index: photo.globalIndex },
+              photo,
+              receiptIndexInPhoto: rIdx,
+            });
+          }
+        }
+      }
+
+      const parsedRows: ReceiptRow[] = orderedRaw.map((entry, idx) => {
+        const rowNumber = idx + 1;
+        const existing = existingRowsByPhotoKey.get(
+          `${entry.photo.id}__${entry.receiptIndexInPhoto}`
+        );
+        if (existing) {
+          return {
+            ...existing,
+            row: rowNumber,
+            photo_index: entry.photo.globalIndex,
+            source_meta: existing.source_meta ?? entry.photo.sourceMeta,
+          };
+        }
+        return sanitizeRawReceipt(
+          entry.raw,
+          rowNumber,
+          entry.photo.globalIndex,
+          entry.photo.sourceMeta,
+          entry.photo.id,
+          entry.receiptIndexInPhoto,
+          vendorRulesRef.current
+        );
+      });
+
+      const parsedPhotoIds = new Set(orderedRaw.map((e) => e.photo.id));
+      const draftRowsToKeep = rowsRef.current
+        .filter(
+          (r) => r.source_photo_id && !parsedPhotoIds.has(r.source_photo_id)
+        )
+        .map((r, extraIdx) => ({
+          ...r,
+          row: parsedRows.length + extraIdx + 1,
+        }));
+      const initialRows: ReceiptRow[] = [...parsedRows, ...draftRowsToKeep];
+
+      const verifiedRows = applyCodeVerifiedDuplicates(initialRows, []);
+      rowsRef.current = verifiedRows;
+      setRows(verifiedRows);
+      setTotalReceiptsFound(verifiedRows.length);
+
+      const recent = verifiedRows
+        .filter((r) => r.merchant)
+        .slice(-6)
+        .map((r) => ({
+          merchant: r.merchant as string,
+          total: r.final_total ?? r.printed_total ?? null,
+          currency: r.currency || "USD",
+        }));
+      setRecentDiscoveries(recent);
+      return verifiedRows;
+    },
+    []
+  );
+
   const finalizeMergedReceiptsAndTransition = async (
     runId: number,
     activePhotosSnapshot?: UploadedPhoto[]
   ) => {
     if (pipelineRunIdRef.current !== runId) return;
 
-    const latestPhotos =
-      photosRef.current.length > 0
-        ? photosRef.current
-        : activePhotosSnapshot ?? [];
-    const orderedPhotos = [...latestPhotos].sort(
-      (a, b) => a.globalIndex - b.globalIndex
-    );
-
-    // Map existing rows by (source_photo_id, receipt_index_in_photo) so user edits on ResultsView survive adding new files
-    const existingRowsByPhotoKey = new Map<string, ReceiptRow>();
-    for (const r of rowsRef.current) {
-      if (r.source_photo_id && typeof r.receipt_index_in_photo === "number") {
-        existingRowsByPhotoKey.set(
-          `${r.source_photo_id}__${r.receipt_index_in_photo}`,
-          r
-        );
-      }
-    }
-
-    // 1. Merge batches in code: concatenate in photo order (1..orderedPhotos.length), number rows 1..N
-    const orderedRaw: Array<{
-      raw: RawReceiptFromModel;
-      photo: UploadedPhoto;
-      receiptIndexInPhoto: number;
-    }> = [];
-
-    for (const photo of orderedPhotos) {
-      const list = receiptsByPhotoIdRef.current.get(photo.id) || [];
-      if (list.length > 0) {
-        for (let rIdx = 0; rIdx < list.length; rIdx++) {
-          orderedRaw.push({
-            raw: { ...list[rIdx], photo_index: photo.globalIndex },
-            photo,
-            receiptIndexInPhoto: rIdx,
-          });
-        }
-      }
-    }
-
-    const parsedRows: ReceiptRow[] = orderedRaw.map((entry, idx) => {
-      const rowNumber = idx + 1;
-      const existing = existingRowsByPhotoKey.get(
-        `${entry.photo.id}__${entry.receiptIndexInPhoto}`
-      );
-      if (existing) {
-        return {
-          ...existing,
-          row: rowNumber,
-          photo_index: entry.photo.globalIndex,
-          source_meta: existing.source_meta ?? entry.photo.sourceMeta,
-        };
-      }
-      return sanitizeRawReceipt(
-        entry.raw,
-        rowNumber,
-        entry.photo.globalIndex,
-        entry.photo.sourceMeta,
-        entry.photo.id,
-        entry.receiptIndexInPhoto,
-        vendorRulesRef.current
-      );
-    });
-
-    // Preserve any user-opened manual draft rows for photos that haven't produced parsed receipts yet
-    const parsedPhotoIds = new Set(orderedRaw.map((e) => e.photo.id));
-    const draftRowsToKeep = rowsRef.current
-      .filter(
-        (r) => r.source_photo_id && !parsedPhotoIds.has(r.source_photo_id)
-      )
-      .map((r, extraIdx) => ({
-        ...r,
-        row: parsedRows.length + extraIdx + 1,
-      }));
-    const initialRows: ReceiptRow[] = [...parsedRows, ...draftRowsToKeep];
-
-    // 2. Deterministic duplicate pass in code (0 AI tokens!)
     setReadingPhase("checking_duplicates");
-    const modelDuplicates: Array<{
-      row: number;
-      duplicate_of: number;
-      reason: string;
-    }> = [];
-
     if (pipelineRunIdRef.current !== runId) return;
 
-    // 3. Adding up in code (A5 Step 2: "Adding up…")
     setReadingPhase("adding_up");
-    const verifiedRows = applyCodeVerifiedDuplicates(
-      initialRows,
-      modelDuplicates
-    );
-    rowsRef.current = verifiedRows;
-    setRows(verifiedRows);
+    commitReceiptsToRowsState(undefined, activePhotosSnapshot);
 
     if (screenRef.current === "results") {
       setReadingPhase("idle");
+      setParseProgress(null);
       return;
     }
 
@@ -1050,7 +1085,7 @@ export default function App() {
     );
     if (pipelineRunIdRef.current !== runId) return;
 
-    // 4. Signature move: Landing -> Results (A7)
+    // Signature move: Landing -> Results (A7)
     setReadingPhase("transitioning_out");
     await new Promise((r) =>
       window.setTimeout(r, reducedMotion ? 140 : 960)
@@ -1059,16 +1094,29 @@ export default function App() {
 
     setScreen("results");
     setReadingPhase("idle");
+    setParseProgress(null);
   };
+
+  const pendingQueuedPhotoIdsRef = useRef<Set<string>>(new Set());
 
   const runBatchesPipeline = async (
     targetPhotos: UploadedPhoto[],
     overrideTotalCount?: number,
-    allPhotosSnapshot?: UploadedPhoto[]
+    allPhotosSnapshot?: UploadedPhoto[],
+    options?: { forceAi?: boolean }
   ) => {
+    if (targetPhotos.length === 0) return;
+
+    const forceAi = Boolean(options?.forceAi);
     const runId = ++pipelineRunIdRef.current;
     setReadingPhase("reading_photos");
     setFailedBatches([]);
+    setParseFallbackNotice(null);
+    setParseProgress({
+      completed: 0,
+      total: targetPhotos.length,
+      mode: forceAi ? "ai" : allowAiFallbackRef.current ? "ai" : "local",
+    });
 
     // Mark target photos as reading
     const targetIds = new Set(targetPhotos.map((p) => p.id));
@@ -1082,254 +1130,281 @@ export default function App() {
       return next;
     });
 
-    // Preprocess target photos concurrently with per-photo error isolation
-    const processedPhotos: UploadedPhoto[] = [];
     const newFailedBatches: FailedBatchInfo[] = [];
-
-    const prepResults = await Promise.all(
-      targetPhotos.map(async (p) => {
-        try {
-          const ready = await processPhotoInBrowser({
-            ...p,
-            status: "reading" as const,
-            errorText: undefined,
-          });
-          return { ok: true as const, photo: ready };
-        } catch (err: unknown) {
-          const message =
-            err instanceof Error
-              ? err.message
-              : `Could not process ${p.name}`;
-          return { ok: false as const, photo: p, message };
-        }
-      })
-    );
-
-    if (pipelineRunIdRef.current !== runId) return;
-
-    const processedById = new Map<string, UploadedPhoto>();
-    const failedPrepIds = new Map<string, string>();
-
-    for (const res of prepResults) {
-      if (res.ok) {
-        processedPhotos.push(res.photo);
-        processedById.set(res.photo.id, res.photo);
-        persistPhotoBlobNow(res.photo);
-      } else {
-        failedPrepIds.set(res.photo.id, res.message);
-        newFailedBatches.push({
-          batchId: 900 + res.photo.globalIndex,
-          startPhotoIndex: res.photo.globalIndex,
-          endPhotoIndex: res.photo.globalIndex,
-          photoIds: [res.photo.id],
-          errorMessage: res.message,
-        });
-      }
-    }
-
-    setPhotos((prev) => {
-      const next = prev.map((p) => {
-        if (processedById.has(p.id)) return processedById.get(p.id)!;
-        if (failedPrepIds.has(p.id)) {
-          return {
-            ...p,
-            status: "error" as const,
-            errorText: failedPrepIds.get(p.id),
-          };
-        }
-        return p;
-      });
-      photosRef.current = next;
-      return next;
-    });
-
-    if (processedPhotos.length === 0) {
-      setFailedBatches(newFailedBatches);
-      setReadingPhase("idle");
-      return;
-    }
-
     const totalCount =
       overrideTotalCount ??
       allPhotosSnapshot?.length ??
       photosRef.current.length;
-    const batches = buildPhotoBatches(processedPhotos);
 
-    // Run batches with max concurrency of 3 (B2)
-    let nextBatchIndex = 0;
+    // Small, fast chunks so batch #1 starts parsing in <1s even with 160+ photos,
+    // never OOMs the browser, never hits proxy timeouts, and streams results live!
+    const chunkSize = forceAi ? 4 : 2;
+    const rawChunks: UploadedPhoto[][] = [];
+    for (let i = 0; i < targetPhotos.length; i += chunkSize) {
+      rawChunks.push(targetPhotos.slice(i, i + chunkSize));
+    }
+
+    let nextChunkIndex = 0;
+    let completedCount = 0;
+    const workerCount = Math.min(
+      forceAi ? MAX_PARALLEL_BATCHES : 2,
+      rawChunks.length
+    );
 
     const worker = async () => {
-      while (nextBatchIndex < batches.length) {
+      while (nextChunkIndex < rawChunks.length) {
         if (pipelineRunIdRef.current !== runId) return;
-        const bIdx = nextBatchIndex++;
-        const batch = batches[bIdx];
-        const batchPhotoIds = new Set(batch.map((p) => p.id));
-        const photoByGlobalIdx = new Map<number, UploadedPhoto>();
-        for (const p of batch) {
-          photoByGlobalIdx.set(p.globalIndex, p);
+        const cIdx = nextChunkIndex++;
+        const rawChunk = rawChunks[cIdx];
+
+        // 1. Preprocess ONLY this small chunk (2-4 photos) right before sending
+        const readyPhotos: UploadedPhoto[] = [];
+        const failedPrepIds = new Map<string, string>();
+        const processedById = new Map<string, UploadedPhoto>();
+
+        for (const p of rawChunk) {
+          if (pipelineRunIdRef.current !== runId) return;
+          const latest = photosRef.current.find((x) => x.id === p.id) ?? p;
+          try {
+            const ready = await processPhotoInBrowser(
+              {
+                ...latest,
+                status: "reading" as const,
+                errorText: undefined,
+              },
+              { skipOcrEnhancement: forceAi }
+            );
+            readyPhotos.push(ready);
+            processedById.set(ready.id, ready);
+            persistPhotoBlobNow(ready);
+          } catch (err: unknown) {
+            const message =
+              err instanceof Error
+                ? err.message
+                : `Could not process ${latest.name}`;
+            failedPrepIds.set(latest.id, message);
+            newFailedBatches.push({
+              batchId: 900 + latest.globalIndex,
+              startPhotoIndex: latest.globalIndex,
+              endPhotoIndex: latest.globalIndex,
+              photoIds: [latest.id],
+              errorMessage: message,
+            });
+            completedCount++;
+          }
         }
 
-        try {
-          const batchReceipts = await requestReadBatchWithRetry(
-            batch,
-            totalCount
-          );
-          if (pipelineRunIdRef.current !== runId) return;
+        if (pipelineRunIdRef.current !== runId) return;
 
-          // Group returned receipts by photo.id
-          const byPhotoId = new Map<string, RawReceiptFromModel[]>();
-          for (const p of batch) {
-            byPhotoId.set(p.id, []);
-          }
-
-          for (const rec of batchReceipts) {
-            const matchedPhoto =
-              photoByGlobalIdx.get(rec.photo_index) ??
-              (typeof rec.photo_index === "number" &&
-              rec.photo_index >= 1 &&
-              rec.photo_index <= batch.length
-                ? batch[rec.photo_index - 1]
-                : batch[0]);
-            const list = byPhotoId.get(matchedPhoto.id) || [];
-            list.push({ ...rec, photo_index: matchedPhoto.globalIndex });
-            byPhotoId.set(matchedPhoto.id, list);
-          }
-
-          // Auto-rotate sideways photos upright and adjust box_2d coordinates to match
-          const bakedPhotosById = new Map<string, UploadedPhoto>();
-          await Promise.all(
-            batch.map(async (photo) => {
-              const list = byPhotoId.get(photo.id) || [];
-              const firstRot = list.find(
-                (r) =>
-                  r.detected_rotation_deg === 90 ||
-                  r.detected_rotation_deg === 180 ||
-                  r.detected_rotation_deg === 270
-              )?.detected_rotation_deg;
-              const currentPhoto =
-                photosRef.current.find((p) => p.id === photo.id) ?? photo;
-              if (
-                firstRot &&
-                (currentPhoto.rotation ?? 0) === 0 &&
-                currentPhoto.mimeType !== "application/pdf"
-              ) {
-                try {
-                  const rotatedPhoto = await bakePhotoRotationUpright(
-                    currentPhoto,
-                    firstRot
-                  );
-                  const stampedRotated: UploadedPhoto = {
-                    ...rotatedPhoto,
-                    updatedAt: Date.now(),
-                  };
-                  syncedBlobIdsRef.current.delete(photo.id);
-                  persistPhotoBlobNow(stampedRotated, true);
-                  bakedPhotosById.set(photo.id, stampedRotated);
-                  byPhotoId.set(
-                    photo.id,
-                    list.map((r) => ({
-                      ...r,
-                      box_2d: rotateBox2dCW(r.box_2d, firstRot),
-                      detected_rotation_deg: 0,
-                    }))
-                  );
-                } catch {
-                  // Fallback to non-destructive CSS rotation if canvas bake fails
-                  bakedPhotosById.set(photo.id, {
-                    ...currentPhoto,
-                    rotation: firstRot,
-                  });
-                }
-              }
-            })
-          );
-
-          if (pipelineRunIdRef.current !== runId) return;
-
-          for (const [photoId, list] of byPhotoId.entries()) {
-            receiptsByPhotoIdRef.current.set(photoId, list);
-          }
-
-          // Compute new running total of receipts found across all completed photos
-          let runningTotal = 0;
-          const latestMerchants: Array<{
-            merchant: string;
-            total: number | null;
-            currency: string;
-          }> = [];
-          receiptsByPhotoIdRef.current.forEach((list) => {
-            runningTotal += list.length;
-            for (const item of list) {
-              if (item.merchant) {
-                latestMerchants.push({
-                  merchant: item.merchant,
-                  total: item.final_total ?? item.printed_total ?? null,
-                  currency: item.currency || "USD",
-                });
-              }
-            }
-          });
-          setTotalReceiptsFound(runningTotal);
-          setRecentDiscoveries(latestMerchants.slice(-6));
-
+        if (failedPrepIds.size > 0 || processedById.size > 0) {
           setPhotos((prev) => {
             const next = prev.map((p) => {
-              if (!batchPhotoIds.has(p.id)) return p;
-              const baked = bakedPhotosById.get(p.id);
-              const foundForPhoto = byPhotoId.get(p.id)?.length ?? 0;
-              if (baked) {
-                if (
-                  p.objectUrl.startsWith("blob:") &&
-                  p.objectUrl !== baked.objectUrl
-                ) {
-                  URL.revokeObjectURL(p.objectUrl);
-                }
+              if (failedPrepIds.has(p.id)) {
                 return {
-                  ...baked,
-                  status: "done" as const,
-                  receiptsCount: foundForPhoto,
+                  ...p,
+                  status: "error" as const,
+                  errorText: failedPrepIds.get(p.id),
                 };
               }
-              return {
-                ...p,
-                status: "done" as const,
-                receiptsCount: foundForPhoto,
-              };
+              const ready = processedById.get(p.id);
+              if (ready) {
+                return {
+                  ...p,
+                  objectUrl: ready.objectUrl,
+                  base64Data: ready.base64Data,
+                  mimeType: ready.mimeType,
+                  width: ready.width,
+                  height: ready.height,
+                  byteSize: ready.byteSize,
+                  likelySideways: ready.likelySideways,
+                };
+              }
+              return p;
             });
             photosRef.current = next;
             return next;
           });
-        } catch (err: unknown) {
-          if (pipelineRunIdRef.current !== runId) return;
-          const message =
-            err instanceof Error ? err.message : "Batch read failed";
-          const startPhotoIndex = batch[0].globalIndex;
-          const endPhotoIndex = batch[batch.length - 1].globalIndex;
-          newFailedBatches.push({
-            batchId: bIdx + 1,
-            startPhotoIndex,
-            endPhotoIndex,
-            photoIds: batch.map((p) => p.id),
-            errorMessage: message,
-          });
+          setParseProgress((prev) =>
+            prev ? { ...prev, completed: completedCount } : prev
+          );
+        }
 
-          setPhotos((prev) => {
-            const next = prev.map((p) =>
-              batchPhotoIds.has(p.id)
-                ? { ...p, status: "error" as const, errorText: message }
-                : p
+        if (readyPhotos.length === 0) continue;
+
+        // Ensure payload size stays well under server limit
+        const subBatches = buildPhotoBatches(readyPhotos, chunkSize);
+
+        for (const batch of subBatches) {
+          if (pipelineRunIdRef.current !== runId) return;
+          const batchPhotoIds = new Set(batch.map((p) => p.id));
+          const photoByGlobalIdx = new Map<number, UploadedPhoto>();
+          for (const p of batch) {
+            photoByGlobalIdx.set(p.globalIndex, p);
+          }
+
+          try {
+            const { receipts: batchReceipts, fallbackNotice } =
+              await requestReadBatchWithRetry(batch, totalCount, { forceAi });
+            if (pipelineRunIdRef.current !== runId) return;
+
+            if (fallbackNotice) {
+              setParseFallbackNotice(fallbackNotice);
+            }
+
+            // Group returned receipts by photo.id
+            const byPhotoId = new Map<string, RawReceiptFromModel[]>();
+            for (const p of batch) {
+              byPhotoId.set(p.id, []);
+            }
+
+            for (const rec of batchReceipts) {
+              const matchedPhoto =
+                photoByGlobalIdx.get(rec.photo_index) ??
+                (typeof rec.photo_index === "number" &&
+                rec.photo_index >= 1 &&
+                rec.photo_index <= batch.length
+                  ? batch[rec.photo_index - 1]
+                  : batch[0]);
+              const list = byPhotoId.get(matchedPhoto.id) || [];
+              list.push({ ...rec, photo_index: matchedPhoto.globalIndex });
+              byPhotoId.set(matchedPhoto.id, list);
+            }
+
+            // Auto-rotate sideways photos upright and adjust box_2d coordinates to match
+            const bakedPhotosById = new Map<string, UploadedPhoto>();
+            await Promise.all(
+              batch.map(async (photo) => {
+                const list = byPhotoId.get(photo.id) || [];
+                const firstRot = list.find(
+                  (r) =>
+                    r.detected_rotation_deg === 90 ||
+                    r.detected_rotation_deg === 180 ||
+                    r.detected_rotation_deg === 270
+                )?.detected_rotation_deg;
+                const currentPhoto =
+                  photosRef.current.find((p) => p.id === photo.id) ?? photo;
+                if (
+                  firstRot &&
+                  (currentPhoto.rotation ?? 0) === 0 &&
+                  currentPhoto.mimeType !== "application/pdf"
+                ) {
+                  try {
+                    const rotatedPhoto = await bakePhotoRotationUpright(
+                      currentPhoto,
+                      firstRot
+                    );
+                    const stampedRotated: UploadedPhoto = {
+                      ...rotatedPhoto,
+                      updatedAt: Date.now(),
+                    };
+                    syncedBlobIdsRef.current.delete(photo.id);
+                    persistPhotoBlobNow(stampedRotated, true);
+                    bakedPhotosById.set(photo.id, stampedRotated);
+                    byPhotoId.set(
+                      photo.id,
+                      list.map((r) => ({
+                        ...r,
+                        box_2d: rotateBox2dCW(r.box_2d, firstRot),
+                        detected_rotation_deg: 0,
+                      }))
+                    );
+                  } catch {
+                    bakedPhotosById.set(photo.id, {
+                      ...currentPhoto,
+                      rotation: firstRot,
+                    });
+                  }
+                }
+              })
             );
-            photosRef.current = next;
-            return next;
-          });
+
+            if (pipelineRunIdRef.current !== runId) return;
+
+            for (const [photoId, list] of byPhotoId.entries()) {
+              receiptsByPhotoIdRef.current.set(photoId, list);
+            }
+
+            setPhotos((prev) => {
+              const next = prev.map((p) => {
+                if (!batchPhotoIds.has(p.id)) return p;
+                const baked = bakedPhotosById.get(p.id);
+                const foundForPhoto = byPhotoId.get(p.id)?.length ?? 0;
+                if (baked) {
+                  if (
+                    p.objectUrl.startsWith("blob:") &&
+                    p.objectUrl !== baked.objectUrl
+                  ) {
+                    URL.revokeObjectURL(p.objectUrl);
+                  }
+                  return {
+                    ...baked,
+                    ocrBase64Data: undefined,
+                    ocrRotated90Base64Data: undefined,
+                    status: "done" as const,
+                    receiptsCount: foundForPhoto,
+                    updatedAt: Date.now(),
+                  };
+                }
+                return {
+                  ...p,
+                  ocrBase64Data: undefined,
+                  ocrRotated90Base64Data: undefined,
+                  status: "done" as const,
+                  receiptsCount: foundForPhoto,
+                  updatedAt: Date.now(),
+                };
+              });
+              photosRef.current = next;
+              return next;
+            });
+
+            // LIVE INCREMENTAL COMMIT: immediately commit this batch's receipts to UI & persistence!
+            commitReceiptsToRowsState(batchPhotoIds);
+
+            completedCount += batch.length;
+            setParseProgress((prev) =>
+              prev ? { ...prev, completed: Math.min(prev.total, completedCount) } : prev
+            );
+          } catch (err: unknown) {
+            if (pipelineRunIdRef.current !== runId) return;
+            const message =
+              err instanceof Error ? err.message : "Batch read failed";
+            const startPhotoIndex = batch[0].globalIndex;
+            const endPhotoIndex = batch[batch.length - 1].globalIndex;
+            newFailedBatches.push({
+              batchId: cIdx + 1,
+              startPhotoIndex,
+              endPhotoIndex,
+              photoIds: batch.map((p) => p.id),
+              errorMessage: message,
+            });
+
+            setPhotos((prev) => {
+              const next = prev.map((p) =>
+                batchPhotoIds.has(p.id)
+                  ? {
+                      ...p,
+                      ocrBase64Data: undefined,
+                      ocrRotated90Base64Data: undefined,
+                      status: "error" as const,
+                      errorText: message,
+                    }
+                  : p
+              );
+              photosRef.current = next;
+              return next;
+            });
+
+            completedCount += batch.length;
+            setParseProgress((prev) =>
+              prev ? { ...prev, completed: Math.min(prev.total, completedCount) } : prev
+            );
+          }
         }
       }
     };
 
-    const workers = Array.from(
-      { length: Math.min(MAX_PARALLEL_BATCHES, batches.length) },
-      () => worker()
-    );
+    const workers = Array.from({ length: workerCount }, () => worker());
     await Promise.all(workers);
 
     if (pipelineRunIdRef.current !== runId) return;
@@ -1340,15 +1415,65 @@ export default function App() {
         await finalizeMergedReceiptsAndTransition(runId, allPhotosSnapshot);
       } else {
         setReadingPhase("idle");
+        setParseProgress(null);
       }
-      return;
+    } else {
+      await finalizeMergedReceiptsAndTransition(runId, allPhotosSnapshot);
     }
 
-    await finalizeMergedReceiptsAndTransition(runId, allPhotosSnapshot);
+    // If additional photos were dropped while this run was active, start parsing them now
+    if (pendingQueuedPhotoIdsRef.current.size > 0) {
+      const queuedIds = new Set(pendingQueuedPhotoIdsRef.current);
+      pendingQueuedPhotoIdsRef.current.clear();
+      const nextToParse = photosRef.current.filter((p) => queuedIds.has(p.id));
+      if (nextToParse.length > 0) {
+        void runBatchesPipelineRef.current(
+          nextToParse,
+          photosRef.current.length,
+          photosRef.current
+        );
+      }
+    }
   };
 
   const runBatchesPipelineRef = useRef(runBatchesPipeline);
   runBatchesPipelineRef.current = runBatchesPipeline;
+
+  const handleStopParsing = useCallback(() => {
+    pipelineRunIdRef.current++;
+    pendingQueuedPhotoIdsRef.current.clear();
+    setPhotos((prev) => {
+      const next = prev.map((p) =>
+        p.status === "reading" ? { ...p, status: "idle" as const } : p
+      );
+      photosRef.current = next;
+      return next;
+    });
+    setReadingPhase("idle");
+    setParseProgress(null);
+  }, []);
+
+  const handleReparsePhotos = useCallback(
+    (photoIds: string[], options?: { forceAi?: boolean }) => {
+      if (photoIds.length === 0) return;
+      const idSet = new Set(photoIds);
+      const targets = photosRef.current.filter((p) => idSet.has(p.id));
+      if (targets.length === 0) return;
+
+      if (options?.forceAi && !allowAiFallbackRef.current) {
+        allowAiFallbackRef.current = true;
+        setAllowAiFallback(true);
+      }
+      pendingQueuedPhotoIdsRef.current.clear();
+      void runBatchesPipelineRef.current(
+        targets,
+        photosRef.current.length,
+        photosRef.current,
+        { forceAi: Boolean(options?.forceAi) }
+      );
+    },
+    []
+  );
 
   const handleAddFiles = useCallback((fileList: FileList | File[]) => {
     const incoming = Array.from(fileList).filter(isSupportedImageFile);
@@ -1391,11 +1516,18 @@ export default function App() {
     });
 
     if (screenRef.current === "results") {
+      // If a batch run is already in progress, queue these new files instead of cancelling in-flight batches
+      if (readingPhaseRef.current !== "idle") {
+        for (const p of newlyAdded) {
+          pendingQueuedPhotoIdsRef.current.add(p.id);
+        }
+        return;
+      }
       const pendingPhotos = combined.filter(
         (p) => p.status !== "done" || !receiptsByPhotoIdRef.current.has(p.id)
       );
       void runBatchesPipelineRef.current(
-        pendingPhotos.length > 0 ? pendingPhotos : combined.slice(startIdx),
+        pendingPhotos.length > 0 ? pendingPhotos : newlyAdded,
         combined.length,
         combined
       );
@@ -2044,8 +2176,77 @@ export default function App() {
     });
   }, []);
 
+  const handleDeletePhotosBatch = useCallback((photoIds: string[]) => {
+    if (photoIds.length === 0) return;
+    const idSet = new Set(photoIds);
+    for (const id of idSet) {
+      pendingDeletedPhotoIdsRef.current.add(id);
+      syncedBlobIdsRef.current.delete(id);
+      pendingQueuedPhotoIdsRef.current.delete(id);
+      receiptsByPhotoIdRef.current.delete(id);
+      void deleteLocalPhotoBlob(id);
+    }
+    for (const r of rowsRef.current) {
+      if (r.source_photo_id && idSet.has(r.source_photo_id)) {
+        pendingDeletedRowIdsRef.current.add(r.id);
+      }
+    }
+
+    setFailedBatches((prev) =>
+      prev
+        .map((b) => ({
+          ...b,
+          photoIds: b.photoIds.filter((pid) => !idSet.has(pid)),
+        }))
+        .filter((b) => b.photoIds.length > 0)
+    );
+
+    setPhotos((prev) => {
+      const removedGlobalIndices = new Set<number>();
+      for (const p of prev) {
+        if (idSet.has(p.id)) {
+          removedGlobalIndices.add(p.globalIndex);
+          if (p.objectUrl.startsWith("blob:")) {
+            URL.revokeObjectURL(p.objectUrl);
+          }
+        }
+      }
+      const next = prev
+        .filter((p) => !idSet.has(p.id))
+        .map((p, i) => ({
+          ...p,
+          globalIndex: i + 1,
+        }));
+      photosRef.current = next;
+
+      const newIndexByPhotoId = new Map<string, number>();
+      next.forEach((p) => newIndexByPhotoId.set(p.id, p.globalIndex));
+
+      const remainingRows = rowsRef.current
+        .filter((r) => {
+          if (r.source_photo_id) return !idSet.has(r.source_photo_id);
+          return !removedGlobalIndices.has(r.photo_index);
+        })
+        .map((r, idx) => ({
+          ...r,
+          row: idx + 1,
+          photo_index:
+            (r.source_photo_id
+              ? newIndexByPhotoId.get(r.source_photo_id)
+              : undefined) ?? r.photo_index,
+        }));
+
+      const verifiedRemaining = applyCodeVerifiedDuplicates(remainingRows, []);
+      rowsRef.current = verifiedRemaining;
+      setRows(verifiedRemaining);
+      setTotalReceiptsFound(verifiedRemaining.length);
+      return next;
+    });
+  }, []);
+
   const handleNewPile = useCallback(() => {
     pipelineRunIdRef.current++;
+    pendingQueuedPhotoIdsRef.current.clear();
     if (syncTimeoutRef.current !== null) {
       window.clearTimeout(syncTimeoutRef.current);
       syncTimeoutRef.current = null;
@@ -2072,6 +2273,8 @@ export default function App() {
     setTotalReceiptsFound(0);
     setRecentDiscoveries([]);
     setFailedBatches([]);
+    setParseFallbackNotice(null);
+    setParseProgress(null);
     setReadingPhase("idle");
     void clearLocalSessionStorage();
     void clearServerSessionState().then((cleared) => {
@@ -2095,6 +2298,12 @@ export default function App() {
           merchantTiles={engineOutput.merchantTiles}
           reconciliation={engineOutput.reconciliation}
           readingPhase={readingPhase}
+          parseProgress={parseProgress}
+          parseFallbackNotice={parseFallbackNotice}
+          onDismissParseFallbackNotice={() => setParseFallbackNotice(null)}
+          onReparsePhotos={handleReparsePhotos}
+          onStopParsing={handleStopParsing}
+          onDeletePhotosBatch={handleDeletePhotosBatch}
           failedBatches={failedBatches}
           allowAiFallback={allowAiFallback}
           preferredModel={preferredModel}
