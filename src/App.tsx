@@ -29,6 +29,7 @@ import {
 import {
   applyCodeVerifiedDuplicates,
   computeShoeboxEngine,
+  isBoxValid,
 } from "./utils/engine";
 import {
   findLearnedVendorRule,
@@ -2176,6 +2177,108 @@ export default function App() {
     });
   }, []);
 
+  const handleBulkUpdatePhotos = useCallback(
+    (
+      photoIds: string[],
+      updates: {
+        checked?: boolean;
+        category?: ReceiptCategory;
+        schedule_c_line?: number;
+      }
+    ): number => {
+      if (photoIds.length === 0) return 0;
+      const idSet = new Set(photoIds);
+      const globalIndexSet = new Set<number>();
+      for (const p of photosRef.current) {
+        if (idSet.has(p.id)) {
+          globalIndexSet.add(p.globalIndex);
+        }
+      }
+
+      const now = Date.now();
+      let updatedCount = 0;
+      let nextVendorRules = vendorRulesRef.current;
+      let rulesChanged = false;
+
+      const nextRows = rowsRef.current.map((r) => {
+        const matchesPhoto = r.source_photo_id
+          ? idSet.has(r.source_photo_id)
+          : globalIndexSet.has(r.photo_index);
+        if (!matchesPhoto) return r;
+
+        updatedCount++;
+        const nextCategory: ReceiptCategory =
+          updates.category !== undefined
+            ? updates.category
+            : updates.schedule_c_line !== undefined &&
+              isValidScheduleCLine(updates.schedule_c_line)
+            ? syncCategoryFromScheduleCLine(r.category, updates.schedule_c_line)
+            : r.category;
+
+        const nextSection: number | null | undefined =
+          updates.schedule_c_line !== undefined &&
+          isValidScheduleCLine(updates.schedule_c_line)
+            ? updates.schedule_c_line
+            : updates.category !== undefined && updates.category !== r.category
+            ? resolveScheduleCLine(
+                null,
+                r.merchant,
+                updates.category,
+                "",
+                nextVendorRules
+              )
+            : r.schedule_c_line;
+
+        if (
+          (updates.category !== undefined ||
+            updates.schedule_c_line !== undefined) &&
+          r.merchant &&
+          r.merchant.trim()
+        ) {
+          const learnedKey = normalizeVendorKey(r.merchant);
+          if (learnedKey) {
+            pendingDeletedRuleKeysRef.current.delete(learnedKey);
+            const upserted = upsertVendorCategoryRule(
+              nextVendorRules,
+              r.merchant,
+              nextCategory,
+              nextSection ?? undefined
+            );
+            if (upserted) {
+              nextVendorRules = upserted.rules;
+              rulesChanged = true;
+            }
+          }
+        }
+
+        return {
+          ...r,
+          checked:
+            updates.checked !== undefined ? updates.checked : r.checked,
+          category: nextCategory,
+          schedule_c_line: nextSection,
+          box_2d:
+            updates.checked === true && !isBoxValid(r.box_2d)
+              ? ([25, 25, 975, 975] as [number, number, number, number])
+              : r.box_2d,
+          updatedAt: now,
+        };
+      });
+
+      if (rulesChanged) {
+        vendorRulesRef.current = nextVendorRules;
+        setVendorRules(nextVendorRules);
+        persistVendorCategoryRules(nextVendorRules);
+      }
+      if (updatedCount > 0) {
+        rowsRef.current = nextRows;
+        setRows(nextRows);
+      }
+      return updatedCount;
+    },
+    []
+  );
+
   const handleDeletePhotosBatch = useCallback((photoIds: string[]) => {
     if (photoIds.length === 0) return;
     const idSet = new Set(photoIds);
@@ -2304,6 +2407,7 @@ export default function App() {
           onReparsePhotos={handleReparsePhotos}
           onStopParsing={handleStopParsing}
           onDeletePhotosBatch={handleDeletePhotosBatch}
+          onBulkUpdatePhotos={handleBulkUpdatePhotos}
           failedBatches={failedBatches}
           allowAiFallback={allowAiFallback}
           preferredModel={preferredModel}

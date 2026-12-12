@@ -22,6 +22,7 @@ interface SaaSOverviewProps {
   onPreviewPhoto?: (photoId: string) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
   onDeletePhoto?: (photoId: string) => void;
+  onOpenNeedsCheck?: () => void;
   unparsedCount?: number;
   isReading?: boolean;
   onParseUnparsed?: (forceAi: boolean) => void;
@@ -49,6 +50,8 @@ const PhotoThumb: React.FC<{ photo: UploadedPhoto }> = ({ photo }) => {
     <img
       src={src}
       alt={photo.displayName}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => {
         if (!fallbackBase64 && photo.base64Data) {
@@ -78,6 +81,7 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   onPreviewPhoto,
   onRotatePhoto,
   onDeletePhoto,
+  onOpenNeedsCheck,
   unparsedCount = 0,
   isReading = false,
   onParseUnparsed,
@@ -201,7 +205,13 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
           </span>
         </div>
 
-        <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
+        <button
+          type="button"
+          onClick={() =>
+            onOpenNeedsCheck ? onOpenNeedsCheck() : onSelectTab("receipts")
+          }
+          className="text-left bg-white p-5 rounded-[14px] border border-[#006EFF]/15 hover:border-[#006EFF]/45 shadow-sm transition cursor-pointer"
+        >
           <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
             Items to Check
           </span>
@@ -209,9 +219,11 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
             {toCheckCount}
           </div>
           <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
-            {toCheckCount === 0 ? "All receipts verified" : "Click receipt to verify"}
+            {toCheckCount === 0
+              ? "All receipts verified ✓"
+              : "Click to review & bulk verify →"}
           </span>
-        </div>
+        </button>
 
         <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
           <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
@@ -298,99 +310,107 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
               </span>
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto pr-1">
-              {photos.map((photo) => {
-                const matchedRows = computedRows.filter((r) =>
-                  r.source_photo_id
-                    ? r.source_photo_id === photo.id
-                    : r.photo_index === photo.globalIndex
-                );
-                const photoTotal = matchedRows.reduce(
-                  (acc, r) => acc + (r.code_calculated_total || 0),
-                  0
-                );
-                const isPdf =
-                  photo.mimeType === "application/pdf" ||
-                  photo.name.toLowerCase().endsWith(".pdf");
-                const firstMethod = matchedRows[0]?.parse_method;
+            <div className="max-h-[480px] overflow-y-auto pr-1">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 items-start">
+                {photos.map((photo) => {
+                  const matchedRows = computedRows.filter((r) =>
+                    r.source_photo_id
+                      ? r.source_photo_id === photo.id
+                      : r.photo_index === photo.globalIndex
+                  );
+                  const photoTotal = matchedRows.reduce(
+                    (acc, r) => acc + (r.code_calculated_total || 0),
+                    0
+                  );
+                  const isPdf =
+                    photo.mimeType === "application/pdf" ||
+                    photo.name.toLowerCase().endsWith(".pdf");
+                  const firstMethod = matchedRows[0]?.parse_method;
+                  const isVerified =
+                    matchedRows.length > 0 &&
+                    matchedRows.every((r) => r.checked || !r.needs_check);
 
-                return (
-                  <div
-                    key={photo.id}
-                    onClick={() => {
-                      if (matchedRows[0]) {
-                        onSelectReceipt(matchedRows[0].row);
-                      } else if (onInspectPhoto) {
-                        onInspectPhoto(photo);
-                      } else if (onPreviewPhoto) {
-                        onPreviewPhoto(photo.id);
-                      }
-                    }}
-                    className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col"
-                  >
-                    <div className="w-full h-28 bg-black/5 relative overflow-hidden flex items-center justify-center">
-                      {isPdf ? (
-                        <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
-                          <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
-                            PDF
-                          </span>
-                          <span className="text-[11px] mt-1.5 truncate max-w-full">
-                            {photo.displayName}
-                          </span>
-                        </div>
-                      ) : (
-                        <PhotoThumb photo={photo} />
-                      )}
-                      <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
-                        #{photo.globalIndex}
-                      </span>
-                      {photo.status === "reading" ? (
-                        <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500 text-white">
-                          Parsing…
+                  return (
+                    <div
+                      key={photo.id}
+                      onClick={() => {
+                        if (matchedRows[0]) {
+                          onSelectReceipt(matchedRows[0].row);
+                        } else if (onInspectPhoto) {
+                          onInspectPhoto(photo);
+                        } else if (onPreviewPhoto) {
+                          onPreviewPhoto(photo.id);
+                        }
+                      }}
+                      className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col min-h-[184px]"
+                    >
+                      <div className="w-full h-28 shrink-0 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                        {isPdf ? (
+                          <div className="flex flex-col items-center justify-center text-[#006EFF] px-2 text-center">
+                            <span className="font-mono text-[11px] bg-[#006EFF] text-white px-2 py-0.5 rounded">
+                              PDF
+                            </span>
+                            <span className="text-[11px] mt-1.5 truncate max-w-full">
+                              {photo.displayName}
+                            </span>
+                          </div>
+                        ) : (
+                          <PhotoThumb photo={photo} />
+                        )}
+                        <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
+                          #{photo.globalIndex}
                         </span>
-                      ) : photo.status === "error" ? (
-                        <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-red-600 text-white">
-                          Error
-                        </span>
-                      ) : firstMethod ? (
-                        <span
-                          className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
-                            firstMethod === "ai_fallback"
-                              ? "bg-blue-600 text-white"
-                              : "bg-emerald-600 text-white"
-                          }`}
+                        {photo.status === "reading" ? (
+                          <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500 text-white">
+                            Parsing…
+                          </span>
+                        ) : photo.status === "error" ? (
+                          <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-red-600 text-white">
+                            Error
+                          </span>
+                        ) : isVerified ? (
+                          <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-emerald-600 text-white">
+                            ✓ Verified
+                          </span>
+                        ) : firstMethod ? (
+                          <span
+                            className={`absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium ${
+                              firstMethod === "ai_fallback"
+                                ? "bg-blue-600 text-white"
+                                : "bg-emerald-600 text-white"
+                            }`}
+                          >
+                            {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
+                          </span>
+                        ) : null}
+
+                        {/* Quick Zoom & Rotate Controls on thumbnail */}
+                        <div
+                          className="absolute bottom-1 right-1 flex items-center gap-1 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
+                          onClick={(e) => e.stopPropagation()}
                         >
-                          {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
-                        </span>
-                      ) : null}
-
-                      {/* Quick Zoom & Rotate Controls on thumbnail */}
-                      <div
-                        className="absolute bottom-1 right-1 flex items-center gap-1 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {!isPdf && onRotatePhoto && (
-                          <button
-                            type="button"
-                            title="Rotate 90°"
-                            onClick={() => onRotatePhoto(photo.id, 90)}
-                            className="bg-white/95 hover:bg-white text-[#006EFF] border border-[#006EFF]/30 text-[11px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
-                          >
-                            ↻
-                          </button>
-                        )}
-                        {onPreviewPhoto && (
-                          <button
-                            type="button"
-                            title="Zoom & Preview"
-                            onClick={() => onPreviewPhoto(photo.id)}
-                            className="bg-[#006EFF] hover:bg-[#0052cc] text-white text-[10.5px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
-                          >
-                            ⤢ Zoom
-                          </button>
-                        )}
+                          {!isPdf && onRotatePhoto && (
+                            <button
+                              type="button"
+                              title="Rotate 90°"
+                              onClick={() => onRotatePhoto(photo.id, 90)}
+                              className="bg-white/95 hover:bg-white text-[#006EFF] border border-[#006EFF]/30 text-[11px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
+                            >
+                              ↻
+                            </button>
+                          )}
+                          {onPreviewPhoto && (
+                            <button
+                              type="button"
+                              title="Zoom & Preview"
+                              onClick={() => onPreviewPhoto(photo.id)}
+                              className="bg-[#006EFF] hover:bg-[#0052cc] text-white text-[10.5px] px-1.5 py-0.5 rounded shadow-xs cursor-pointer font-medium"
+                            >
+                              ⤢ Zoom
+                            </button>
+                          )}
+                        </div>
                       </div>
-                    </div>
                     <div className="p-2.5 flex flex-col justify-between flex-1">
                       <div className="flex items-start justify-between gap-1.5">
                         <span className="text-[12px] font-medium text-[#006EFF] truncate block">
@@ -452,9 +472,10 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                         </span>
                       </div>
                     </div>
-                  </div>
-                );
-              })}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
         </div>

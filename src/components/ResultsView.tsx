@@ -42,6 +42,14 @@ interface ResultsViewProps {
   onReparsePhotos?: (photoIds: string[], options?: { forceAi?: boolean }) => void;
   onStopParsing?: () => void;
   onDeletePhotosBatch?: (photoIds: string[]) => void;
+  onBulkUpdatePhotos?: (
+    photoIds: string[],
+    updates: {
+      checked?: boolean;
+      category?: ReceiptCategory;
+      schedule_c_line?: number;
+    }
+  ) => number;
   failedBatches?: FailedBatchInfo[];
   allowAiFallback?: boolean;
   preferredModel?: FreeGeminiModel;
@@ -108,6 +116,8 @@ const GalleryImageThumb: React.FC<{ photo: UploadedPhoto }> = ({ photo }) => {
     <img
       src={src}
       alt={photo.displayName}
+      loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       onError={() => {
         if (!fallbackBase64 && photo.base64Data) {
@@ -131,6 +141,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onReparsePhotos,
   onStopParsing,
   onDeletePhotosBatch,
+  onBulkUpdatePhotos,
   failedBatches = [],
   allowAiFallback = true,
   preferredModel = "gemini-3.5-flash-lite",
@@ -164,7 +175,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     "gallery"
   );
   const [receiptsFilter, setReceiptsFilter] = useState<
-    "all" | "needs_check" | "parsing_unparsed"
+    "all" | "needs_check" | "verified" | "parsing_unparsed"
   >("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [sectionFilter, setSectionFilter] = useState<string>("all");
@@ -181,6 +192,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     () => new Set()
   );
   const [confirmDeleteSelected, setConfirmDeleteSelected] = useState<boolean>(false);
+  const [bulkCategory, setBulkCategory] = useState<string>("");
+  const [bulkScheduleCLine, setBulkScheduleCLine] = useState<string>("");
+  const [bulkActionNotice, setBulkActionNotice] = useState<string | null>(null);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const isReading = readingPhase !== "idle";
@@ -232,6 +246,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       const isParsing = photo.status === "reading";
       const isError = photo.status === "error";
       const needsCheck = matchedForYear.some((r) => r.needs_check && !r.excluded);
+      const isVerified =
+        !isUnparsed &&
+        matchedForYear.length > 0 &&
+        matchedForYear.every((r) => !r.needs_check || r.checked);
       const photoTotal = matchedForYear.reduce(
         (acc, r) =>
           acc +
@@ -249,6 +267,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         isParsing,
         isError,
         needsCheck,
+        isVerified,
         photoTotal,
       };
     });
@@ -267,6 +286,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       }
 
       if (receiptsFilter === "needs_check" && !item.needsCheck) {
+        return false;
+      }
+      if (receiptsFilter === "verified" && !item.isVerified) {
         return false;
       }
       if (
@@ -338,11 +360,30 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     [allGalleryItems]
   );
 
+  const verifiedPhotosCount = useMemo(
+    () => allGalleryItems.filter((item) => item.isVerified).length,
+    [allGalleryItems]
+  );
+
   const activeSelectedIds = useMemo(() => {
     if (selectedPhotoIds.size === 0) return [] as string[];
     const existing = new Set(photos.map((p) => p.id));
     return Array.from(selectedPhotoIds).filter((id) => existing.has(id));
   }, [selectedPhotoIds, photos]);
+
+  const selectedParsedIds = useMemo(() => {
+    if (activeSelectedIds.length === 0) return [] as string[];
+    const parsedPhotoIdSet = new Set(
+      allGalleryItems.filter((item) => !item.isUnparsed).map((item) => item.photo.id)
+    );
+    return activeSelectedIds.filter((id) => parsedPhotoIdSet.has(id));
+  }, [activeSelectedIds, allGalleryItems]);
+
+  const selectedHasVerified = useMemo(() => {
+    if (selectedParsedIds.length === 0) return false;
+    const selSet = new Set(selectedParsedIds);
+    return allGalleryItems.some((item) => selSet.has(item.photo.id) && item.isVerified);
+  }, [selectedParsedIds, allGalleryItems]);
 
   const visiblePhotoIds = useMemo(
     () => filteredGalleryItems.map((item) => item.photo.id),
@@ -378,12 +419,19 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         return next;
       });
     } else {
-      setSelectedPhotoIds((prev) => {
-        const next = new Set(prev);
-        for (const id of visiblePhotoIds) next.add(id);
-        return next;
-      });
+      setSelectedPhotoIds(new Set(visiblePhotoIds));
     }
+  };
+
+  const handleSelectNeedsCheck = () => {
+    setConfirmDeleteSelected(false);
+    setSelectedPhotoIds(
+      new Set(
+        allGalleryItems
+          .filter((item) => item.needsCheck)
+          .map((item) => item.photo.id)
+      )
+    );
   };
 
   const handleSelectUnparsed = () => {
@@ -395,13 +443,61 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
   const handleClearSelection = () => {
     setConfirmDeleteSelected(false);
+    setBulkCategory("");
+    setBulkScheduleCLine("");
     setSelectedPhotoIds(new Set());
+  };
+
+  const handleBulkVerify = (checked: boolean, applyCategoryChoice = false) => {
+    if (!onBulkUpdatePhotos || selectedParsedIds.length === 0) return;
+    const updates: {
+      checked: boolean;
+      category?: ReceiptCategory;
+      schedule_c_line?: number;
+    } = { checked };
+    if (applyCategoryChoice) {
+      if (bulkCategory) {
+        updates.category = bulkCategory as ReceiptCategory;
+      }
+      if (bulkScheduleCLine) {
+        updates.schedule_c_line = Number(bulkScheduleCLine);
+      }
+    }
+    const updatedCount = onBulkUpdatePhotos(selectedParsedIds, updates);
+    if (updatedCount > 0) {
+      if (checked) {
+        const extra =
+          applyCategoryChoice && (bulkCategory || bulkScheduleCLine)
+            ? ` and categorized under ${
+                bulkScheduleCLine
+                  ? `Line ${bulkScheduleCLine} · ${getScheduleCSectionInfo(Number(bulkScheduleCLine)).name}`
+                  : bulkCategory
+              }`
+            : " across their categories";
+        setBulkActionNotice(
+          `Marked ${updatedCount} ${updatedCount === 1 ? "receipt" : "receipts"} as verified ✓${extra}.`
+        );
+      } else {
+        setBulkActionNotice(
+          `Unmarked verified status on ${updatedCount} ${
+            updatedCount === 1 ? "receipt" : "receipts"
+          }.`
+        );
+      }
+    }
+    handleClearSelection();
   };
 
   const filteredTableRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return filteredRows.filter((row) => {
       if (receiptsFilter === "needs_check" && (!row.needs_check || row.excluded)) {
+        return false;
+      }
+      if (receiptsFilter === "verified" && (row.needs_check || row.excluded)) {
+        return false;
+      }
+      if (receiptsFilter === "parsing_unparsed") {
         return false;
       }
       if (categoryFilter !== "all" && row.category !== categoryFilter) {
@@ -926,6 +1022,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           </div>
         )}
 
+        {/* Bulk Verification Confirmation Banner */}
+        {bulkActionNotice && (
+          <div className="bg-emerald-50 border-b border-emerald-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-emerald-900 text-[13.5px] shrink-0">
+            <div className="font-medium">{bulkActionNotice}</div>
+            <button
+              type="button"
+              onClick={() => setBulkActionNotice(null)}
+              className="text-emerald-700 hover:text-emerald-950 text-[12.5px] font-medium cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* SaaS Dashboard Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-6 bg-[#F2F7FF]/30">
           {activeSaasTab === "overview" && (
@@ -954,6 +1064,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onPreviewPhoto={(photoId) => setPreviewPhotoId(photoId)}
               onRotatePhoto={onRotatePhoto}
               onDeletePhoto={onDeletePhoto}
+              onOpenNeedsCheck={() => {
+                setReceiptsFilter("needs_check");
+                setCategoryFilter("all");
+                setSectionFilter("all");
+                setActiveSaasTab("receipts");
+              }}
               unparsedCount={unparsedOrParsingPhotos.length}
               isReading={isReading}
               onParseUnparsed={
@@ -1059,6 +1175,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setReceiptsFilter("verified")}
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      receiptsFilter === "verified"
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "bg-white text-emerald-700 border-emerald-300 hover:bg-emerald-50"
+                    }`}
+                  >
+                    ✓ Verified ({verifiedPhotosCount})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setReceiptsFilter("parsing_unparsed")}
                     className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
                       receiptsFilter === "parsing_unparsed"
@@ -1107,118 +1234,179 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 </div>
               </div>
 
-              {/* Bulk Selection & Re-parse Action Bar */}
+              {/* Bulk Selection, Verify & Re-parse Action Bar */}
               {photos.length > 0 && (
-                <div className="px-6 py-3 bg-white border-b border-[#006EFF]/15 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-[8px] bg-[#F2F7FF] border border-[#006EFF]/25 text-[#006EFF] text-[12.5px] font-medium cursor-pointer select-none hover:bg-[#E5F0FF] transition">
-                      <input
-                        type="checkbox"
-                        checked={allVisibleSelected}
-                        onChange={handleToggleSelectAllVisible}
-                        className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer"
-                      />
-                      <span>
-                        {allVisibleSelected
-                          ? `Deselect All (${visiblePhotoIds.length})`
-                          : `Select All (${visiblePhotoIds.length})`}
-                      </span>
-                    </label>
-
-                    {unparsedOrParsingPhotos.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={handleSelectUnparsed}
-                        className="px-3 py-1.5 rounded-[8px] bg-white hover:bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/25 text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
-                      >
-                        Select Unparsed ({unparsedOrParsingPhotos.length})
-                      </button>
-                    )}
-
-                    {activeSelectedIds.length > 0 && (
-                      <div className="inline-flex items-center gap-2 pl-1">
-                        <span className="text-[12.5px] font-semibold text-[#006EFF] bg-[#E5F0FF] px-2.5 py-1 rounded-[7px]">
-                          {activeSelectedIds.length} selected
+                <div className="px-6 py-3 bg-white border-b border-[#006EFF]/15 flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-[8px] bg-[#F2F7FF] border border-[#006EFF]/25 text-[#006EFF] text-[12.5px] font-medium cursor-pointer select-none hover:bg-[#E5F0FF] transition">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={handleToggleSelectAllVisible}
+                          className="w-3.5 h-3.5 accent-[#006EFF] cursor-pointer"
+                        />
+                        <span>
+                          {allVisibleSelected
+                            ? `Deselect All (${visiblePhotoIds.length})`
+                            : `Select All (${visiblePhotoIds.length})`}
                         </span>
+                      </label>
+
+                      {needsCheckPhotosCount > 0 && (
                         <button
                           type="button"
-                          onClick={handleClearSelection}
-                          className="text-[12.5px] text-[#006EFF]/70 hover:text-[#006EFF] underline cursor-pointer"
+                          onClick={handleSelectNeedsCheck}
+                          className="px-3 py-1.5 rounded-[8px] bg-white hover:bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/25 text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
                         >
-                          Clear
+                          Select Needs Check ({needsCheckPhotosCount})
                         </button>
-                      </div>
-                    )}
-                  </div>
+                      )}
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    {activeSelectedIds.length > 0 ? (
-                      <>
-                        {onReparsePhotos && (
-                          <>
-                            <button
-                              type="button"
-                              disabled={isReading}
-                              onClick={() =>
-                                onReparsePhotos(activeSelectedIds, { forceAi: true })
-                              }
-                              className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
-                            >
-                              {isReading
-                                ? "Parsing…"
-                                : `Re-parse Selected with AI (${activeSelectedIds.length})`}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={isReading}
-                              onClick={() =>
-                                onReparsePhotos(activeSelectedIds, { forceAi: false })
-                              }
-                              className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
-                            >
-                              Re-parse Locally ({activeSelectedIds.length})
-                            </button>
-                          </>
-                        )}
-                        {onDeletePhotosBatch &&
-                          (confirmDeleteSelected ? (
-                            <span className="inline-flex items-center gap-1.5">
+                      {unparsedOrParsingPhotos.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSelectUnparsed}
+                          className="px-3 py-1.5 rounded-[8px] bg-white hover:bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/25 text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                        >
+                          Select Unparsed ({unparsedOrParsingPhotos.length})
+                        </button>
+                      )}
+
+                      {activeSelectedIds.length > 0 && (
+                        <div className="inline-flex items-center gap-2 pl-1">
+                          <span className="text-[12.5px] font-semibold text-[#006EFF] bg-[#E5F0FF] px-2.5 py-1 rounded-[7px]">
+                            {activeSelectedIds.length} selected
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleClearSelection}
+                            className="text-[12.5px] text-[#006EFF]/70 hover:text-[#006EFF] underline cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {activeSelectedIds.length > 0 ? (
+                        <>
+                          {onBulkUpdatePhotos && selectedParsedIds.length > 0 && (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  onDeletePhotosBatch(activeSelectedIds);
-                                  handleClearSelection();
-                                }}
-                                className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer whitespace-nowrap"
+                                onClick={() => handleBulkVerify(true, false)}
+                                className="bg-emerald-600 hover:bg-emerald-700 text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
                               >
-                                Confirm Delete ({activeSelectedIds.length})
+                                ✓ Mark Verified ({selectedParsedIds.length})
+                              </button>
+                              {selectedHasVerified && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleBulkVerify(false, false)}
+                                  className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                                >
+                                  Unmark Verified
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {onReparsePhotos && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isReading}
+                                onClick={() =>
+                                  onReparsePhotos(activeSelectedIds, { forceAi: true })
+                                }
+                                className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                              >
+                                {isReading
+                                  ? "Parsing…"
+                                  : `Re-parse Selected with AI (${activeSelectedIds.length})`}
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteSelected(false)}
-                                className="text-[12.5px] text-[#006EFF]/75 hover:text-[#006EFF] px-2 py-1.5 cursor-pointer"
+                                disabled={isReading}
+                                onClick={() =>
+                                  onReparsePhotos(activeSelectedIds, { forceAi: false })
+                                }
+                                className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
                               >
-                                Cancel
+                                Re-parse Locally ({activeSelectedIds.length})
                               </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteSelected(true)}
-                              className="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
-                            >
-                              Delete Selected ({activeSelectedIds.length})
-                            </button>
-                          ))}
-                      </>
-                    ) : unparsedOrParsingPhotos.length > 0 && onReparsePhotos ? (
-                      <>
+                            </>
+                          )}
+                          {onDeletePhotosBatch &&
+                            (confirmDeleteSelected ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDeletePhotosBatch(activeSelectedIds);
+                                    handleClearSelection();
+                                  }}
+                                  className="bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer whitespace-nowrap"
+                                >
+                                  Confirm Delete ({activeSelectedIds.length})
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSelected(false)}
+                                  className="text-[12.5px] text-[#006EFF]/75 hover:text-[#006EFF] px-2 py-1.5 cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteSelected(true)}
+                                className="bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                              >
+                                Delete Selected ({activeSelectedIds.length})
+                              </button>
+                            ))}
+                        </>
+                      ) : unparsedOrParsingPhotos.length > 0 && onReparsePhotos ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={isReading}
+                            onClick={() =>
+                              onReparsePhotos(
+                                unparsedOrParsingPhotos.map((item) => item.photo.id),
+                                { forceAi: true }
+                              )
+                            }
+                            className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                          >
+                            {isReading
+                              ? "Parsing…"
+                              : `Parse Unparsed with AI (${unparsedOrParsingPhotos.length})`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isReading}
+                            onClick={() =>
+                              onReparsePhotos(
+                                unparsedOrParsingPhotos.map((item) => item.photo.id),
+                                { forceAi: false }
+                              )
+                            }
+                            className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                          >
+                            Parse Unparsed Locally ({unparsedOrParsingPhotos.length})
+                          </button>
+                        </>
+                      ) : onReparsePhotos ? (
                         <button
                           type="button"
                           disabled={isReading}
                           onClick={() =>
                             onReparsePhotos(
-                              unparsedOrParsingPhotos.map((item) => item.photo.id),
+                              photos.map((p) => p.id),
                               { forceAi: true }
                             )
                           }
@@ -1226,40 +1414,54 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         >
                           {isReading
                             ? "Parsing…"
-                            : `Parse Unparsed with AI (${unparsedOrParsingPhotos.length})`}
+                            : `Re-parse All with AI (${photos.length})`}
                         </button>
-                        <button
-                          type="button"
-                          disabled={isReading}
-                          onClick={() =>
-                            onReparsePhotos(
-                              unparsedOrParsingPhotos.map((item) => item.photo.id),
-                              { forceAi: false }
-                            )
-                          }
-                          className="bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 disabled:cursor-not-allowed text-[#006EFF] border border-[#006EFF]/30 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
-                        >
-                          Parse Unparsed Locally ({unparsedOrParsingPhotos.length})
-                        </button>
-                      </>
-                    ) : onReparsePhotos ? (
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* Batch Category / Schedule C Section + Mark Verified Row */}
+                  {onBulkUpdatePhotos && selectedParsedIds.length > 0 && (
+                    <div className="pt-2 border-t border-[#006EFF]/10 flex flex-wrap items-center gap-2 bg-emerald-50/50 -mx-6 px-6 py-2 -mb-3">
+                      <span className="text-[12px] font-medium text-emerald-900">
+                        Bulk set category &amp; verify ({selectedParsedIds.length} parsed):
+                      </span>
+                      <select
+                        value={bulkCategory}
+                        onChange={(e) => setBulkCategory(e.target.value)}
+                        aria-label="Bulk assign category"
+                        className="bg-white text-[#006EFF] border border-[#006EFF]/25 rounded-[7px] px-2.5 py-1 text-[12px] font-medium outline-none"
+                      >
+                        <option value="">Keep current category</option>
+                        {CATEGORIES.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        value={bulkScheduleCLine}
+                        onChange={(e) => setBulkScheduleCLine(e.target.value)}
+                        aria-label="Bulk assign Schedule C section"
+                        className="bg-white text-[#006EFF] border border-[#006EFF]/25 rounded-[7px] px-2.5 py-1 text-[12px] font-medium outline-none max-w-[230px]"
+                      >
+                        <option value="">Keep current Schedule C section</option>
+                        {SCHEDULE_C_SECTIONS.map((sec) => (
+                          <option key={sec.line} value={String(sec.line)}>
+                            {sec.line}. {sec.name}
+                          </option>
+                        ))}
+                      </select>
                       <button
                         type="button"
-                        disabled={isReading}
-                        onClick={() =>
-                          onReparsePhotos(
-                            photos.map((p) => p.id),
-                            { forceAi: true }
-                          )
-                        }
-                        className="bg-[#006EFF] hover:bg-[#0052cc] disabled:opacity-50 disabled:cursor-not-allowed text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                        disabled={!bulkCategory && !bulkScheduleCLine}
+                        onClick={() => handleBulkVerify(true, true)}
+                        className="bg-emerald-700 hover:bg-emerald-800 disabled:opacity-45 disabled:cursor-not-allowed text-white px-3 py-1 rounded-[7px] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
                       >
-                        {isReading
-                          ? "Parsing…"
-                          : `Re-parse All with AI (${photos.length})`}
+                        Apply Category &amp; Mark Verified ({selectedParsedIds.length})
                       </button>
-                    ) : null}
-                  </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1309,6 +1511,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         isParsing,
                         isError,
                         isUnparsed,
+                        isVerified,
                         photoTotal,
                       }) => {
                         const isPdf =
@@ -1324,11 +1527,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             className={`group bg-[#F2F7FF]/70 rounded-[12px] border overflow-hidden cursor-pointer transition shadow-xs flex flex-col ${
                               isSelected
                                 ? "border-[#006EFF] ring-2 ring-[#006EFF]"
+                                : isVerified
+                                ? "border-emerald-300 hover:border-emerald-500"
                                 : "border-[#006EFF]/20 hover:border-[#006EFF]"
                             }`}
                           >
                             {/* Thumbnail Preview Area */}
-                            <div className="w-full h-44 bg-black/5 relative overflow-hidden flex items-center justify-center">
+                            <div className="w-full h-44 shrink-0 bg-black/5 relative overflow-hidden flex items-center justify-center">
                               {isPdf ? (
                                 <div className="flex flex-col items-center justify-center text-[#006EFF] px-3 text-center">
                                   <span className="font-mono text-[12px] bg-[#006EFF] text-white px-2.5 py-0.5 rounded">
@@ -1366,29 +1571,36 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 </span>
                               </div>
 
-                              {isParsing ? (
-                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-amber-500 text-white">
-                                  Parsing…
-                                </span>
-                              ) : isError ? (
-                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-red-600 text-white">
-                                  Parse Error
-                                </span>
-                              ) : isUnparsed ? (
-                                <span className="absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium bg-slate-700 text-white">
-                                  Unparsed
-                                </span>
-                              ) : firstMethod ? (
-                                <span
-                                  className={`absolute top-2 right-2 text-[10.5px] px-2 py-0.5 rounded font-medium ${
-                                    firstMethod === "ai_fallback"
-                                      ? "bg-blue-600 text-white"
-                                      : "bg-emerald-600 text-white"
-                                  }`}
-                                >
-                                  {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
-                                </span>
-                              ) : null}
+                              <div className="absolute top-2 right-2 flex items-center gap-1">
+                                {isVerified && (
+                                  <span className="text-[10.5px] px-2 py-0.5 rounded font-medium bg-emerald-600 text-white shadow-xs">
+                                    ✓ Verified
+                                  </span>
+                                )}
+                                {isParsing ? (
+                                  <span className="text-[10.5px] px-2 py-0.5 rounded font-medium bg-amber-500 text-white">
+                                    Parsing…
+                                  </span>
+                                ) : isError ? (
+                                  <span className="text-[10.5px] px-2 py-0.5 rounded font-medium bg-red-600 text-white">
+                                    Parse Error
+                                  </span>
+                                ) : isUnparsed ? (
+                                  <span className="text-[10.5px] px-2 py-0.5 rounded font-medium bg-slate-700 text-white">
+                                    Unparsed
+                                  </span>
+                                ) : firstMethod ? (
+                                  <span
+                                    className={`text-[10.5px] px-2 py-0.5 rounded font-medium ${
+                                      firstMethod === "ai_fallback"
+                                        ? "bg-blue-600 text-white"
+                                        : "bg-emerald-700 text-white"
+                                    }`}
+                                  >
+                                    {firstMethod === "ai_fallback" ? "AI Free" : "Local"}
+                                  </span>
+                                ) : null}
+                              </div>
 
                               {/* Zoom & Rotate overlay controls */}
                               <div
@@ -1493,14 +1705,31 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 )}
 
                                 <div className="flex items-center justify-between gap-2">
-                                  <div className="flex items-center gap-2.5">
+                                  <div className="flex flex-wrap items-center gap-2">
                                     <button
                                       type="button"
                                       onClick={() => handleInspectPhoto(photo)}
-                                      className="shoebox-link text-[12.5px] text-[#006EFF] font-medium cursor-pointer"
+                                      className="shoebox-link text-[12px] text-[#006EFF] font-medium cursor-pointer"
                                     >
-                                      Inspect / Edit
+                                      Inspect
                                     </button>
+                                    {primaryRow && onBulkUpdatePhotos && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          onBulkUpdatePhotos([photo.id], {
+                                            checked: !isVerified,
+                                          })
+                                        }
+                                        className={`text-[11px] px-2 py-0.5 rounded font-medium cursor-pointer transition border ${
+                                          isVerified
+                                            ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
+                                            : "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600"
+                                        }`}
+                                      >
+                                        {isVerified ? "✓ Verified" : "✓ Verify"}
+                                      </button>
+                                    )}
                                     {onReparsePhotos && (
                                       <button
                                         type="button"
@@ -1508,7 +1737,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                         onClick={() =>
                                           onReparsePhotos([photo.id], { forceAi: true })
                                         }
-                                        className="text-[11.5px] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 text-[#006EFF] border border-[#006EFF]/25 px-2 py-0.5 rounded font-medium cursor-pointer transition"
+                                        className="text-[11px] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 text-[#006EFF] border border-[#006EFF]/25 px-2 py-0.5 rounded font-medium cursor-pointer transition"
                                       >
                                         {isUnparsed ? "Parse AI" : "Re-parse"}
                                       </button>
@@ -1672,15 +1901,26 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               </select>
                             </td>
                             <td className="py-3 px-4">
-                              <span
-                                className={`inline-block text-[11.5px] font-medium px-2 py-0.5 rounded ${
-                                  row.parse_method === "ai_fallback"
-                                    ? "bg-blue-100 text-[#006EFF]"
-                                    : "bg-emerald-50 text-emerald-800 border border-emerald-200"
-                                }`}
-                              >
-                                {getParseMethodLabel(row.parse_method)}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {row.checked || !row.needs_check ? (
+                                  <span className="inline-block text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                    ✓ Verified
+                                  </span>
+                                ) : (
+                                  <span className="inline-block text-[11px] font-medium px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                                    Needs Check
+                                  </span>
+                                )}
+                                <span
+                                  className={`inline-block text-[11px] font-medium px-2 py-0.5 rounded ${
+                                    row.parse_method === "ai_fallback"
+                                      ? "bg-blue-100 text-[#006EFF]"
+                                      : "bg-slate-100 text-slate-700"
+                                  }`}
+                                >
+                                  {getParseMethodLabel(row.parse_method)}
+                                </span>
+                              </div>
                             </td>
                             <td className="py-3 px-4 text-right font-medium tabular-nums text-[#006EFF]">
                               {formatCurrencyAmount(
@@ -1694,7 +1934,25 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               className="py-3 px-4 text-right whitespace-nowrap"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <div className="inline-flex items-center justify-end gap-3">
+                              <div className="inline-flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpdateRow(row.row, (prev) => ({
+                                      ...prev,
+                                      checked: !(row.checked || !row.needs_check),
+                                    }))
+                                  }
+                                  className={`text-[12px] px-2 py-1 rounded font-medium cursor-pointer border ${
+                                    row.checked || !row.needs_check
+                                      ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
+                                      : "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600"
+                                  }`}
+                                >
+                                  {row.checked || !row.needs_check
+                                    ? "✓ Verified"
+                                    : "✓ Verify"}
+                                </button>
                                 {matchedPhoto && onReparsePhotos && (
                                   <button
                                     type="button"
@@ -1766,6 +2024,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       {categoryFilter === "all" &&
                         sectionFilter === "all" &&
                         receiptsFilter !== "needs_check" &&
+                        receiptsFilter !== "verified" &&
                         unparsedOrParsingPhotos
                           .filter(({ photo }) => {
                             const q = searchQuery.trim().toLowerCase();
@@ -1925,6 +2184,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     const catRows = filteredRows.filter(
                       (r) => !r.excluded && r.category === cat
                     );
+                    const verifiedCatCount = catRows.filter(
+                      (r) => r.checked || !r.needs_check
+                    ).length;
+                    const needsCheckCatCount = catRows.length - verifiedCatCount;
                     const catTotal = catRows.reduce(
                       (sum, r) =>
                         sum +
@@ -1945,9 +2208,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         className="text-left bg-[#F2F7FF]/60 hover:bg-[#E5F0FF] p-5 rounded-[12px] border border-[#006EFF]/15 hover:border-[#006EFF]/40 flex flex-col justify-between transition cursor-pointer"
                       >
                         <div>
-                          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
-                            {cat}
-                          </span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
+                              {cat}
+                            </span>
+                            {catRows.length > 0 && needsCheckCatCount === 0 && (
+                              <span className="text-[10.5px] font-medium bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">
+                                ✓ All checked
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[26px] font-medium text-[#006EFF] mt-1 tabular-nums">
                             {formatCurrencyAmount(
                               catTotal,
@@ -1955,10 +2225,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             )}
                           </div>
                         </div>
-                        <span className="text-[12.5px] text-[#006EFF]/75 mt-2">
-                          {catRows.length}{" "}
-                          {catRows.length === 1 ? "receipt" : "receipts"} →
-                        </span>
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-[12px] text-[#006EFF]/75 mt-2">
+                          <span>
+                            {catRows.length}{" "}
+                            {catRows.length === 1 ? "receipt" : "receipts"} →
+                          </span>
+                          {catRows.length > 0 && (
+                            <span
+                              className={
+                                needsCheckCatCount === 0
+                                  ? "text-emerald-700 font-medium"
+                                  : "text-amber-700 font-medium"
+                              }
+                            >
+                              {verifiedCatCount}/{catRows.length} verified
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}

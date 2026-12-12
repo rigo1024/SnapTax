@@ -781,12 +781,7 @@ export function computeShoeboxEngine(
     }
 
     // Determine if this row counts towards "N to check"
-    // If the user explicitly marked the row checked in ProofPanel (and it has a valid total & box), clear its check status
-    const hasBlockingUnresolvedError =
-      tipMismatch ||
-      (row.printed_total === null && row.final_total === null) ||
-      !isBoxValid(row.box_2d);
-
+    // If the user explicitly marked the row verified/checked, clear its needs_check status.
     const rawNeedsCheck =
       tipMismatch ||
       allFlags.some(
@@ -799,9 +794,7 @@ export function computeShoeboxEngine(
           f.type === "not_a_receipt"
       );
 
-    const needsCheck = row.checked
-      ? hasBlockingUnresolvedError
-      : rawNeedsCheck;
+    const needsCheck = row.checked ? false : rawNeedsCheck;
 
     // Choose concise primary flag label for the receipt list row
     let primaryFlagLabel: string | null = null;
