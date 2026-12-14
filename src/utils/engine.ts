@@ -1,13 +1,17 @@
 import type {
+  AuditHistoryEntry,
   ComputedRow,
+  DuplicateClassification,
   IngestionSourceType,
   MerchantTileData,
+  PersistedPhotoMeta,
   PositionedTile,
   ReceiptCategory,
   ReceiptFlag,
   ReceiptRow,
   ReconciliationResult,
   TileColorToken,
+  VerificationStatus,
 } from "../types";
 
 import {
@@ -228,41 +232,296 @@ export function areDatesWithinOneDay(d1: string | null, d2: string | null): bool
   return diffDays <= 1.1;
 }
 
+export function appendAuditEntry(
+  row: ReceiptRow,
+  action: string,
+  details: string,
+  previous?: Record<string, unknown>,
+  next?: Record<string, unknown>
+): AuditHistoryEntry[] {
+  const existing = Array.isArray(row.audit_history) ? row.audit_history : [];
+  const entry: AuditHistoryEntry = {
+    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    timestamp: Date.now(),
+    action,
+    details,
+    previous,
+    next,
+  };
+  return [...existing, entry].slice(-50);
+}
+
 /**
- * Verifies model-suggested duplicate pairs in code AND checks all row pairs
- * using B1 rule: same amount, date within 1 day, similar merchant.
+ * Single source of truth for row verification across the entire app.
+ * - Explicit `manual_review_override === true` ALWAYS overrides AI confidence & history.
+ * - Explicit `verified === false` ALWAYS overrides AI confidence & fallback logic.
+ * - Explicit `verified === true` or legacy `checked === true` marks verified (unless overridden).
+ * - Untouched legacy rows (`verified == null && checked !== true`) preserve prior behavior
+ *   without bulk-reverifying or altering existing receipts.
+ */
+export function resolveRowVerification(
+  row: ReceiptRow,
+  rawNeedsCheck: boolean
+): {
+  isVerified: boolean;
+  needsCheck: boolean;
+  status: VerificationStatus;
+} {
+  if (row.manual_review_override === true) {
+    return {
+      isVerified: false,
+      needsCheck: true,
+      status: "manual_review",
+    };
+  }
+  if (row.verified === false) {
+    return {
+      isVerified: false,
+      needsCheck: true,
+      status: "unverified",
+    };
+  }
+  if (row.verified === true || row.checked === true) {
+    return {
+      isVerified: true,
+      needsCheck: false,
+      status: "verified",
+    };
+  }
+  if (!rawNeedsCheck) {
+    return {
+      isVerified: true,
+      needsCheck: false,
+      status: "verified",
+    };
+  }
+  return {
+    isVerified: false,
+    needsCheck: true,
+    status: "unverified",
+  };
+}
+
+export function computeBoxOverlapRatio(
+  a: [number, number, number, number],
+  b: [number, number, number, number]
+): number {
+  if (!isBoxValid(a) || !isBoxValid(b)) return 0;
+  const interY = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+  const interX = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const interArea = interY * interX;
+  if (interArea <= 0) return 0;
+  const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+  const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+  return interArea / Math.min(areaA, areaB);
+}
+
+function normalizeReceiptNumber(val: string | null | undefined): string | null {
+  if (!val) return null;
+  const cleaned = val
+    .toUpperCase()
+    .replace(/^(INV|INVOICE|REC|RECEIPT|TXN|TRANS|ORDER|CHECK|CHK|REF|#|\s|[:.-])+/i, "")
+    .replace(/[^A-Z0-9]/g, "")
+    .trim();
+  return cleaned.length >= 3 ? cleaned : null;
+}
+
+function parseTimeToMinutes(t: string | null | undefined): number | null {
+  if (!t) return null;
+  const m = t.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?$/i);
+  if (!m) return null;
+  let hh = Number(m[1]);
+  const mm = Number(m[2]);
+  const ampm = m[4]?.toLowerCase();
+  if (ampm === "pm" && hh < 12) hh += 12;
+  if (ampm === "am" && hh === 12) hh = 0;
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return hh * 60 + mm;
+}
+
+function isLikelyRestaurant(row: ReceiptRow): boolean {
+  if (row.category === "Meals") return true;
+  const m = (row.merchant || "").toLowerCase();
+  return /(restaurant|cafe|coffee|bistro|grill|bar|diner|pizza|sushi|taco|bbq|steak|bakery|kitchen|cantina|pub|deli|burger)/.test(
+    m
+  );
+}
+
+export function getDuplicateClassificationLabel(
+  cls?: DuplicateClassification | null
+): string {
+  switch (cls) {
+    case "repeated_ocr_extraction":
+      return "Repeated OCR Extraction";
+    case "exact_duplicate":
+      return "Exact Duplicate";
+    case "subtotal_vs_total":
+      return "Subtotal / Tax vs Final Total";
+    case "tip_adjustment":
+      return "Pre-Tip vs Post-Tip Receipt";
+    case "different_amount_review":
+      return "Different Amount — Manual Review";
+    case "multi_receipt_photo":
+      return "Multiple Receipts in Photo";
+    case "separate_purchase":
+      return "Separate Purchase";
+    default:
+      return "Possible Duplicate";
+  }
+}
+
+export interface DuplicatePhotoMetaHint {
+  id: string;
+  name?: string;
+  byteSize?: number;
+  width?: number;
+  height?: number;
+}
+
+/**
+ * Multi-signal duplicate detection & classification engine.
+ * Compares: exact amount, merchant, date & time, receipt/invoice number,
+ * image similarity, and receipt bounding boxes.
+ *
+ * Strictly distinguishes:
+ * - Separate purchases (NOT flagged)
+ * - Multiple physical receipts in one photo (non-overlapping boxes -> NOT flagged)
+ * - Repeated OCR extractions (same photo, overlapping box, matching amount)
+ * - Subtotals/taxes vs final totals (manual review, NEVER auto-excluded)
+ * - Restaurant pre-tip vs post-tip receipts (manual review)
+ * - Different amounts in overlapping OCR region (manual review, NOT auto-confirmed)
+ *
+ * Always respects user pairwise overrides (`not_duplicate_of_ids`, `duplicate_resolution`).
  */
 export function applyCodeVerifiedDuplicates(
   rows: ReceiptRow[],
-  modelDuplicates: Array<{ row: number; duplicate_of: number; reason: string }>
+  modelDuplicates: Array<{ row: number; duplicate_of: number; reason: string }>,
+  photoHints?: Array<Pick<PersistedPhotoMeta, "id" | "name" | "byteSize" | "width" | "height">>
 ): ReceiptRow[] {
+  const photoMetaById = new Map<string, DuplicatePhotoMetaHint>();
+  if (Array.isArray(photoHints)) {
+    for (const p of photoHints) {
+      if (p?.id) photoMetaById.set(p.id, p);
+    }
+  }
+
   const byRowNum = new Map<number, ReceiptRow>();
-  rows.forEach((r) =>
-    byRowNum.set(r.row, {
+  const byRowId = new Map<string, ReceiptRow>();
+
+  rows.forEach((r) => {
+    const cleanRow: ReceiptRow = {
       ...r,
+      // Only strip system-generated auto-duplicate flags; preserve all manual/model flags & overrides
       flags: (r.flags || []).filter(
         (f) =>
           f.type !== "cross_source_duplicate" &&
-          !(f.type === "possible_duplicate" && f.source === "code")
+          !(
+            f.type === "possible_duplicate" &&
+            f.source === "code" &&
+            f.note !== "Marked for manual duplicate review"
+          )
       ),
       duplicate_of: null,
+      duplicate_of_id: null,
       duplicate_reason: null,
-    })
-  );
+      duplicate_confidence: null,
+      duplicate_classification: null,
+      duplicate_explanation: null,
+    };
+    byRowNum.set(cleanRow.row, cleanRow);
+    byRowId.set(cleanRow.id, cleanRow);
+  });
 
   const getEffectiveTotal = (r: ReceiptRow): number | null => {
-    if (r.printed_total !== null && r.handwritten_tip !== null && r.handwritten_tip > 0) {
+    if (
+      r.printed_total !== null &&
+      r.handwritten_tip !== null &&
+      r.handwritten_tip > 0
+    ) {
       return Number((r.printed_total + r.handwritten_tip).toFixed(2));
     }
     return r.final_total ?? r.printed_total ?? null;
   };
 
-  const markDuplicatePair = (
+  const isPairSuppressedByUser = (a: ReceiptRow, b: ReceiptRow): boolean => {
+    if (
+      b.duplicate_resolution === "not_duplicate" ||
+      b.duplicate_resolution === "keep_both"
+    ) {
+      if (!b.not_duplicate_of_ids || b.not_duplicate_of_ids.length === 0) {
+        return true;
+      }
+    }
+    if (b.not_duplicate_of_ids?.includes(a.id)) return true;
+    if (a.not_duplicate_of_ids?.includes(b.id)) return true;
+    return false;
+  };
+
+  const areImagesSimilar = (a: ReceiptRow, b: ReceiptRow): {
+    samePhoto: boolean;
+    similarImageFile: boolean;
+    detail: string | null;
+  } => {
+    const samePhoto =
+      a.source_photo_id && b.source_photo_id
+        ? a.source_photo_id === b.source_photo_id
+        : a.photo_index === b.photo_index;
+    if (samePhoto) {
+      return {
+        samePhoto: true,
+        similarImageFile: true,
+        detail: `Both entries come from Photo #${a.photo_index}`,
+      };
+    }
+    const metaA = a.source_photo_id ? photoMetaById.get(a.source_photo_id) : undefined;
+    const metaB = b.source_photo_id ? photoMetaById.get(b.source_photo_id) : undefined;
+    if (metaA && metaB) {
+      const sameDims =
+        Boolean(metaA.width && metaA.height && metaB.width && metaB.height) &&
+        metaA.width === metaB.width &&
+        metaA.height === metaB.height;
+      const sameBytes =
+        Boolean(metaA.byteSize && metaB.byteSize) &&
+        Math.abs(metaA.byteSize! - metaB.byteSize!) <= 128;
+      const sameName =
+        Boolean(metaA.name && metaB.name) &&
+        metaA.name!.trim().toLowerCase() === metaB.name!.trim().toLowerCase();
+      if ((sameDims && sameBytes) || (sameName && sameBytes)) {
+        return {
+          samePhoto: false,
+          similarImageFile: true,
+          detail: `Identical image file signature (${metaA.width ?? "?"}×${metaA.height ?? "?"}, ${metaA.byteSize ?? "?"} bytes)`,
+        };
+      }
+    }
+    return { samePhoto: false, similarImageFile: false, detail: null };
+  };
+
+  const applyCandidateMatch = (
     earlier: ReceiptRow,
     later: ReceiptRow,
-    fallbackReason: string
+    result: {
+      classification: DuplicateClassification;
+      confidence: number;
+      reason: string;
+      explanations: string[];
+    }
   ) => {
+    // Keep highest-confidence match if later already has a weaker match
+    if (
+      later.duplicate_of !== null &&
+      later.duplicate_of !== undefined &&
+      (later.duplicate_confidence ?? 0) >= result.confidence
+    ) {
+      return;
+    }
+
     later.duplicate_of = earlier.row;
+    later.duplicate_of_id = earlier.id;
+    later.duplicate_confidence = Math.max(1, Math.min(99, Math.round(result.confidence)));
+    later.duplicate_classification = result.classification;
+    later.duplicate_explanation = result.explanations;
+
     if (isCrossSourceDuplicatePair(earlier, later)) {
       const crossNote = `Cross-source duplicate of #${earlier.row} (${formatSourceShort(
         earlier
@@ -277,11 +536,251 @@ export function applyCodeVerifiedDuplicates(
         },
       ];
     } else {
-      later.duplicate_reason = fallbackReason;
+      later.duplicate_reason = result.reason;
     }
   };
 
-  // 1. Check model-suggested duplicate pairs with B1 code verification
+  const evaluatePair = (
+    earlier: ReceiptRow,
+    later: ReceiptRow,
+    modelHintReason?: string
+  ): {
+    classification: DuplicateClassification;
+    confidence: number;
+    reason: string;
+    explanations: string[];
+  } | null => {
+    if (isPairSuppressedByUser(earlier, later)) return null;
+
+    const amtA = getEffectiveTotal(earlier);
+    const amtB = getEffectiveTotal(later);
+    if (amtA === null || amtB === null || (amtA <= 0 && amtB <= 0)) return null;
+
+    const amountDiff = Math.abs(amtA - amtB);
+    const sameAmount = amountDiff <= 0.01;
+    const sameCurrency =
+      (earlier.currency || "USD").toUpperCase().trim() ===
+      (later.currency || "USD").toUpperCase().trim();
+    if (!sameCurrency) return null;
+
+    const imgSim = areImagesSimilar(earlier, later);
+    const samePhoto = imgSim.samePhoto;
+    const bothBoxesValid = isBoxValid(earlier.box_2d) && isBoxValid(later.box_2d);
+    const boxOverlap = samePhoto
+      ? computeBoxOverlapRatio(earlier.box_2d, later.box_2d)
+      : 0;
+
+    // 1. Multiple physical receipts in one photograph: non-overlapping bounding boxes -> NOT duplicates!
+    if (samePhoto && bothBoxesValid && boxOverlap < 0.15) {
+      // Only consider if identical receipt number proves they are somehow the same document
+      const rnA = normalizeReceiptNumber(earlier.receipt_number);
+      const rnB = normalizeReceiptNumber(later.receipt_number);
+      if (!rnA || !rnB || rnA !== rnB) {
+        return null;
+      }
+    }
+
+    const simMerchant = areMerchantsSimilar(earlier.merchant, later.merchant);
+    const exactSameDate =
+      Boolean(earlier.date && later.date) &&
+      earlier.date!.trim() === later.date!.trim();
+    const closeDate =
+      earlier.date !== null &&
+      later.date !== null &&
+      areDatesWithinOneDay(earlier.date, later.date);
+    const differentDates =
+      Boolean(earlier.date && later.date) && !closeDate;
+
+    const minsA = parseTimeToMinutes(earlier.time);
+    const minsB = parseTimeToMinutes(later.time);
+    const timeDiffMins =
+      minsA !== null && minsB !== null ? Math.abs(minsA - minsB) : null;
+    const sameTime = timeDiffMins !== null && timeDiffMins <= 5;
+    const closeRestaurantTipTime =
+      timeDiffMins !== null &&
+      timeDiffMins <= 60 &&
+      !sameAmount &&
+      (isLikelyRestaurant(earlier) || isLikelyRestaurant(later));
+    const conflictingTime =
+      timeDiffMins !== null && timeDiffMins > 5 && !closeRestaurantTipTime;
+
+    const rnA = normalizeReceiptNumber(earlier.receipt_number);
+    const rnB = normalizeReceiptNumber(later.receipt_number);
+    const sameReceiptNum = Boolean(rnA && rnB && rnA === rnB);
+    const conflictingReceiptNum = Boolean(rnA && rnB && rnA !== rnB);
+
+    const conflictingCard =
+      Boolean(earlier.card_last4?.trim() && later.card_last4?.trim()) &&
+      earlier.card_last4!.trim() !== later.card_last4!.trim();
+
+    // 2. Hard proof of SEPARATE purchases (different dates, conflicting receipt numbers, or conflicting cards)
+    if (!samePhoto && (differentDates || conflictingReceiptNum || conflictingCard)) {
+      return null;
+    }
+    if (!samePhoto && conflictingTime && !sameReceiptNum) {
+      return null;
+    }
+    if (samePhoto && conflictingReceiptNum && boxOverlap < 0.35) {
+      return null;
+    }
+
+    const explanations: string[] = [];
+    if (imgSim.detail) explanations.push(imgSim.detail);
+    if (samePhoto && bothBoxesValid) {
+      explanations.push(`Receipt bounding boxes overlap by ${Math.round(boxOverlap * 100)}%`);
+    }
+    if (sameAmount) {
+      explanations.push(`Exact matching total: ${formatCurrencyAmount(amtA, "USD")}`);
+    } else {
+      explanations.push(
+        `Different amounts: ${formatCurrencyAmount(amtA, "USD")} vs ${formatCurrencyAmount(amtB, "USD")} (diff ${formatCurrencyAmount(amountDiff, "USD")})`
+      );
+    }
+    if (simMerchant) {
+      explanations.push(
+        `Matching merchant: "${earlier.merchant || "Unknown"}" / "${later.merchant || "Unknown"}"`
+      );
+    } else if (earlier.merchant || later.merchant) {
+      explanations.push(
+        `Different OCR merchant text: "${earlier.merchant || "None"}" vs "${later.merchant || "None"}"`
+      );
+    }
+    if (exactSameDate) {
+      explanations.push(`Same transaction date: ${earlier.date}`);
+    } else if (closeDate) {
+      explanations.push(`Dates within 1 day: ${earlier.date} vs ${later.date}`);
+    }
+    if (sameTime) {
+      explanations.push(`Matching transaction time: ${earlier.time}`);
+    }
+    if (sameReceiptNum) {
+      explanations.push(`Matching receipt/invoice #: ${rnA}`);
+    }
+    if (modelHintReason) {
+      explanations.push(`Model note: ${modelHintReason}`);
+    }
+
+    // 3. Same photo + exact matching amount + overlapping region (or similar merchant/receipt#) -> Repeated OCR extraction
+    if (samePhoto && sameAmount && (boxOverlap >= 0.35 || simMerchant || sameReceiptNum)) {
+      let confidence = 82;
+      if (boxOverlap >= 0.6) confidence += 10;
+      else if (boxOverlap >= 0.35) confidence += 6;
+      if (simMerchant) confidence += 4;
+      if (exactSameDate) confidence += 2;
+      if (sameReceiptNum) confidence += 5;
+      return {
+        classification: "repeated_ocr_extraction",
+        confidence: Math.min(99, confidence),
+        reason: `Repeated OCR extraction on Photo #${earlier.photo_index} (same total ${formatCurrencyAmount(amtA, "USD")} as row #${earlier.row})`,
+        explanations,
+      };
+    }
+
+    // 4. Exact duplicate across DIFFERENT photos (requires exact amount + close date + similar merchant OR identical image/receipt#)
+    if (
+      !samePhoto &&
+      sameAmount &&
+      (sameReceiptNum ||
+        (closeDate && simMerchant) ||
+        (imgSim.similarImageFile && (closeDate || simMerchant)))
+    ) {
+      let confidence = 78;
+      if (exactSameDate) confidence += 6;
+      if (sameTime) confidence += 8;
+      if (sameReceiptNum) confidence += 12;
+      if (imgSim.similarImageFile) confidence += 10;
+      if (simMerchant) confidence += 4;
+      return {
+        classification: "exact_duplicate",
+        confidence: Math.min(99, confidence),
+        reason: sameReceiptNum
+          ? `Exact duplicate of row #${earlier.row} (same total & receipt #${rnA})`
+          : `Possible duplicate of row #${earlier.row} (same merchant, date, and total ${formatCurrencyAmount(amtA, "USD")})`,
+        explanations,
+      };
+    }
+
+    // 5. DIFFERENT AMOUNTS — Never auto-classify as exact duplicate! Check specific financial relationships for manual review:
+    if (!sameAmount) {
+      const minAmt = Math.min(amtA, amtB);
+      const maxAmt = Math.max(amtA, amtB);
+      const taxA = earlier.tax ?? 0;
+      const taxB = later.tax ?? 0;
+      const tipA = earlier.handwritten_tip ?? 0;
+      const tipB = later.handwritten_tip ?? 0;
+      const sameTransactionContext =
+        (samePhoto && boxOverlap >= 0.3) ||
+        sameReceiptNum ||
+        (imgSim.similarImageFile && (closeDate || simMerchant)) ||
+        (exactSameDate && simMerchant && sameTime);
+
+      // 5a. Restaurant pre-tip vs post-tip (same merchant + close date, OR overlapping same photo)
+      const tipRatio = minAmt > 0 ? (maxAmt - minAmt) / minAmt : 0;
+      const matchesExplicitTip =
+        (tipA > 0 && Math.abs(minAmt + tipA - maxAmt) <= 0.05) ||
+        (tipB > 0 && Math.abs(minAmt + tipB - maxAmt) <= 0.05);
+      const isRestaurantTipPair =
+        (isLikelyRestaurant(earlier) || isLikelyRestaurant(later)) &&
+        (sameTransactionContext || (exactSameDate && simMerchant)) &&
+        minAmt >= 5 &&
+        (matchesExplicitTip || (tipRatio >= 0.08 && tipRatio <= 0.35));
+
+      if (isRestaurantTipPair) {
+        explanations.push(
+          matchesExplicitTip
+            ? "Amount difference matches the printed/handwritten tip amount"
+            : `Amount difference (+${Math.round(tipRatio * 100)}%) matches typical restaurant pre-tip vs post-tip range`
+        );
+        return {
+          classification: "tip_adjustment",
+          confidence: matchesExplicitTip ? 88 : 74,
+          reason: `Possible restaurant pre-tip vs post-tip reading of row #${earlier.row} (${formatCurrencyAmount(minAmt, "USD")} vs ${formatCurrencyAmount(maxAmt, "USD")}) — manual review required`,
+          explanations,
+        };
+      }
+
+      // 5b. Subtotal / tax / line-item vs final total
+      const matchesSubtotalPlusTax =
+        (taxA > 0 && Math.abs(minAmt + taxA - maxAmt) <= 0.05) ||
+        (taxB > 0 && Math.abs(minAmt + taxB - maxAmt) <= 0.05);
+      const isTaxOnlyExtraction =
+        (taxA > 0 && Math.abs(minAmt - taxA) <= 0.02) ||
+        (taxB > 0 && Math.abs(minAmt - taxB) <= 0.02);
+
+      if (sameTransactionContext && (matchesSubtotalPlusTax || isTaxOnlyExtraction)) {
+        explanations.push(
+          isTaxOnlyExtraction
+            ? "Smaller entry matches the tax line amount of the larger entry"
+            : "Smaller entry plus tax equals the larger final total (subtotal vs final total)"
+        );
+        return {
+          classification: "subtotal_vs_total",
+          confidence: matchesSubtotalPlusTax ? 86 : 82,
+          reason: isTaxOnlyExtraction
+            ? `Appears to be the tax line of row #${earlier.row} (${formatCurrencyAmount(minAmt, "USD")} vs ${formatCurrencyAmount(maxAmt, "USD")}) — manual review`
+            : `Appears to be subtotal vs final total of row #${earlier.row} (${formatCurrencyAmount(minAmt, "USD")} vs ${formatCurrencyAmount(maxAmt, "USD")}) — manual review`,
+          explanations,
+        };
+      }
+
+      // 5c. Overlapping bounding box on the SAME photo OR matching receipt # with different amounts -> Manual Review (alternate OCR reading)
+      if ((samePhoto && boxOverlap >= 0.35) || sameReceiptNum || imgSim.similarImageFile) {
+        explanations.push(
+          "Amounts differ — flagged for manual review rather than confirmed duplicate"
+        );
+        return {
+          classification: "different_amount_review",
+          confidence: sameReceiptNum ? 78 : boxOverlap >= 0.6 ? 72 : 64,
+          reason: `Alternate OCR amount on same receipt as row #${earlier.row} (${formatCurrencyAmount(amtA, "USD")} vs ${formatCurrencyAmount(amtB, "USD")}) — manual review`,
+          explanations,
+        };
+      }
+    }
+
+    return null;
+  };
+
+  // 1. Evaluate model-suggested duplicate pairs through code verification
   for (const cand of modelDuplicates) {
     const laterRowNum = Math.max(cand.row, cand.duplicate_of);
     const earlierRowNum = Math.min(cand.row, cand.duplicate_of);
@@ -291,104 +790,21 @@ export function applyCodeVerifiedDuplicates(
     const earlier = byRowNum.get(earlierRowNum);
     if (!later || !earlier) continue;
 
-    const amtA = getEffectiveTotal(later);
-    const amtB = getEffectiveTotal(earlier);
-    const sameAmount =
-      amtA !== null && amtB !== null && Math.abs(amtA - amtB) <= 0.01;
-    const sameCurrency =
-      !earlier.currency ||
-      !later.currency ||
-      earlier.currency.toUpperCase().trim() ===
-        later.currency.toUpperCase().trim();
-    const closeDate = areDatesWithinOneDay(later.date, earlier.date);
-    const simMerchant = areMerchantsSimilar(later.merchant, earlier.merchant);
-
-    if (sameAmount && sameCurrency && closeDate && simMerchant) {
-      markDuplicatePair(
-        earlier,
-        later,
-        cand.reason || `Same merchant, date and total as #${earlier.row}`
-      );
+    const match = evaluatePair(earlier, later, cand.reason);
+    if (match) {
+      applyCandidateMatch(earlier, later, match);
     }
   }
 
-  const computeBoxOverlapRatio = (
-    a: [number, number, number, number],
-    b: [number, number, number, number]
-  ): number => {
-    const interY = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
-    const interX = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
-    const interArea = interY * interX;
-    if (interArea <= 0) return 0;
-    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
-    const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
-    return interArea / Math.min(areaA, areaB);
-  };
-
-  // 2. Deterministic fallback pass across all pairs in case model missed an obvious duplicate
+  // 2. Deterministic multi-signal pass across all row pairs
   const sortedRows = Array.from(byRowNum.values()).sort((a, b) => a.row - b.row);
   for (let i = 0; i < sortedRows.length; i++) {
     for (let j = i + 1; j < sortedRows.length; j++) {
       const earlier = sortedRows[i];
       const later = sortedRows[j];
-      if (later.duplicate_of) continue;
-
-      const amtA = getEffectiveTotal(earlier);
-      const amtB = getEffectiveTotal(later);
-      if (amtA === null || amtB === null || amtA <= 0) continue;
-
-      const sameAmount = Math.abs(amtA - amtB) <= 0.01;
-      const sameCurrency =
-        (earlier.currency || "USD").toUpperCase().trim() ===
-        (later.currency || "USD").toUpperCase().trim();
-      const closeDate =
-        earlier.date !== null &&
-        later.date !== null &&
-        areDatesWithinOneDay(earlier.date, later.date);
-      const simMerchant = areMerchantsSimilar(earlier.merchant, later.merchant);
-
-      const samePhoto =
-        earlier.source_photo_id && later.source_photo_id
-          ? earlier.source_photo_id === later.source_photo_id
-          : earlier.photo_index === later.photo_index;
-
-      const boxOverlap = samePhoto
-        ? computeBoxOverlapRatio(earlier.box_2d, later.box_2d)
-        : 0;
-
-      // Same photo repeated reading (e.g. single invoice extracted 2x-9x on the same image)
-      if (
-        samePhoto &&
-        sameAmount &&
-        (boxOverlap >= 0.35 || simMerchant || (closeDate && !earlier.excluded && !later.excluded))
-      ) {
-        markDuplicatePair(
-          earlier,
-          later,
-          `Repeated entry on Photo #${earlier.photo_index} (same total as row #${earlier.row})`
-        );
-        continue;
-      }
-
-      const conflictingTime =
-        Boolean(earlier.time?.trim() && later.time?.trim()) &&
-        earlier.time!.trim() !== later.time!.trim();
-      const conflictingCard =
-        Boolean(earlier.card_last4?.trim() && later.card_last4?.trim()) &&
-        earlier.card_last4!.trim() !== later.card_last4!.trim();
-
-      // If in different photos (or same time) without conflicting time/card
-      const sameTimeOrDiffPhoto =
-        !conflictingTime &&
-        !conflictingCard &&
-        (!samePhoto || (earlier.time !== null && earlier.time === later.time));
-
-      if (sameAmount && sameCurrency && closeDate && simMerchant && sameTimeOrDiffPhoto) {
-        markDuplicatePair(
-          earlier,
-          later,
-          `Same merchant, date, and total as row #${earlier.row}`
-        );
+      const match = evaluatePair(earlier, later);
+      if (match) {
+        applyCandidateMatch(earlier, later, match);
       }
     }
   }
@@ -764,9 +1180,10 @@ export function computeShoeboxEngine(
       if (
         (mf.type === "possible_duplicate" ||
           mf.type === "cross_source_duplicate") &&
-        !row.duplicate_of
+        !row.duplicate_of &&
+        mf.note !== "Marked for manual duplicate review"
       ) {
-        // Ignore unverified model duplicate claims; only show code-verified duplicates
+        // Ignore unverified model duplicate claims; preserve code-verified duplicates and explicit user review flags
         continue;
       }
       const alreadyPresent = allFlags.some(
@@ -779,8 +1196,7 @@ export function computeShoeboxEngine(
       }
     }
 
-    // Determine if this row counts towards "N to check"
-    // If the user explicitly marked the row verified/checked, clear its needs_check status.
+    // Determine raw check signals and resolve explicit verification state (manual_review_override & verified=false ALWAYS win)
     const rawNeedsCheck =
       tipMismatch ||
       allFlags.some(
@@ -793,16 +1209,24 @@ export function computeShoeboxEngine(
           f.type === "not_a_receipt"
       );
 
-    const needsCheck = row.checked ? false : rawNeedsCheck;
+    const verification = resolveRowVerification(row, rawNeedsCheck);
+    const needsCheck = verification.needsCheck;
+    const isVerified = verification.isVerified;
+    const verificationStatus = verification.status;
 
     // Choose concise primary flag label for the receipt list row
     let primaryFlagLabel: string | null = null;
-    if (allFlags.some((f) => f.type === "cross_source_duplicate")) {
+    if (row.manual_review_override === true) {
+      primaryFlagLabel = row.manual_review_reason || "Marked for manual review";
+    } else if (allFlags.some((f) => f.type === "cross_source_duplicate")) {
       primaryFlagLabel = row.duplicate_of
         ? `Cross-source duplicate of #${row.duplicate_of}`
         : "Cross-source duplicate";
     } else if (row.duplicate_of) {
-      primaryFlagLabel = `possible duplicate of #${row.duplicate_of}`;
+      const clsLabel = getDuplicateClassificationLabel(row.duplicate_classification);
+      primaryFlagLabel = row.duplicate_confidence
+        ? `${clsLabel} (#${row.duplicate_of} · ${row.duplicate_confidence}%)`
+        : `${clsLabel} (#${row.duplicate_of})`;
     } else if (tipMismatch) {
       primaryFlagLabel = `check: tip sum (${formatCurrencyAmount(
         codeCalculatedTotal,
@@ -834,6 +1258,8 @@ export function computeShoeboxEngine(
       primaryFlagLabel = "check: not a receipt";
     } else if (allFlags.some((f) => f.type === "missing_tax_invoice")) {
       primaryFlagLabel = "Missing tax invoice";
+    } else if (row.verified === false) {
+      primaryFlagLabel = "Unverified — needs review";
     }
 
     // User-entered conversion (B5: "Conversion only if the user enters a rate and a date; show both on the row.")
@@ -869,13 +1295,30 @@ export function computeShoeboxEngine(
       converted_main_total: convertedMainTotal,
       all_flags: allFlags,
       needs_check: needsCheck,
+      is_verified: isVerified,
+      verification_status: verificationStatus,
       primary_flag_label: primaryFlagLabel,
     };
   });
 
-  // Compute main-currency totals, category totals, and foreign-currency totals in minor units (cents)
+  // Compute main-currency totals, verified totals, unverified totals, category totals, and foreign-currency totals in minor units (cents)
   let sumOfRowsCents = 0;
+  let verifiedTotalCents = 0;
+  let unverifiedTotalCents = 0;
+  let verifiedReceiptsCount = 0;
+  let unverifiedReceiptsCount = 0;
+  let excludedReceiptsCount = 0;
+
   const categoryTotalsCents: Record<ReceiptCategory, number> = {
+    Meals: 0,
+    "Fuel & Auto": 0,
+    Travel: 0,
+    Lodging: 0,
+    "Supplies & Tools": 0,
+    "Office & Utilities": 0,
+    Other: 0,
+  };
+  const verifiedCategoryTotalsCents: Record<ReceiptCategory, number> = {
     Meals: 0,
     "Fuel & Auto": 0,
     Travel: 0,
@@ -888,17 +1331,30 @@ export function computeShoeboxEngine(
   const foreignMap = new Map<string, { totalCents: number; count: number }>();
 
   for (const r of computedRows) {
-    if (r.excluded) continue;
+    if (r.excluded) {
+      excludedReceiptsCount++;
+      continue;
+    }
 
     // Does it participate in main currency total?
+    let mainCents: number | null = null;
     if (!r.is_foreign) {
-      const cents = toMinorUnits(r.code_calculated_total, mainCurrency);
-      sumOfRowsCents += cents;
-      categoryTotalsCents[r.category] += cents;
+      mainCents = toMinorUnits(r.code_calculated_total, mainCurrency);
     } else if (r.converted_main_total !== null) {
-      const cents = toMinorUnits(r.converted_main_total, mainCurrency);
-      sumOfRowsCents += cents;
-      categoryTotalsCents[r.category] += cents;
+      mainCents = toMinorUnits(r.converted_main_total, mainCurrency);
+    }
+
+    if (mainCents !== null) {
+      sumOfRowsCents += mainCents;
+      categoryTotalsCents[r.category] += mainCents;
+      if (r.is_verified) {
+        verifiedTotalCents += mainCents;
+        verifiedReceiptsCount++;
+        verifiedCategoryTotalsCents[r.category] += mainCents;
+      } else {
+        unverifiedTotalCents += mainCents;
+        unverifiedReceiptsCount++;
+      }
     } else {
       const fCents = toMinorUnits(r.code_calculated_total, r.effective_currency);
       const prev = foreignMap.get(r.effective_currency) || {
@@ -1154,7 +1610,15 @@ export function computeShoeboxEngine(
       mainCurrency,
       mainTotalCents: sumOfRowsCents,
       mainTotalAmount: fromMinorUnits(sumOfRowsCents, mainCurrency),
+      verifiedTotalCents,
+      verifiedTotalAmount: fromMinorUnits(verifiedTotalCents, mainCurrency),
+      verifiedReceiptsCount,
+      unverifiedTotalCents,
+      unverifiedTotalAmount: fromMinorUnits(unverifiedTotalCents, mainCurrency),
+      unverifiedReceiptsCount,
+      excludedReceiptsCount,
       categoryTotalsCents,
+      verifiedCategoryTotalsCents,
       sourceCounts,
       crossSourceDuplicatesCount,
       missingTaxInvoiceCount,

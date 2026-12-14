@@ -4,6 +4,7 @@ import { usePrefersReducedMotion } from "./components/MotionPrimitives";
 import { ResultsView } from "./components/ResultsView";
 import { WorkspaceSyncModal } from "./components/WorkspaceSyncModal";
 import type {
+  AuditHistoryEntry,
   FailedBatchInfo,
   PersistedSessionState,
   RawReceiptFromModel,
@@ -27,10 +28,12 @@ import {
   uploadPhotoPayloadToServer,
 } from "./utils/localSessionStore";
 import {
+  appendAuditEntry,
   applyCodeVerifiedDuplicates,
   computeShoeboxEngine,
   isBoxValid,
 } from "./utils/engine";
+import type { DuplicateReviewAction } from "./components/DuplicateReviewModal";
 import {
   findLearnedVendorRule,
   inferScheduleCLine,
@@ -128,6 +131,10 @@ function mergeVendorRuleMaps(
   return merged;
 }
 
+function nextRowTimestamp(prev?: { updatedAt?: number }): number {
+  return Math.max((prev?.updatedAt ?? 0) + 1, Date.now());
+}
+
 function computeSyncStateDigest(
   photos: UploadedPhoto[],
   rows: ReceiptRow[],
@@ -142,7 +149,7 @@ function computeSyncStateDigest(
   const rowSig = rows
     .map(
       (r) =>
-        `${r.id}|${r.row}|${r.photo_index}|${r.updatedAt ?? 0}|${r.excluded}|${r.checked}|${r.category}|${r.schedule_c_line ?? ""}`
+        `${r.id}|${r.row}|${r.photo_index}|${r.updatedAt ?? 0}|${r.excluded ?? false}|${r.checked ?? false}|${r.verified ?? ""}|${r.manual_review_override ?? false}|${r.manual_review_reason ?? ""}|${r.duplicate_resolution ?? ""}|${(r.not_duplicate_of_ids || []).join(",")}|${r.receipt_number ?? ""}|${r.printed_total ?? ""}|${r.final_total ?? ""}|${r.handwritten_tip ?? ""}|${r.merchant ?? ""}|${r.date ?? ""}|${r.category}|${r.schedule_c_line ?? ""}|${r.audit_history?.length ?? 0}`
     )
     .join(";");
   const ruleSig = Object.keys(vendorRules)
@@ -250,9 +257,20 @@ function sanitizeRawReceipt(
       ? raw.flags.filter((f) => f && f.type !== "foreign_currency")
       : [],
     duplicate_of: null,
+    duplicate_of_id: null,
     duplicate_reason: null,
+    duplicate_confidence: null,
+    duplicate_classification: null,
+    duplicate_explanation: null,
+    duplicate_resolution: null,
+    not_duplicate_of_ids: [],
     excluded: false,
     checked: false,
+    verified: null,
+    manual_review_override: false,
+    manual_review_reason: null,
+    receipt_number: null,
+    audit_history: [],
     source_meta: sourceMeta,
     cost_center: sourceMeta?.costCenter || "Unassigned",
     source_photo_id: sourcePhotoId,
@@ -532,8 +550,45 @@ export default function App() {
       const photoIndexById = new Map<string, number>();
       indexedPhotos.forEach((p) => photoIndexById.set(p.id, p.globalIndex));
 
-      // Merge rows by ID (newest updatedAt wins)
+      // Merge rows by ID (newest updatedAt wins, preserving explicit false booleans and merging audit_history)
       const rowMap = new Map<string, ReceiptRow>();
+      const mergeRowPair = (older: ReceiptRow, newer: ReceiptRow): ReceiptRow => {
+        const auditById = new Map<string, AuditHistoryEntry>();
+        for (const e of older.audit_history || []) {
+          if (e?.id) auditById.set(e.id, e);
+        }
+        for (const e of newer.audit_history || []) {
+          if (e?.id) auditById.set(e.id, e);
+        }
+        const mergedAudit = Array.from(auditById.values())
+          .sort((a, b) => a.timestamp - b.timestamp)
+          .slice(-50);
+        return {
+          ...older,
+          ...newer,
+          verified: newer.verified !== undefined ? newer.verified : older.verified,
+          checked: newer.checked !== undefined ? Boolean(newer.checked) : Boolean(older.checked),
+          manual_review_override:
+            newer.manual_review_override !== undefined
+              ? Boolean(newer.manual_review_override)
+              : Boolean(older.manual_review_override),
+          manual_review_reason:
+            newer.manual_review_reason !== undefined
+              ? newer.manual_review_reason
+              : older.manual_review_reason,
+          excluded:
+            newer.excluded !== undefined ? Boolean(newer.excluded) : Boolean(older.excluded),
+          duplicate_resolution:
+            newer.duplicate_resolution !== undefined
+              ? newer.duplicate_resolution
+              : older.duplicate_resolution,
+          not_duplicate_of_ids:
+            newer.not_duplicate_of_ids !== undefined
+              ? newer.not_duplicate_of_ids
+              : older.not_duplicate_of_ids,
+          audit_history: mergedAudit,
+        };
+      };
       for (const r of remoteState.rows || []) {
         if (!r?.id || deletedRowSet.has(r.id)) continue;
         if (r.source_photo_id && deletedPhotoSet.has(r.source_photo_id)) continue;
@@ -543,8 +598,12 @@ export default function App() {
         if (!r?.id || deletedRowSet.has(r.id)) continue;
         if (r.source_photo_id && deletedPhotoSet.has(r.source_photo_id)) continue;
         const prev = rowMap.get(r.id);
-        if (!prev || (r.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+        if (!prev) {
           rowMap.set(r.id, r);
+        } else if ((r.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          rowMap.set(r.id, mergeRowPair(prev, r));
+        } else {
+          rowMap.set(r.id, mergeRowPair(r, prev));
         }
       }
 
@@ -585,7 +644,11 @@ export default function App() {
           row: idx + 1,
         }));
 
-      const verifiedRows = applyCodeVerifiedDuplicates(combinedRows, []);
+      const verifiedRows = applyCodeVerifiedDuplicates(
+        combinedRows,
+        [],
+        indexedPhotos
+      );
       rebuildReceiptsByPhotoIdMap(verifiedRows, receiptsByPhotoIdRef.current);
 
       if (options?.isRemoteSource) {
@@ -625,140 +688,167 @@ export default function App() {
     []
   );
 
-  const syncWithServerAndSaveLocal = useCallback(async () => {
-    if (!isHydratedRef.current) return;
-    if (isSyncingRef.current) {
+  const activeSyncPromiseRef = useRef<Promise<boolean> | null>(null);
+
+  const syncWithServerAndSaveLocal = useCallback(async (): Promise<boolean> => {
+    if (!isHydratedRef.current) return false;
+    if (isSyncingRef.current && activeSyncPromiseRef.current) {
       queuedSyncAfterFinishRef.current = true;
-      return;
+      await activeSyncPromiseRef.current;
+      // Wait for any follow-up queued sync to finish as well
+      if (activeSyncPromiseRef.current) {
+        return activeSyncPromiseRef.current;
+      }
+      return true;
     }
 
-    isSyncingRef.current = true;
-    try {
-      const currentPhotos = photosRef.current;
-      const currentRows = rowsRef.current;
-      const currentRules = vendorRulesRef.current;
-      const syncedDigest = computeSyncStateDigest(
-        currentPhotos,
-        currentRows,
-        currentRules
-      );
+    const runSync = async (): Promise<boolean> => {
+      isSyncingRef.current = true;
+      let persistedOk = false;
+      try {
+        const currentPhotos = photosRef.current;
+        const currentRows = rowsRef.current;
+        const currentRules = vendorRulesRef.current;
+        const syncedDigest = computeSyncStateDigest(
+          currentPhotos,
+          currentRows,
+          currentRules
+        );
 
-      await saveLocalSessionSnapshot({
-        version: serverVersionRef.current,
-        photos: currentPhotos.map(photoToPersistedMeta),
-        rows: currentRows,
-        vendorRules: currentRules,
-        deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
-        deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
-      });
-
-      const removePhotoIds = Array.from(pendingDeletedPhotoIdsRef.current);
-      const removeRowIds = Array.from(pendingDeletedRowIdsRef.current);
-      const removeRuleKeys = Array.from(pendingDeletedRuleKeysRef.current);
-
-      // Push fast state metadata & rows in parallel with pending photo binary uploads
-      const photosToUpload = currentPhotos.filter(
-        (p) => p.base64Data && !syncedBlobIdsRef.current.has(p.id)
-      );
-
-      const uploadBlobsTask = (async () => {
-        for (let i = 0; i < photosToUpload.length; i += 4) {
-          const chunk = photosToUpload.slice(i, i + 4);
-          await Promise.all(
-            chunk.map(async (p) => {
-              const ok = await uploadPhotoPayloadToServer(p);
-              if (ok) {
-                syncedBlobIdsRef.current.add(p.id);
-              }
-            })
-          );
-        }
-      })();
-
-      const [serverResult] = await Promise.all([
-        pushServerSessionState({
+        await saveLocalSessionSnapshot({
+          version: serverVersionRef.current,
           photos: currentPhotos.map(photoToPersistedMeta),
           rows: currentRows,
           vendorRules: currentRules,
-          removePhotoIds: removePhotoIds.length > 0 ? removePhotoIds : undefined,
-          removeRowIds: removeRowIds.length > 0 ? removeRowIds : undefined,
-          removeRuleKeys: removeRuleKeys.length > 0 ? removeRuleKeys : undefined,
-        }),
-        uploadBlobsTask,
-      ]);
+          deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
+          deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+        });
 
-      if (serverResult) {
-        for (const id of removePhotoIds) {
-          pendingDeletedPhotoIdsRef.current.delete(id);
-        }
-        for (const id of removeRowIds) {
-          pendingDeletedRowIdsRef.current.delete(id);
-        }
-        for (const k of removeRuleKeys) {
-          pendingDeletedRuleKeysRef.current.delete(k);
-        }
+        const removePhotoIds = Array.from(pendingDeletedPhotoIdsRef.current);
+        const removeRowIds = Array.from(pendingDeletedRowIdsRef.current);
+        const removeRuleKeys = Array.from(pendingDeletedRuleKeysRef.current);
 
-        serverVersionRef.current = serverResult.version;
-
-        const nowDigest = computeSyncStateDigest(
-          photosRef.current,
-          rowsRef.current,
-          vendorRulesRef.current
+        // Push fast state metadata & rows in parallel with pending photo binary uploads
+        const photosToUpload = currentPhotos.filter(
+          (p) => p.base64Data && !syncedBlobIdsRef.current.has(p.id)
         );
-        if (nowDigest !== syncedDigest) {
-          queuedSyncAfterFinishRef.current = true;
-        } else {
-          lastSyncedDigestRef.current = syncedDigest;
-        }
 
-        // Only merge if the server actually holds receipts/photos added externally that we don't have locally
-        const localPhotoIds = new Set(photosRef.current.map((p) => p.id));
-        const localRowIds = new Set(rowsRef.current.map((r) => r.id));
-        const serverPhotoIds = new Set(serverResult.photos.map((p) => p.id));
-        const serverRowIds = new Set(serverResult.rows.map((r) => r.id));
+        const uploadBlobsTask = (async () => {
+          for (let i = 0; i < photosToUpload.length; i += 4) {
+            const chunk = photosToUpload.slice(i, i + 4);
+            await Promise.all(
+              chunk.map(async (p) => {
+                const ok = await uploadPhotoPayloadToServer(p);
+                if (ok) {
+                  syncedBlobIdsRef.current.add(p.id);
+                }
+              })
+            );
+          }
+        })();
 
-        if (
-          photosRef.current.some((p) => !serverPhotoIds.has(p.id)) ||
-          rowsRef.current.some((r) => !serverRowIds.has(r.id))
-        ) {
-          queuedSyncAfterFinishRef.current = true;
-        }
+        const [serverResult] = await Promise.all([
+          pushServerSessionState({
+            photos: currentPhotos.map(photoToPersistedMeta),
+            rows: currentRows,
+            vendorRules: currentRules,
+            removePhotoIds: removePhotoIds.length > 0 ? removePhotoIds : undefined,
+            removeRowIds: removeRowIds.length > 0 ? removeRowIds : undefined,
+            removeRuleKeys: removeRuleKeys.length > 0 ? removeRuleKeys : undefined,
+          }),
+          uploadBlobsTask,
+        ]);
 
-        const hasTrueRemoteAdditions =
-          serverResult.photos.some(
-            (p) =>
-              !localPhotoIds.has(p.id) &&
-              !pendingDeletedPhotoIdsRef.current.has(p.id)
-          ) ||
-          serverResult.rows.some(
-            (r) =>
-              !localRowIds.has(r.id) &&
-              !pendingDeletedRowIdsRef.current.has(r.id) &&
-              (!r.source_photo_id ||
-                !pendingDeletedPhotoIdsRef.current.has(r.source_photo_id))
+        if (serverResult) {
+          persistedOk = true;
+          for (const id of removePhotoIds) {
+            pendingDeletedPhotoIdsRef.current.delete(id);
+          }
+          for (const id of removeRowIds) {
+            pendingDeletedRowIdsRef.current.delete(id);
+          }
+          for (const k of removeRuleKeys) {
+            pendingDeletedRuleKeysRef.current.delete(k);
+          }
+
+          serverVersionRef.current = serverResult.version;
+
+          const nowDigest = computeSyncStateDigest(
+            photosRef.current,
+            rowsRef.current,
+            vendorRulesRef.current
           );
+          if (nowDigest !== syncedDigest) {
+            queuedSyncAfterFinishRef.current = true;
+          } else {
+            lastSyncedDigestRef.current = syncedDigest;
+          }
 
-        if (hasTrueRemoteAdditions && readingPhaseRef.current === "idle") {
-          applyMergedSessionToState(serverResult, { isRemoteSource: true });
-        } else {
-          await saveLocalSessionSnapshot({
-            version: serverResult.version,
-            photos: photosRef.current.map(photoToPersistedMeta),
-            rows: rowsRef.current,
-            vendorRules: vendorRulesRef.current,
-            deletedPhotoIds: serverResult.deletedPhotoIds,
-            deletedRowIds: serverResult.deletedRowIds,
-          });
+          // Only merge if the server actually holds receipts/photos added externally that we don't have locally
+          const localPhotoIds = new Set(photosRef.current.map((p) => p.id));
+          const localRowIds = new Set(rowsRef.current.map((r) => r.id));
+          const serverPhotoIds = new Set(serverResult.photos.map((p) => p.id));
+          const serverRowIds = new Set(serverResult.rows.map((r) => r.id));
+
+          if (
+            photosRef.current.some((p) => !serverPhotoIds.has(p.id)) ||
+            rowsRef.current.some((r) => !serverRowIds.has(r.id))
+          ) {
+            queuedSyncAfterFinishRef.current = true;
+          }
+
+          const hasTrueRemoteAdditions =
+            serverResult.photos.some(
+              (p) =>
+                !localPhotoIds.has(p.id) &&
+                !pendingDeletedPhotoIdsRef.current.has(p.id)
+            ) ||
+            serverResult.rows.some(
+              (r) =>
+                !localRowIds.has(r.id) &&
+                !pendingDeletedRowIdsRef.current.has(r.id) &&
+                (!r.source_photo_id ||
+                  !pendingDeletedPhotoIdsRef.current.has(r.source_photo_id))
+            );
+
+          if (hasTrueRemoteAdditions && readingPhaseRef.current === "idle") {
+            applyMergedSessionToState(serverResult, { isRemoteSource: true });
+          } else {
+            await saveLocalSessionSnapshot({
+              version: serverResult.version,
+              photos: photosRef.current.map(photoToPersistedMeta),
+              rows: rowsRef.current,
+              vendorRules: vendorRulesRef.current,
+              deletedPhotoIds: serverResult.deletedPhotoIds,
+              deletedRowIds: serverResult.deletedRowIds,
+            });
+          }
         }
+      } finally {
+        isSyncingRef.current = false;
+        activeSyncPromiseRef.current = null;
       }
-    } finally {
-      isSyncingRef.current = false;
+
       if (queuedSyncAfterFinishRef.current) {
         queuedSyncAfterFinishRef.current = false;
-        void syncWithServerAndSaveLocal();
+        const followUp = syncWithServerAndSaveLocal();
+        return followUp;
       }
-    }
+      return persistedOk;
+    };
+
+    const promise = runSync();
+    activeSyncPromiseRef.current = promise;
+    return promise;
   }, [applyMergedSessionToState]);
+
+  const flushPersistNow = useCallback(async (): Promise<boolean> => {
+    if (syncTimeoutRef.current !== null) {
+      window.clearTimeout(syncTimeoutRef.current);
+      syncTimeoutRef.current = null;
+    }
+    return syncWithServerAndSaveLocal();
+  }, [syncWithServerAndSaveLocal]);
 
   const schedulePersistenceSync = useCallback(
     (delayMs = 350) => {
@@ -1085,7 +1175,11 @@ export default function App() {
         }));
       const initialRows: ReceiptRow[] = [...parsedRows, ...draftRowsToKeep];
 
-      const verifiedRows = applyCodeVerifiedDuplicates(initialRows, []);
+      const verifiedRows = applyCodeVerifiedDuplicates(
+        initialRows,
+        [],
+        orderedPhotos
+      );
       rowsRef.current = verifiedRows;
       setRows(verifiedRows);
       setTotalReceiptsFound(verifiedRows.length);
@@ -1741,7 +1835,11 @@ export default function App() {
                 : undefined) ?? r.photo_index,
           }));
 
-        const verifiedRemaining = applyCodeVerifiedDuplicates(remainingRows, []);
+        const verifiedRemaining = applyCodeVerifiedDuplicates(
+          remainingRows,
+          [],
+          next
+        );
         rowsRef.current = verifiedRemaining;
         setRows(verifiedRemaining);
 
@@ -1797,7 +1895,11 @@ export default function App() {
         ...r,
         row: idx + 1,
       }));
-      const verified = applyCodeVerifiedDuplicates(renumbered, []);
+      const verified = applyCodeVerifiedDuplicates(
+        renumbered,
+        [],
+        photosRef.current
+      );
       rowsRef.current = verified;
       setRows(verified);
       setTotalReceiptsFound(verified.length);
@@ -1855,14 +1957,86 @@ export default function App() {
       if (!prevTarget) return;
 
       const rawUpdated = updater(prevTarget);
+      const nextTs = nextRowTimestamp(prevTarget);
       let updatedTarget: ReceiptRow = {
         ...rawUpdated,
         box_2d:
           rawUpdated.checked && !isBoxValid(rawUpdated.box_2d)
             ? ([25, 25, 975, 975] as [number, number, number, number])
             : rawUpdated.box_2d,
-        updatedAt: Date.now(),
+        updatedAt: nextTs,
       };
+
+      // Keep verified / manual_review_override strictly aligned when checked toggles directly
+      if (rawUpdated.checked !== prevTarget.checked) {
+        if (rawUpdated.checked === false) {
+          updatedTarget = {
+            ...updatedTarget,
+            checked: false,
+            verified: false,
+            manual_review_override: true,
+            manual_review_reason:
+              rawUpdated.manual_review_reason ||
+              "Manually unverified by user — auto-verification disabled",
+          };
+          updatedTarget.audit_history = appendAuditEntry(
+            updatedTarget,
+            "unverify",
+            "Explicitly unverified receipt (manual override enabled)",
+            { verified: prevTarget.verified ?? null, checked: Boolean(prevTarget.checked) },
+            { verified: false, checked: false, manual_review_override: true }
+          );
+        } else if (rawUpdated.checked === true) {
+          updatedTarget = {
+            ...updatedTarget,
+            checked: true,
+            verified: true,
+            manual_review_override: false,
+            manual_review_reason: null,
+          };
+          updatedTarget.audit_history = appendAuditEntry(
+            updatedTarget,
+            "verify",
+            "Explicitly verified receipt",
+            { verified: prevTarget.verified ?? null, checked: Boolean(prevTarget.checked) },
+            { verified: true, checked: true, manual_review_override: false }
+          );
+        }
+      }
+
+      // Exclusion changes are strictly separate from verification status and recorded in audit_history
+      if (rawUpdated.excluded !== prevTarget.excluded) {
+        updatedTarget.audit_history = appendAuditEntry(
+          updatedTarget,
+          rawUpdated.excluded ? "exclude" : "restore",
+          rawUpdated.excluded
+            ? "Excluded receipt from expense totals (verification status unchanged)"
+            : "Included receipt back into expense totals (verification status unchanged)",
+          { excluded: Boolean(prevTarget.excluded) },
+          { excluded: Boolean(rawUpdated.excluded) }
+        );
+      } else if (
+        rawUpdated.printed_total !== prevTarget.printed_total ||
+        rawUpdated.final_total !== prevTarget.final_total ||
+        rawUpdated.handwritten_tip !== prevTarget.handwritten_tip
+      ) {
+        updatedTarget.audit_history = appendAuditEntry(
+          updatedTarget,
+          "edit_fields",
+          "Updated receipt amount fields",
+          {
+            printed_total: prevTarget.printed_total,
+            handwritten_tip: prevTarget.handwritten_tip,
+            final_total: prevTarget.final_total,
+          },
+          {
+            printed_total: rawUpdated.printed_total,
+            handwritten_tip: rawUpdated.handwritten_tip,
+            final_total: rawUpdated.final_total,
+          }
+        );
+      }
+
       const categoryChanged = updatedTarget.category !== prevTarget.category;
       const sectionChanged =
         updatedTarget.schedule_c_line !== prevTarget.schedule_c_line;
@@ -2012,10 +2186,272 @@ export default function App() {
         }
       }
 
-      rowsRef.current = finalRows;
-      setRows(finalRows);
+      const recomputedRows = applyCodeVerifiedDuplicates(
+        finalRows,
+        [],
+        photosRef.current
+      );
+      rowsRef.current = recomputedRows;
+      setRows(recomputedRows);
     },
     []
+  );
+
+  const handleSetRowVerification = useCallback(
+    async (
+      rowNumber: number,
+      mode: "verify" | "unverify" | "manual_review",
+      reason?: string
+    ): Promise<{ ok: boolean; message: string }> => {
+      const target = rowsRef.current.find((r) => r.row === rowNumber);
+      if (!target) {
+        return { ok: false, message: `Row #${rowNumber} not found.` };
+      }
+
+      const nextTs = nextRowTimestamp(target);
+      const nextRows = rowsRef.current.map((r) => {
+        if (r.id !== target.id) return r;
+        const prevSnap = {
+          verified: r.verified ?? null,
+          checked: Boolean(r.checked),
+          manual_review_override: Boolean(r.manual_review_override),
+        };
+
+        if (mode === "verify") {
+          const cleanedFlags = (r.flags || []).filter(
+            (f) => f.note !== "Marked for manual duplicate review"
+          );
+          const nextRow: ReceiptRow = {
+            ...r,
+            verified: true,
+            checked: true,
+            manual_review_override: false,
+            manual_review_reason: null,
+            flags: cleanedFlags,
+            box_2d: isBoxValid(r.box_2d)
+              ? r.box_2d
+              : ([25, 25, 975, 975] as [number, number, number, number]),
+            updatedAt: nextTs,
+          };
+          nextRow.audit_history = appendAuditEntry(
+            nextRow,
+            "verify",
+            "Explicitly marked receipt as verified",
+            prevSnap,
+            { verified: true, checked: true, manual_review_override: false }
+          );
+          return nextRow;
+        }
+
+        const reviewReason =
+          reason ||
+          (mode === "manual_review"
+            ? "Marked for manual review"
+            : "Unverified by user");
+        const nextRow: ReceiptRow = {
+          ...r,
+          verified: false,
+          checked: false,
+          manual_review_override: true,
+          manual_review_reason: reviewReason,
+          updatedAt: nextTs,
+        };
+        nextRow.audit_history = appendAuditEntry(
+          nextRow,
+          mode === "manual_review" ? "mark_for_review" : "unverify",
+          reviewReason,
+          prevSnap,
+          { verified: false, checked: false, manual_review_override: true }
+        );
+        return nextRow;
+      });
+
+      const verifiedList = applyCodeVerifiedDuplicates(
+        nextRows,
+        [],
+        photosRef.current
+      );
+      rowsRef.current = verifiedList;
+      setRows(verifiedList);
+      rebuildReceiptsByPhotoIdMap(verifiedList, receiptsByPhotoIdRef.current);
+
+      const persisted = await flushPersistNow();
+      if (!persisted) {
+        return {
+          ok: false,
+          message:
+            "Updated locally, but server persistence failed. Please check connection and retry.",
+        };
+      }
+      return {
+        ok: true,
+        message:
+          mode === "verify"
+            ? `Row #${rowNumber} verified & saved to server ✓`
+            : mode === "manual_review"
+            ? `Row #${rowNumber} marked for manual review & saved ✓`
+            : `Row #${rowNumber} unverified (manual review override saved) ✓`,
+      };
+    },
+    [flushPersistNow]
+  );
+
+  const handleDuplicateReviewAction = useCallback(
+    async (
+      action: DuplicateReviewAction,
+      primaryRowId: string,
+      candidateRowId: string
+    ): Promise<{ ok: boolean; message: string }> => {
+      const primary = rowsRef.current.find((r) => r.id === primaryRowId);
+      const candidate = rowsRef.current.find((r) => r.id === candidateRowId);
+      if (!primary || !candidate) {
+        return { ok: false, message: "Could not locate both entries for comparison." };
+      }
+
+      const addPairSuppression = (existing: string[] | undefined, otherId: string) => {
+        const set = new Set(existing || []);
+        set.add(otherId);
+        return Array.from(set);
+      };
+
+      const nextRows = rowsRef.current.map((r) => {
+        if (r.id !== primary.id && r.id !== candidate.id) return r;
+        const ts = nextRowTimestamp(r);
+
+        if (action === "confirm_duplicate") {
+          if (r.id !== candidate.id) return r;
+          const updated: ReceiptRow = {
+            ...r,
+            excluded: true,
+            duplicate_resolution: "confirmed_duplicate",
+            updatedAt: ts,
+          };
+          updated.audit_history = appendAuditEntry(
+            updated,
+            "confirm_duplicate",
+            `Confirmed duplicate of Row #${primary.row} and excluded from totals (not deleted)`,
+            { excluded: Boolean(r.excluded), duplicate_resolution: r.duplicate_resolution ?? null },
+            { excluded: true, duplicate_resolution: "confirmed_duplicate" }
+          );
+          return updated;
+        }
+
+        if (action === "keep_both") {
+          const otherId = r.id === primary.id ? candidate.id : primary.id;
+          const otherRow = r.id === primary.id ? candidate.row : primary.row;
+          const updated: ReceiptRow = {
+            ...r,
+            excluded: false,
+            duplicate_resolution: "keep_both",
+            not_duplicate_of_ids: addPairSuppression(r.not_duplicate_of_ids, otherId),
+            updatedAt: ts,
+          };
+          updated.audit_history = appendAuditEntry(
+            updated,
+            "keep_both",
+            `Kept both Row #${r.row} and Row #${otherRow} as separate active expenses`,
+            { excluded: Boolean(r.excluded), duplicate_resolution: r.duplicate_resolution ?? null },
+            { excluded: false, duplicate_resolution: "keep_both" }
+          );
+          return updated;
+        }
+
+        if (action === "not_duplicate") {
+          const otherId = r.id === primary.id ? candidate.id : primary.id;
+          const otherRow = r.id === primary.id ? candidate.row : primary.row;
+          const updated: ReceiptRow = {
+            ...r,
+            duplicate_resolution: "not_duplicate",
+            not_duplicate_of_ids: addPairSuppression(r.not_duplicate_of_ids, otherId),
+            updatedAt: ts,
+          };
+          updated.audit_history = appendAuditEntry(
+            updated,
+            "not_duplicate",
+            `Marked Row #${r.row} as NOT a duplicate of Row #${otherRow}`,
+            { duplicate_resolution: r.duplicate_resolution ?? null },
+            { duplicate_resolution: "not_duplicate" }
+          );
+          return updated;
+        }
+
+        if (action === "mark_for_review") {
+          if (r.id !== candidate.id) return r;
+          const updated: ReceiptRow = {
+            ...r,
+            verified: false,
+            checked: false,
+            manual_review_override: true,
+            manual_review_reason: `Marked for duplicate manual review (vs Row #${primary.row})`,
+            duplicate_resolution: "manual_review",
+            updatedAt: ts,
+          };
+          updated.audit_history = appendAuditEntry(
+            updated,
+            "mark_for_review",
+            `Marked Row #${r.row} for manual review (vs Row #${primary.row})`,
+            {
+              verified: r.verified ?? null,
+              checked: Boolean(r.checked),
+              manual_review_override: Boolean(r.manual_review_override),
+            },
+            { verified: false, checked: false, manual_review_override: true }
+          );
+          return updated;
+        }
+
+        if (action === "restore_excluded") {
+          if (!r.excluded) return r;
+          const updated: ReceiptRow = {
+            ...r,
+            excluded: false,
+            duplicate_resolution:
+              r.duplicate_resolution === "confirmed_duplicate"
+                ? "manual_review"
+                : r.duplicate_resolution ?? null,
+            updatedAt: ts,
+          };
+          updated.audit_history = appendAuditEntry(
+            updated,
+            "restore_excluded",
+            `Restored previously excluded Row #${r.row} into totals (verification unchanged)`,
+            { excluded: true },
+            { excluded: false }
+          );
+          return updated;
+        }
+
+        return r;
+      });
+
+      const recomputed = applyCodeVerifiedDuplicates(
+        nextRows,
+        [],
+        photosRef.current
+      );
+      rowsRef.current = recomputed;
+      setRows(recomputed);
+      rebuildReceiptsByPhotoIdMap(recomputed, receiptsByPhotoIdRef.current);
+
+      const persisted = await flushPersistNow();
+      if (!persisted) {
+        return {
+          ok: false,
+          message:
+            "Updated locally, but server persistence failed. Please check connection and retry.",
+        };
+      }
+
+      const labels: Record<DuplicateReviewAction, string> = {
+        confirm_duplicate: `Confirmed duplicate: Row #${candidate.row} excluded from totals & saved ✓`,
+        keep_both: `Kept both Row #${primary.row} and Row #${candidate.row} as separate entries & saved ✓`,
+        not_duplicate: `Marked Not a Duplicate between Row #${primary.row} and Row #${candidate.row} & saved ✓`,
+        mark_for_review: `Row #${candidate.row} marked for manual review (unverified) & saved ✓`,
+        restore_excluded: `Restored excluded entry into totals & saved ✓`,
+      };
+      return { ok: true, message: labels[action] };
+    },
+    [flushPersistNow]
   );
 
   const learnedNoticeRef = useRef<LearnedVendorNotice | null>(learnedNotice);
@@ -2241,30 +2677,59 @@ export default function App() {
 
         if (appliedCropBox !== null || bakedDeg !== 0 || shouldVerifyThisRow) {
           rowMutated = true;
-          return {
+          const updated: ReceiptRow = {
             ...r,
             box_2d: nextBox,
             checked: shouldVerifyThisRow ? true : r.checked,
-            updatedAt: now,
+            verified: shouldVerifyThisRow ? true : r.verified,
+            manual_review_override: shouldVerifyThisRow
+              ? false
+              : r.manual_review_override,
+            manual_review_reason: shouldVerifyThisRow
+              ? null
+              : r.manual_review_reason,
+            updatedAt: nextRowTimestamp(r),
           };
+          if (shouldVerifyThisRow) {
+            updated.audit_history = appendAuditEntry(
+              updated,
+              appliedCropBox
+                ? "crop_and_verify"
+                : bakedDeg !== 0
+                ? "rotate_and_verify"
+                : "save_and_verify",
+              appliedCropBox
+                ? "Cropped receipt image and verified"
+                : bakedDeg !== 0
+                ? `Saved ${bakedDeg}° rotation and verified`
+                : "Saved receipt changes and verified",
+              {
+                verified: r.verified ?? null,
+                checked: Boolean(r.checked),
+                manual_review_override: Boolean(r.manual_review_override),
+              },
+              { verified: true, checked: true, manual_review_override: false }
+            );
+          }
+          return updated;
         }
         return r;
       });
 
       if (rowMutated) {
-        rowsRef.current = nextRows;
-        setRows(nextRows);
-        rebuildReceiptsByPhotoIdMap(nextRows, receiptsByPhotoIdRef.current);
+        const recomputed = applyCodeVerifiedDuplicates(
+          nextRows,
+          [],
+          photosRef.current
+        );
+        rowsRef.current = recomputed;
+        setRows(recomputed);
+        rebuildReceiptsByPhotoIdMap(recomputed, receiptsByPhotoIdRef.current);
       }
 
-      if (syncTimeoutRef.current !== null) {
-        window.clearTimeout(syncTimeoutRef.current);
-        syncTimeoutRef.current = null;
-      }
-      await syncWithServerAndSaveLocal();
-      return true;
+      return await flushPersistNow();
     },
-    [syncWithServerAndSaveLocal]
+    [flushPersistNow]
   );
 
   const handleUndoCropPhoto = useCallback(
@@ -2322,16 +2787,19 @@ export default function App() {
   );
 
   const handleKeepOnlyRowOnPhoto = useCallback(
-    (photoId: string, keepRowNumber?: number): number => {
+    async (
+      photoId: string,
+      keepRowNumber?: number
+    ): Promise<{ excludedCount: number; persisted: boolean }> => {
       const targetPhoto = photosRef.current.find((p) => p.id === photoId);
-      if (!targetPhoto) return 0;
+      if (!targetPhoto) return { excludedCount: 0, persisted: true };
 
       const matching = rowsRef.current.filter((r) =>
         r.source_photo_id
           ? r.source_photo_id === photoId
           : r.photo_index === targetPhoto.globalIndex
       );
-      if (matching.length <= 1) return 0;
+      if (matching.length <= 1) return { excludedCount: 0, persisted: true };
 
       let winner =
         keepRowNumber !== undefined
@@ -2339,11 +2807,10 @@ export default function App() {
           : undefined;
 
       if (!winner) {
-        // Pick the best active row: prefer verified/checked, non-excluded, with a merchant name and total
         const scored = [...matching].sort((a, b) => {
           const score = (r: ReceiptRow) =>
             (r.excluded ? -100 : 0) +
-            (r.checked ? 20 : 0) +
+            (r.verified === true || r.checked ? 20 : 0) +
             (r.merchant && r.merchant.trim().length > 2 ? 10 : 0) +
             (r.final_total !== null || r.printed_total !== null ? 5 : 0) +
             (r.date ? 3 : 0);
@@ -2352,51 +2819,80 @@ export default function App() {
         });
         winner = scored[0];
       }
-      if (!winner) return 0;
+      if (!winner) return { excludedCount: 0, persisted: true };
 
-      const now = Date.now();
       let excludedCount = 0;
       const nextRows = rowsRef.current.map((r) => {
         const belongs = r.source_photo_id
           ? r.source_photo_id === photoId
           : r.photo_index === targetPhoto.globalIndex;
         if (!belongs) return r;
+        const ts = nextRowTimestamp(r);
         if (r.id === winner!.id) {
-          return {
+          if (!r.excluded) return r;
+          const restored: ReceiptRow = {
             ...r,
             excluded: false,
-            updatedAt: now,
+            updatedAt: ts,
           };
+          restored.audit_history = appendAuditEntry(
+            restored,
+            "keep_primary_entry",
+            `Kept Row #${r.row} as primary entry for Photo #${targetPhoto.globalIndex}`,
+            { excluded: true },
+            { excluded: false }
+          );
+          return restored;
         }
         if (!r.excluded) {
           excludedCount++;
-          return {
+          const excl: ReceiptRow = {
             ...r,
             excluded: true,
-            updatedAt: now,
+            duplicate_resolution: "confirmed_duplicate",
+            updatedAt: ts,
           };
+          excl.audit_history = appendAuditEntry(
+            excl,
+            "confirm_duplicate",
+            `Excluded repeated entry on Photo #${targetPhoto.globalIndex} in favor of Row #${winner!.row}`,
+            { excluded: false },
+            { excluded: true, duplicate_resolution: "confirmed_duplicate" }
+          );
+          return excl;
         }
         return r;
       });
 
       if (excludedCount > 0) {
-        const verified = applyCodeVerifiedDuplicates(nextRows, []);
+        const verified = applyCodeVerifiedDuplicates(
+          nextRows,
+          [],
+          photosRef.current
+        );
         rowsRef.current = verified;
         setRows(verified);
         rebuildReceiptsByPhotoIdMap(verified, receiptsByPhotoIdRef.current);
+        const persisted = await flushPersistNow();
+        return { excludedCount, persisted };
       }
-      return excludedCount;
+      return { excludedCount: 0, persisted: true };
     },
-    []
+    [flushPersistNow]
   );
 
   const handleDeduplicatePhotos = useCallback(
-    (photoIds: string[]): number => {
+    async (
+      photoIds: string[]
+    ): Promise<{ excludedCount: number; persisted: boolean }> => {
       let totalExcluded = 0;
+      let allPersisted = true;
       for (const pid of photoIds) {
-        totalExcluded += handleKeepOnlyRowOnPhoto(pid);
+        const res = await handleKeepOnlyRowOnPhoto(pid);
+        totalExcluded += res.excludedCount;
+        if (!res.persisted) allPersisted = false;
       }
-      return totalExcluded;
+      return { excludedCount: totalExcluded, persisted: allPersisted };
     },
     [handleKeepOnlyRowOnPhoto]
   );
@@ -2520,16 +3016,17 @@ export default function App() {
   }, []);
 
   const handleBulkUpdatePhotos = useCallback(
-    (
+    async (
       photoIds: string[],
       updates: {
         checked?: boolean;
+        verified?: boolean;
         markForReview?: boolean;
         category?: ReceiptCategory;
         schedule_c_line?: number;
       }
-    ): number => {
-      if (photoIds.length === 0) return 0;
+    ): Promise<{ updatedCount: number; persisted: boolean }> => {
+      if (photoIds.length === 0) return { updatedCount: 0, persisted: true };
       const idSet = new Set(photoIds);
       const globalIndexSet = new Set<number>();
       for (const p of photosRef.current) {
@@ -2538,10 +3035,17 @@ export default function App() {
         }
       }
 
-      const now = Date.now();
       let updatedCount = 0;
       let nextVendorRules = vendorRulesRef.current;
       let rulesChanged = false;
+
+      const wantUnverifyOrReview =
+        updates.markForReview === true ||
+        updates.verified === false ||
+        updates.checked === false;
+      const wantVerify =
+        !wantUnverifyOrReview &&
+        (updates.verified === true || updates.checked === true);
 
       const nextRows = rowsRef.current.map((r) => {
         const matchesPhoto = r.source_photo_id
@@ -2610,28 +3114,79 @@ export default function App() {
               },
             ];
           }
-        } else if (updates.checked === true) {
+        } else if (wantVerify) {
           nextFlags = existingFlags.filter(
             (f) => f.note !== "Marked for manual duplicate review"
           );
         }
 
-        return {
+        const prevSnap = {
+          verified: r.verified ?? null,
+          checked: Boolean(r.checked),
+          manual_review_override: Boolean(r.manual_review_override),
+        };
+        const nextVerified = wantUnverifyOrReview
+          ? false
+          : wantVerify
+          ? true
+          : r.verified;
+        const nextChecked = wantUnverifyOrReview
+          ? false
+          : wantVerify
+          ? true
+          : r.checked;
+        const nextManualOverride = wantUnverifyOrReview
+          ? true
+          : wantVerify
+          ? false
+          : r.manual_review_override;
+        const nextManualReason = updates.markForReview
+          ? "Marked for manual review"
+          : wantUnverifyOrReview
+          ? "Unverified by user"
+          : wantVerify
+          ? null
+          : r.manual_review_reason;
+
+        const updated: ReceiptRow = {
           ...r,
-          checked: updates.markForReview
-            ? false
-            : updates.checked !== undefined
-            ? updates.checked
-            : r.checked,
+          verified: nextVerified,
+          checked: nextChecked,
+          manual_review_override: nextManualOverride,
+          manual_review_reason: nextManualReason,
           flags: nextFlags,
           category: nextCategory,
           schedule_c_line: nextSection,
           box_2d:
-            updates.checked === true && !isBoxValid(r.box_2d)
+            wantVerify && !isBoxValid(r.box_2d)
               ? ([25, 25, 975, 975] as [number, number, number, number])
               : r.box_2d,
-          updatedAt: now,
+          updatedAt: nextRowTimestamp(r),
         };
+
+        if (wantUnverifyOrReview || wantVerify) {
+          updated.audit_history = appendAuditEntry(
+            updated,
+            updates.markForReview
+              ? "bulk_mark_for_review"
+              : wantUnverifyOrReview
+              ? "bulk_unverify"
+              : "bulk_verify",
+            updates.markForReview
+              ? "Marked for manual review (persistent override)"
+              : wantUnverifyOrReview
+              ? "Unverified by user (persistent override)"
+              : "Marked verified",
+            prevSnap,
+            {
+              verified: nextVerified ?? null,
+              checked: Boolean(nextChecked),
+              manual_review_override: Boolean(nextManualOverride),
+            }
+          );
+        }
+
+        return updated;
       });
 
       if (rulesChanged) {
@@ -2640,12 +3195,20 @@ export default function App() {
         persistVendorCategoryRules(nextVendorRules);
       }
       if (updatedCount > 0) {
-        rowsRef.current = nextRows;
-        setRows(nextRows);
+        const recomputed = applyCodeVerifiedDuplicates(
+          nextRows,
+          [],
+          photosRef.current
+        );
+        rowsRef.current = recomputed;
+        setRows(recomputed);
+        rebuildReceiptsByPhotoIdMap(recomputed, receiptsByPhotoIdRef.current);
+        const persisted = await flushPersistNow();
+        return { updatedCount, persisted };
       }
-      return updatedCount;
+      return { updatedCount: 0, persisted: true };
     },
-    []
+    [flushPersistNow]
   );
 
   const handleDeletePhotosBatch = useCallback((photoIds: string[]) => {
@@ -2788,6 +3351,8 @@ export default function App() {
           onRetryFailedBatches={handleRetryFailedBatches}
           onSwitchToLocalAndRetry={handleSwitchToLocalAndRetry}
           onUpdateRow={handleUpdateRow}
+          onSetRowVerification={handleSetRowVerification}
+          onDuplicateReviewAction={handleDuplicateReviewAction}
           onRotatePhoto={handleRotatePhoto}
           onSavePhotoAndVerify={handleSavePhotoAndVerify}
           onUndoCropPhoto={handleUndoCropPhoto}

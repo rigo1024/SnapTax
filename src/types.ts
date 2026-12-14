@@ -86,6 +86,32 @@ export interface RawReceiptFromModel {
   detected_rotation_deg?: 0 | 90 | 180 | 270;
 }
 
+export type VerificationStatus = "verified" | "unverified" | "manual_review";
+
+export type DuplicateClassification =
+  | "exact_duplicate"
+  | "repeated_ocr_extraction"
+  | "subtotal_vs_total"
+  | "tip_adjustment"
+  | "different_amount_review"
+  | "multi_receipt_photo"
+  | "separate_purchase";
+
+export type DuplicateResolutionStatus =
+  | "confirmed_duplicate"
+  | "not_duplicate"
+  | "keep_both"
+  | "manual_review";
+
+export interface AuditHistoryEntry {
+  id: string;
+  timestamp: number;
+  action: string;
+  details: string;
+  previous?: Record<string, unknown>;
+  next?: Record<string, unknown>;
+}
+
 export interface ReceiptRow {
   id: string;
   row: number;
@@ -102,6 +128,7 @@ export interface ReceiptRow {
   tax: number | null;
   tax_label: string | null;
   tax_id_or_vat?: string | null;
+  receipt_number?: string | null;
   is_tax_invoice?: boolean | null;
   category: ReceiptCategory;
   schedule_c_line?: number | null;
@@ -109,9 +136,19 @@ export interface ReceiptRow {
   confidence: ReceiptConfidence;
   flags: ReceiptFlag[];
   duplicate_of?: number | null;
+  duplicate_of_id?: string | null;
   duplicate_reason?: string | null;
+  duplicate_confidence?: number | null;
+  duplicate_classification?: DuplicateClassification | null;
+  duplicate_explanation?: string[] | null;
+  duplicate_resolution?: DuplicateResolutionStatus | null;
+  not_duplicate_of_ids?: string[];
   excluded?: boolean;
   checked?: boolean;
+  verified?: boolean | null;
+  manual_review_override?: boolean;
+  manual_review_reason?: string | null;
+  audit_history?: AuditHistoryEntry[];
   user_conversion_rate?: number | null;
   user_conversion_date?: string | null;
   source_meta?: WorkspaceSourceMeta;
@@ -130,6 +167,8 @@ export interface ComputedRow extends ReceiptRow {
   converted_main_total: number | null;
   all_flags: ReceiptFlag[];
   needs_check: boolean;
+  is_verified: boolean;
+  verification_status: VerificationStatus;
   primary_flag_label: string | null;
 }
 
@@ -163,7 +202,15 @@ export interface ReconciliationResult {
   mainCurrency: string;
   mainTotalCents: number;
   mainTotalAmount: number;
+  verifiedTotalCents: number;
+  verifiedTotalAmount: number;
+  verifiedReceiptsCount: number;
+  unverifiedTotalCents: number;
+  unverifiedTotalAmount: number;
+  unverifiedReceiptsCount: number;
+  excludedReceiptsCount: number;
   categoryTotalsCents: Record<ReceiptCategory, number>;
+  verifiedCategoryTotalsCents: Record<ReceiptCategory, number>;
   sourceCounts: Record<IngestionSourceType, number>;
   crossSourceDuplicatesCount: number;
   missingTaxInvoiceCount: number;

@@ -220,9 +220,42 @@ export async function mergeAndSaveState(
         const prevTs = prev.updatedAt ?? 0;
         const incTs = incRow.updatedAt ?? 0;
         if (incTs >= prevTs) {
+          // Merge audit histories chronologically by unique ID so no audit event is ever lost
+          const auditById = new Map<string, NonNullable<ReceiptRow["audit_history"]>[number]>();
+          for (const entry of prev.audit_history || []) {
+            if (entry?.id) auditById.set(entry.id, entry);
+          }
+          for (const entry of incRow.audit_history || []) {
+            if (entry?.id) auditById.set(entry.id, entry);
+          }
+          const mergedAudit = Array.from(auditById.values())
+            .sort((a, b) => a.timestamp - b.timestamp)
+            .slice(-50);
+
           rowMap.set(incRow.id, {
             ...prev,
             ...incRow,
+            // Explicitly respect incoming boolean/null overrides (never coerce false to prev true)
+            verified: incRow.verified !== undefined ? incRow.verified : prev.verified,
+            checked: incRow.checked !== undefined ? incRow.checked : prev.checked,
+            manual_review_override:
+              incRow.manual_review_override !== undefined
+                ? incRow.manual_review_override
+                : prev.manual_review_override,
+            manual_review_reason:
+              incRow.manual_review_reason !== undefined
+                ? incRow.manual_review_reason
+                : prev.manual_review_reason,
+            excluded: incRow.excluded !== undefined ? incRow.excluded : prev.excluded,
+            duplicate_resolution:
+              incRow.duplicate_resolution !== undefined
+                ? incRow.duplicate_resolution
+                : prev.duplicate_resolution,
+            not_duplicate_of_ids:
+              incRow.not_duplicate_of_ids !== undefined
+                ? incRow.not_duplicate_of_ids
+                : prev.not_duplicate_of_ids,
+            audit_history: mergedAudit.length > 0 ? mergedAudit : undefined,
             updatedAt: Math.max(prevTs, incTs),
           });
         }

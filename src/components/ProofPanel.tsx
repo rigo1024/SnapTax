@@ -14,6 +14,7 @@ import {
   clearResolvedModelFlags,
   formatCurrencyAmount,
   getCurrencySymbol,
+  getDuplicateClassificationLabel,
 } from "../utils/engine";
 import { RollingNumber, usePrefersReducedMotion } from "./MotionPrimitives";
 import { COST_CENTER_OPTIONS } from "./WorkspaceSyncModal";
@@ -31,6 +32,12 @@ interface ProofPanelProps {
     rowNumber: number,
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
+  onSetRowVerification?: (
+    rowNumber: number,
+    mode: "verify" | "unverify" | "manual_review",
+    reason?: string
+  ) => Promise<{ ok: boolean; message: string }>;
+  onOpenDuplicateCompare?: (primaryRowId: string, candidateRowId: string) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
   onSavePhotoAndVerify?: (
     photoId: string,
@@ -43,7 +50,10 @@ interface ProofPanelProps {
   ) => Promise<boolean>;
   onUndoCropPhoto?: (photoId: string) => Promise<boolean>;
   canUndoCrop?: boolean;
-  onKeepOnlyRowOnPhoto?: (photoId: string, keepRowNumber: number) => number;
+  onKeepOnlyRowOnPhoto?: (
+    photoId: string,
+    keepRowNumber: number
+  ) => Promise<{ excludedCount: number; persisted: boolean }>;
   onOpenLightbox?: () => void;
   onDeleteRow?: (rowId: string) => void;
   onClose: () => void;
@@ -61,6 +71,8 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   phase,
   onSelectRow,
   onUpdateRow,
+  onSetRowVerification,
+  onOpenDuplicateCompare,
   onRotatePhoto,
   onSavePhotoAndVerify,
   onUndoCropPhoto,
@@ -88,7 +100,11 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
-  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [saveFeedback, setSaveFeedback] = useState<{
+    text: string;
+    isError?: boolean;
+  } | null>(null);
+  const [showAuditHistory, setShowAuditHistory] = useState<boolean>(false);
   const [userAdjustedBox, setUserAdjustedBox] = useState<boolean>(false);
   const imageContainerRef = useRef<HTMLDivElement | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<
@@ -249,7 +265,8 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     setUseBase64Fallback(false);
   }, [row.row, photo?.id]);
 
-  const isRowVerified = Boolean(row.checked || (!row.needs_check && !row.excluded));
+  // Single source of truth for verification status — strictly separate from exclusion!
+  const isRowVerified = row.is_verified;
   const activeRowsInPhoto = useMemo(
     () => allRowsInPhoto.filter((r) => !r.excluded),
     [allRowsInPhoto]
@@ -257,10 +274,78 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   const otherUnverifiedInPhoto = useMemo(
     () =>
       allRowsInPhoto.filter(
-        (r) => r.row !== row.row && r.needs_check && !r.excluded
+        (r) => r.row !== row.row && !r.is_verified && !r.excluded
       ),
     [allRowsInPhoto, row.row]
   );
+
+  // Resolve counterpart row for side-by-side duplicate comparison
+  const duplicateCounterpart = useMemo(() => {
+    const pool = allRows.length > 0 ? allRows : allRowsInPhoto;
+    if (row.duplicate_of_id) {
+      const byId = pool.find((r) => r.id === row.duplicate_of_id);
+      if (byId) return byId;
+    }
+    if (row.duplicate_of !== null && row.duplicate_of !== undefined) {
+      const byNum = pool.find((r) => r.row === row.duplicate_of);
+      if (byNum) return byNum;
+    }
+    const pointingToMe = pool.find(
+      (r) => r.id !== row.id && (r.duplicate_of_id === row.id || r.duplicate_of === row.row)
+    );
+    if (pointingToMe) return pointingToMe;
+    if (allRowsInPhoto.length > 1) {
+      const other = allRowsInPhoto.find((r) => r.id !== row.id);
+      if (other) return other;
+    }
+    return null;
+  }, [allRows, allRowsInPhoto, row.duplicate_of, row.duplicate_of_id, row.id, row.row]);
+
+  const handleOpenCompare = () => {
+    if (!onOpenDuplicateCompare || !duplicateCounterpart) return;
+    if (row.duplicate_of_id === duplicateCounterpart.id || row.duplicate_of === duplicateCounterpart.row) {
+      onOpenDuplicateCompare(duplicateCounterpart.id, row.id);
+    } else {
+      onOpenDuplicateCompare(row.id, duplicateCounterpart.id);
+    }
+  };
+
+  const handleVerificationAction = async (
+    mode: "verify" | "unverify" | "manual_review"
+  ) => {
+    if (isSaving) return;
+    setIsSaving(true);
+    setSaveFeedback(null);
+    try {
+      if (onSetRowVerification) {
+        const res = await onSetRowVerification(row.row, mode);
+        setSaveFeedback({ text: res.message, isError: !res.ok });
+      } else {
+        onUpdateRow(row.row, (prev) => ({
+          ...prev,
+          checked: mode === "verify",
+          verified: mode === "verify",
+          manual_review_override: mode !== "verify",
+          manual_review_reason:
+            mode === "manual_review"
+              ? "Marked for manual review by user"
+              : mode === "unverify"
+              ? "Manually unverified by user"
+              : null,
+        }));
+        setSaveFeedback({
+          text:
+            mode === "verify"
+              ? "Verified ✓"
+              : mode === "manual_review"
+              ? "Marked for manual review"
+              : "Unverified",
+        });
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const [ymin, xmin, ymax, xmax] = draftBox ?? row.box_2d;
   const hasCropSelection = Boolean(
@@ -303,26 +388,27 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             setManualZoom(1);
             setPanOffsetPx({ x: 0, y: 0 });
           }
-          setSaveFeedback(
-            cropBoxToUse && hadUnsavedRotation
-              ? "Cropped, rotated & saved ✓"
-              : cropBoxToUse
-              ? "Cropped to selection & saved ✓"
-              : hadUnsavedRotation
-              ? "Saved rotated picture & verified ✓"
-              : markAllRowsOnPhoto
-              ? `Saved & verified all ${allRowsInPhoto.length} rows ✓`
-              : "Saved & Verified ✓"
-          );
+          setSaveFeedback({
+            text:
+              cropBoxToUse && hadUnsavedRotation
+                ? "Cropped, rotated & saved ✓"
+                : cropBoxToUse
+                ? "Cropped to selection & saved ✓"
+                : hadUnsavedRotation
+                ? "Saved rotated picture & verified ✓"
+                : markAllRowsOnPhoto
+                ? `Saved & verified all ${allRowsInPhoto.length} rows ✓`
+                : "Saved & Verified (persisted to server) ✓",
+          });
+        } else {
+          setSaveFeedback({
+            text: "Could not confirm server save — please retry.",
+            isError: true,
+          });
         }
-      } else {
-        if (!row.excluded && !row.checked) {
-          onUpdateRow(row.row, (prev) => ({
-            ...prev,
-            checked: true,
-          }));
-        }
-        setSaveFeedback("Saved & Verified ✓");
+      } else if (onSetRowVerification) {
+        const res = await onSetRowVerification(row.row, "verify");
+        setSaveFeedback({ text: res.message, isError: !res.ok });
       }
     } finally {
       setIsSaving(false);
@@ -337,7 +423,12 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
       const ok = await onUndoCropPhoto(photo.id);
       if (ok) {
         setUserAdjustedBox(false);
-        setSaveFeedback("Crop undone — original photo restored");
+        setSaveFeedback({ text: "Crop undone — original photo restored" });
+      } else {
+        setSaveFeedback({
+          text: "Could not confirm crop restore on server.",
+          isError: true,
+        });
       }
     } finally {
       setIsSaving(false);
@@ -608,7 +699,15 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
           <span className="truncate max-w-[260px]">
             File: <strong>{photo?.name || `Photo ${row.photo_index}`}</strong>
           </span>
-          {row.duplicate_of && (
+          {duplicateCounterpart && onOpenDuplicateCompare ? (
+            <button
+              type="button"
+              onClick={handleOpenCompare}
+              className="px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 rounded text-[12px] font-medium cursor-pointer whitespace-nowrap"
+            >
+              ⚖ Compare with #{duplicateCounterpart.row}
+            </button>
+          ) : row.duplicate_of ? (
             <button
               type="button"
               onClick={() => onSelectRow(row.duplicate_of!)}
@@ -616,7 +715,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             >
               compare #{row.duplicate_of}
             </button>
-          )}
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0 tabular-nums">
@@ -1038,17 +1137,30 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
               {photo && activeRowsInPhoto.length > 1 && onKeepOnlyRowOnPhoto && (
                 <button
                   type="button"
-                  onClick={() => {
-                    const excludedCount = onKeepOnlyRowOnPhoto(photo.id, row.row);
-                    if (excludedCount > 0) {
-                      setSaveFeedback(
-                        `Kept Row #${row.row} & excluded ${excludedCount} repeated ${
-                          excludedCount === 1 ? "entry" : "entries"
-                        } ✓`
-                      );
+                  disabled={isSaving}
+                  onClick={async () => {
+                    if (isSaving) return;
+                    setIsSaving(true);
+                    setSaveFeedback(null);
+                    try {
+                      const res = await onKeepOnlyRowOnPhoto(photo.id, row.row);
+                      if (!res.persisted) {
+                        setSaveFeedback({
+                          text: "Could not confirm server save for deduplication.",
+                          isError: true,
+                        });
+                      } else if (res.excludedCount > 0) {
+                        setSaveFeedback({
+                          text: `Kept Row #${row.row} & excluded ${res.excludedCount} repeated ${
+                            res.excludedCount === 1 ? "entry" : "entries"
+                          } (saved) ✓`,
+                        });
+                      }
+                    } finally {
+                      setIsSaving(false);
                     }
                   }}
-                  className="bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 rounded-[6px] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
+                  className="bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white px-2.5 py-1 rounded-[6px] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
                 >
                   Keep Only Row #{row.row} (Exclude {activeRowsInPhoto.length - (row.excluded ? 0 : 1)} Extras)
                 </button>
@@ -1080,82 +1192,122 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
           </div>
         )}
 
-        {/* Active flags & verification banner when receipt has review flags or is verified */}
-        {(row.all_flags.length > 0 || row.checked || otherUnverifiedInPhoto.length > 0) && (
-          <div
-            className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 bg-white/80 text-[#006EFF] text-[14.5px] lg:text-[15.5px] tabular-nums rounded-[6px]"
-            style={{
-              opacity: stage >= 4 ? 1 : 0,
-              transition: "opacity 250ms var(--ease-out)",
-            }}
-          >
-            <span className="truncate">
+        {/* Always-visible Verification & Review Status Banner */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 text-[14px] lg:text-[15px] tabular-nums rounded-[6px] border ${
+            row.verification_status === "verified"
+              ? "bg-emerald-50/90 border-emerald-300 text-emerald-950"
+              : row.verification_status === "manual_review"
+              ? "bg-amber-50 border-amber-300 text-amber-950"
+              : "bg-white/85 border-[#006EFF]/25 text-[#006EFF]"
+          }`}
+          style={{
+            opacity: stage >= 4 ? 1 : 0,
+            transition: "opacity 250ms var(--ease-out)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="font-medium">
               {isRowVerified
                 ? otherUnverifiedInPhoto.length > 0
-                  ? `✓ Verified (this row) · ${otherUnverifiedInPhoto.length} other ${otherUnverifiedInPhoto.length === 1 ? "row" : "rows"} on Photo ${row.photo_index} still needs check`
+                  ? `✓ Verified (this row) · ${otherUnverifiedInPhoto.length} other ${otherUnverifiedInPhoto.length === 1 ? "row" : "rows"} on Photo ${row.photo_index} unverified`
                   : "✓ Verified — checked & confirmed"
-                : `Needs check: ${row.all_flags.map((f) => f.note).join(" · ")}`}
+                : row.verification_status === "manual_review"
+                ? `⚑ Manual Review Override${row.manual_review_reason ? ` — ${row.manual_review_reason}` : ""}`
+                : row.all_flags.length > 0
+                ? `Unverified · Needs check: ${row.all_flags.map((f) => f.note).join(" · ")}`
+                : "Unverified — pending manual confirmation"}
             </span>
-
-            <div className="flex flex-wrap items-center gap-3 shrink-0">
-              {row.tip_mismatch && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onUpdateRow(row.row, (prev) => ({
-                      ...prev,
-                      final_total: row.code_calculated_total,
-                      confidence: { ...prev.confidence, printed_total: 1 },
-                      flags: clearResolvedModelFlags(prev.flags, "final_total"),
-                    }))
-                  }
-                  className="shoebox-link text-[14.5px]"
-                >
-                  use code sum (
-                  {formatCurrencyAmount(
-                    row.code_calculated_total,
-                    row.effective_currency
-                  )}
-                  )
-                </button>
+            {row.excluded && (
+              <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[11.5px] font-semibold">
+                Excluded from totals
+              </span>
+            )}
+            {row.duplicate_classification &&
+              row.duplicate_classification !== "separate_purchase" && (
+                <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[11.5px] font-semibold">
+                  {getDuplicateClassificationLabel(row.duplicate_classification)}
+                  {typeof row.duplicate_confidence === "number"
+                    ? ` (${row.duplicate_confidence}%)`
+                    : ""}
+                </span>
               )}
+          </div>
 
-              {row.duplicate_of !== null && row.duplicate_of !== undefined && (
-                <button
-                  type="button"
-                  onClick={() => onSelectRow(row.duplicate_of!)}
-                  className="shoebox-link text-[14.5px]"
-                >
-                  compare with #{row.duplicate_of}
-                </button>
-              )}
-
-              {otherUnverifiedInPhoto.length > 0 && onSavePhotoAndVerify && (
-                <button
-                  type="button"
-                  disabled={isSaving}
-                  onClick={() => void handleSaveAndVerify(true)}
-                  className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-0.5 rounded text-[13px] font-medium cursor-pointer"
-                >
-                  Verify all {allRowsInPhoto.length} on Photo {row.photo_index}
-                </button>
-              )}
-
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {row.tip_mismatch && (
               <button
                 type="button"
                 onClick={() =>
                   onUpdateRow(row.row, (prev) => ({
                     ...prev,
-                    checked: !isRowVerified,
+                    final_total: row.code_calculated_total,
+                    confidence: { ...prev.confidence, printed_total: 1 },
+                    flags: clearResolvedModelFlags(prev.flags, "final_total"),
                   }))
                 }
-                className="shoebox-link text-[14.5px]"
+                className="shoebox-link text-[13.5px]"
               >
-                {row.checked ? "unverify" : isRowVerified ? "✓ Verified" : "✓ Verify"}
+                use code sum (
+                {formatCurrencyAmount(
+                  row.code_calculated_total,
+                  row.effective_currency
+                )}
+                )
               </button>
-            </div>
+            )}
+
+            {duplicateCounterpart && onOpenDuplicateCompare && (
+              <button
+                type="button"
+                onClick={handleOpenCompare}
+                className="bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-0.5 rounded text-[12.5px] font-medium cursor-pointer whitespace-nowrap"
+              >
+                ⚖ Compare Side-by-Side
+              </button>
+            )}
+
+            {otherUnverifiedInPhoto.length > 0 && onSavePhotoAndVerify && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSaveAndVerify(true)}
+                className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-0.5 rounded text-[12.5px] font-medium cursor-pointer"
+              >
+                Verify all {allRowsInPhoto.length} on Photo {row.photo_index}
+              </button>
+            )}
+
+            {isRowVerified ? (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleVerificationAction("unverify")}
+                className="px-2.5 py-0.5 rounded bg-white hover:bg-amber-100 text-amber-900 border border-amber-400 text-[12.5px] font-medium cursor-pointer disabled:opacity-50"
+              >
+                Unverify
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleVerificationAction("verify")}
+                className="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[12.5px] font-medium cursor-pointer disabled:opacity-50"
+              >
+                ✓ Verify
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleVerificationAction("manual_review")}
+              className="px-2.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 text-[12.5px] font-medium cursor-pointer disabled:opacity-50"
+            >
+              ⚑ Mark for Review
+            </button>
           </div>
-        )}
+        </div>
 
         {/* Editable Merchant, Date, Category, Schedule C Section, Cost Center, Tax/VAT ID, Currency */}
         <div
@@ -1269,7 +1421,23 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             </select>
           </label>
 
-          <label className="col-span-1 md:col-span-6 flex flex-col gap-0.5">
+          <label className="col-span-1 md:col-span-3 flex flex-col gap-0.5">
+            <span className="text-[13px] text-[#006EFF]/75">Receipt / Invoice #</span>
+            <input
+              type="text"
+              value={row.receipt_number ?? ""}
+              placeholder="None"
+              onChange={(e) =>
+                onUpdateRow(row.row, (prev) => ({
+                  ...prev,
+                  receipt_number: e.target.value || null,
+                }))
+              }
+              className="bg-white/75 focus:bg-white text-[#006EFF] px-2 py-1 text-[15px] font-mono outline-none border border-transparent focus:border-[#006EFF]"
+            />
+          </label>
+
+          <label className="col-span-1 md:col-span-3 flex flex-col gap-0.5">
             <span className="text-[13px] text-[#006EFF]/75">Tax / VAT ID</span>
             <input
               type="text"
@@ -1559,38 +1727,52 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                 : ""}
             </span>
             {saveFeedback && (
-              <span className="inline-flex items-center px-2.5 py-0.5 rounded bg-emerald-600 text-white text-[13px] font-medium">
-                {saveFeedback}
+              <span
+                className={`inline-flex items-center px-2.5 py-0.5 rounded text-white text-[13px] font-medium ${
+                  saveFeedback.isError ? "bg-red-600" : "bg-emerald-600"
+                }`}
+              >
+                {saveFeedback.text}
               </span>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 sm:gap-4">
-            {!row.excluded && (
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateRow(row.row, (prev) => ({
-                    ...prev,
-                    checked: !isRowVerified,
-                  }))
-                }
-                className={`px-3 py-1 rounded-[7px] text-[14px] font-medium border cursor-pointer transition ${
-                  isRowVerified
-                    ? "bg-emerald-50 text-emerald-800 border-emerald-400 hover:bg-emerald-100"
-                    : "bg-white text-[#006EFF] border-[#006EFF]/35 hover:bg-[#F2F7FF]"
-                }`}
-              >
-                {isRowVerified ? "✓ Verified" : "✓ Verify"}
-              </button>
-            )}
+          <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() =>
+                void handleVerificationAction(isRowVerified ? "unverify" : "verify")
+              }
+              className={`px-3 py-1 rounded-[7px] text-[13.5px] font-medium border cursor-pointer transition disabled:opacity-50 ${
+                isRowVerified
+                  ? "bg-emerald-50 text-emerald-800 border-emerald-400 hover:bg-amber-50 hover:text-amber-900 hover:border-amber-400"
+                  : "bg-white text-[#006EFF] border-[#006EFF]/35 hover:bg-[#F2F7FF]"
+              }`}
+              title={
+                isRowVerified
+                  ? "Click to Unverify (enables persistent manual review override)"
+                  : "Click to mark Verified"
+              }
+            >
+              {isRowVerified ? "✓ Verified (Unverify)" : "✓ Verify"}
+            </button>
+
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleVerificationAction("manual_review")}
+              className="px-2.5 py-1 rounded-[7px] text-[13.5px] font-medium bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-400 cursor-pointer transition disabled:opacity-50"
+            >
+              ⚑ Review
+            </button>
 
             {photo && (
               <button
                 type="button"
                 disabled={isSaving}
                 onClick={() => void handleSaveAndVerify(false)}
-                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 text-white px-4 py-1.5 rounded-[8px] text-[14.5px] font-medium shadow-xs cursor-pointer transition whitespace-nowrap"
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 text-white px-4 py-1.5 rounded-[8px] text-[14px] font-medium shadow-xs cursor-pointer transition whitespace-nowrap"
               >
                 {isSaving
                   ? "Saving…"
@@ -1624,7 +1806,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                   excluded: !prev.excluded,
                 }))
               }
-              className="shoebox-link text-[15px]"
+              className="shoebox-link text-[14.5px]"
             >
               {row.excluded ? "include in totals" : "exclude from totals"}
             </button>
@@ -1651,13 +1833,50 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(true)}
-                  className="text-[15px] text-red-700 hover:text-red-800 underline underline-offset-4 cursor-pointer"
+                  className="text-[14.5px] text-red-700 hover:text-red-800 underline underline-offset-4 cursor-pointer"
                 >
                   delete receipt
                 </button>
               ))}
           </div>
         </div>
+
+        {/* Audit History Accordion */}
+        {Array.isArray(row.audit_history) && row.audit_history.length > 0 && (
+          <div className="pt-1 text-[12px] text-[#006EFF]/80">
+            <button
+              type="button"
+              onClick={() => setShowAuditHistory((v) => !v)}
+              className="underline hover:text-[#006EFF] cursor-pointer font-medium"
+            >
+              {showAuditHistory ? "▾ Hide" : "▸ Show"} Audit History ({row.audit_history.length}{" "}
+              {row.audit_history.length === 1 ? "change" : "changes"})
+            </button>
+            {showAuditHistory && (
+              <ul className="mt-1.5 max-h-32 overflow-y-auto bg-white/80 border border-[#006EFF]/20 rounded-[6px] p-2 space-y-1 text-[11.5px] text-slate-700 list-none m-0">
+                {row.audit_history
+                  .slice()
+                  .reverse()
+                  .map((entry) => (
+                    <li
+                      key={entry.id}
+                      className="flex items-start justify-between gap-2 border-b border-slate-100 last:border-0 pb-1 last:pb-0"
+                    >
+                      <span>
+                        <strong className="uppercase text-[10.5px] text-[#006EFF] mr-1.5">
+                          {entry.action}
+                        </strong>
+                        {entry.details}
+                      </span>
+                      <span className="font-mono text-[10.5px] text-slate-400 whitespace-nowrap shrink-0">
+                        {new Date(entry.timestamp).toLocaleString()}
+                      </span>
+                    </li>
+                  ))}
+              </ul>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

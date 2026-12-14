@@ -96,9 +96,19 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
     [computedRows]
   );
 
-  const totalAmount = useMemo(
+  const verifiedRows = useMemo(
+    () => activeRows.filter((r) => r.is_verified),
+    [activeRows]
+  );
+
+  const unverifiedRows = useMemo(
+    () => activeRows.filter((r) => !r.is_verified),
+    [activeRows]
+  );
+
+  const verifiedTotal = useMemo(
     () =>
-      activeRows.reduce(
+      verifiedRows.reduce(
         (sum, r) =>
           sum +
           (r.converted_main_total !== null
@@ -106,27 +116,43 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
             : r.code_calculated_total),
         0
       ),
-    [activeRows]
+    [verifiedRows]
   );
 
-  const toCheckCount = useMemo(
-    () => activeRows.filter((r) => r.needs_check).length,
-    [activeRows]
+  const unverifiedTotal = useMemo(
+    () =>
+      unverifiedRows.reduce(
+        (sum, r) =>
+          sum +
+          (r.converted_main_total !== null
+            ? r.converted_main_total
+            : r.code_calculated_total),
+        0
+      ),
+    [unverifiedRows]
   );
+
+  const toCheckCount = unverifiedRows.length;
 
   const categoryTotals = useMemo(() => {
-    const totals: Record<string, number> = {};
+    const verifiedByCat: Record<string, number> = {};
+    const unverifiedByCat: Record<string, number> = {};
     for (const cat of ALL_RECEIPT_CATEGORIES) {
-      totals[cat] = 0;
+      verifiedByCat[cat] = 0;
+      unverifiedByCat[cat] = 0;
     }
     for (const r of activeRows) {
       const amt =
         r.converted_main_total !== null
           ? r.converted_main_total
           : r.code_calculated_total;
-      totals[r.category] = (totals[r.category] || 0) + amt;
+      if (r.is_verified) {
+        verifiedByCat[r.category] = (verifiedByCat[r.category] || 0) + amt;
+      } else {
+        unverifiedByCat[r.category] = (unverifiedByCat[r.category] || 0) + amt;
+      }
     }
-    return totals;
+    return { verifiedByCat, unverifiedByCat };
   }, [activeRows]);
 
   const yearLabel =
@@ -179,16 +205,24 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
       {/* Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
-          <span className="text-[12px] font-mono-badge text-[#006EFF]/70 uppercase">
-            Total Business Expenses
+          <span className="text-[12px] font-mono-badge text-emerald-700 uppercase">
+            Verified Business Expenses
           </span>
           <div className="text-[30px] font-medium text-[#006EFF] mt-1 tabular-nums">
-            {formatCurrencyAmount(totalAmount, reconciliation.mainCurrency)}
+            {formatCurrencyAmount(verifiedTotal, reconciliation.mainCurrency)}
           </div>
-          <span className="text-[12px] text-[#006EFF]/70 mt-1 block">
-            {activeRows.length} {activeRows.length === 1 ? "receipt" : "receipts"} in{" "}
+          <span className="text-[12px] text-[#006EFF]/75 mt-1 block tabular-nums">
+            {verifiedRows.length} verified{" "}
+            {verifiedRows.length === 1 ? "receipt" : "receipts"} in{" "}
             {selectedTaxYear === "all" ? "all years" : selectedTaxYear}
           </span>
+          {unverifiedRows.length > 0 && (
+            <span className="text-[11.5px] text-amber-700 mt-0.5 block tabular-nums">
+              Unverified pending:{" "}
+              {formatCurrencyAmount(unverifiedTotal, reconciliation.mainCurrency)}{" "}
+              ({unverifiedRows.length})
+            </span>
+          )}
         </div>
 
         <div className="bg-white p-5 rounded-[14px] border border-[#006EFF]/15 shadow-sm">
@@ -361,8 +395,18 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                     photo.name.toLowerCase().endsWith(".pdf");
                   const firstMethod = displayRow?.parse_method;
                   const isVerified =
-                    matchedRows.length > 0 &&
-                    matchedRows.every((r) => r.excluded || r.checked || !r.needs_check);
+                    activeMatchedRows.length > 0 &&
+                    activeMatchedRows.every((r) => r.is_verified);
+                  const hasDuplicateFlag = activeMatchedRows.some(
+                    (r) =>
+                      Boolean(r.duplicate_of) ||
+                      Boolean(r.duplicate_of_id) ||
+                      r.all_flags.some(
+                        (f) =>
+                          f.type === "possible_duplicate" ||
+                          f.type === "cross_source_duplicate"
+                      )
+                  );
 
                   return (
                     <div
@@ -398,9 +442,9 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                         <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
                           #{photo.globalIndex}
                         </span>
-                        {activeMatchedRows.length > 1 ? (
+                        {hasDuplicateFlag ? (
                           <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-semibold bg-amber-600 text-white">
-                            ⚠ {activeMatchedRows.length}×
+                            ⚠ Review
                           </span>
                         ) : photo.status === "reading" ? (
                           <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500 text-white">
@@ -538,15 +582,21 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
           </div>
 
           <div className="space-y-3 flex-1 flex flex-col justify-center">
-            {Object.entries(categoryTotals).map(([cat, amount]) => {
-              const pct = totalAmount > 0 ? (amount / totalAmount) * 100 : 0;
+            {Object.entries(categoryTotals.verifiedByCat).map(([cat, amount]) => {
+              const pendingAmt = categoryTotals.unverifiedByCat[cat] || 0;
+              const pct = verifiedTotal > 0 ? (amount / verifiedTotal) * 100 : 0;
               return (
                 <div key={cat} className="space-y-1">
-                  <div className="flex items-center justify-between text-[13.5px]">
+                  <div className="flex items-center justify-between text-[13.5px] gap-2">
                     <span className="font-medium text-[#006EFF]">{cat}</span>
-                    <span className="tabular-nums font-medium text-[#006EFF]">
+                    <span className="tabular-nums font-medium text-[#006EFF] text-right">
                       {formatCurrencyAmount(amount, reconciliation.mainCurrency)}{" "}
                       ({pct.toFixed(0)}%)
+                      {pendingAmt > 0 && (
+                        <span className="text-[11px] font-normal text-amber-700 ml-1.5">
+                          +{formatCurrencyAmount(pendingAmt, reconciliation.mainCurrency)} pending
+                        </span>
+                      )}
                     </span>
                   </div>
                   <div className="w-full h-2.5 bg-[#F2F7FF] rounded-full overflow-hidden border border-[#006EFF]/10">

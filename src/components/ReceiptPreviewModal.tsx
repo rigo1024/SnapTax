@@ -82,9 +82,10 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     setSaveMessage(null);
   }, [photo.id]);
 
+  const activeRowsForVerify = matchedRows.filter((r) => !r.excluded);
   const isAllVerified =
-    matchedRows.length > 0 &&
-    matchedRows.every((r) => Boolean(r.checked || !r.needs_check || r.excluded));
+    activeRowsForVerify.length > 0 &&
+    activeRowsForVerify.every((r) => r.is_verified);
 
   const handleSaveAndVerify = async () => {
     if (!onSavePhotoAndVerify || isSaving) return;
@@ -93,13 +94,15 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     try {
       const hadRotation = !isPdf && rotation !== 0;
       const ok = await onSavePhotoAndVerify(photo.id, {
-        markVerified: matchedRows.length > 0,
+        markVerified: activeRowsForVerify.length > 0,
         markAllRowsOnPhoto: true,
       });
       if (ok) {
         setSaveMessage(
           hadRotation ? "Saved rotated picture & verified ✓" : "Saved & Verified ✓"
         );
+      } else {
+        setSaveMessage("Save failed — server did not confirm");
       }
     } finally {
       setIsSaving(false);
