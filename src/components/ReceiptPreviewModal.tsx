@@ -9,6 +9,14 @@ interface ReceiptPreviewModalProps {
   mainCurrency: string;
   onSelectPhoto: (photoId: string) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
+  onSavePhotoAndVerify?: (
+    photoId: string,
+    options?: {
+      rowNumber?: number;
+      markVerified?: boolean;
+      markAllRowsOnPhoto?: boolean;
+    }
+  ) => Promise<boolean>;
   onInspectPhoto?: (photo: UploadedPhoto) => void;
   onClose: () => void;
 }
@@ -20,6 +28,7 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
   mainCurrency,
   onSelectPhoto,
   onRotatePhoto,
+  onSavePhotoAndVerify,
   onInspectPhoto,
   onClose,
 }) => {
@@ -27,6 +36,8 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [useBase64Fallback, setUseBase64Fallback] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const panStartRef = useRef<{
     startX: number;
     startY: number;
@@ -67,7 +78,32 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setUseBase64Fallback(false);
+    setSaveMessage(null);
   }, [photo.id]);
+
+  const isAllVerified =
+    matchedRows.length > 0 &&
+    matchedRows.every((r) => Boolean(r.checked || !r.needs_check || r.excluded));
+
+  const handleSaveAndVerify = async () => {
+    if (!onSavePhotoAndVerify || isSaving) return;
+    setIsSaving(true);
+    setSaveMessage(null);
+    try {
+      const hadRotation = !isPdf && rotation !== 0;
+      const ok = await onSavePhotoAndVerify(photo.id, {
+        markVerified: matchedRows.length > 0,
+        markAllRowsOnPhoto: true,
+      });
+      if (ok) {
+        setSaveMessage(
+          hadRotation ? "Saved rotated picture & verified ✓" : "Saved & Verified ✓"
+        );
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   const handleResetView = useCallback(() => {
     setZoom(1);
@@ -101,6 +137,7 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
         handleResetView();
       } else if (e.key === "r" || e.key === "R") {
         e.preventDefault();
+        setSaveMessage(null);
         onRotatePhoto?.(photo.id, 90);
       } else if (e.key === "ArrowLeft" && prevPhoto) {
         e.preventDefault();
@@ -215,7 +252,10 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
             <div className="inline-flex items-center bg-white/10 rounded-[8px] border border-white/15 p-0.5">
               <button
                 type="button"
-                onClick={() => onRotatePhoto(photo.id, -90)}
+                onClick={() => {
+                  setSaveMessage(null);
+                  onRotatePhoto(photo.id, -90);
+                }}
                 title="Rotate Left 90°"
                 className="px-2.5 py-1.5 text-[13px] font-medium hover:bg-white/15 rounded-[6px] transition cursor-pointer whitespace-nowrap"
               >
@@ -223,7 +263,10 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onRotatePhoto(photo.id, 90)}
+                onClick={() => {
+                  setSaveMessage(null);
+                  onRotatePhoto(photo.id, 90);
+                }}
                 title="Rotate Right 90° (R)"
                 className="px-2.5 py-1.5 text-[13px] font-medium hover:bg-white/15 rounded-[6px] transition cursor-pointer whitespace-nowrap"
               >
@@ -231,6 +274,28 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
               </button>
             </div>
           )}
+
+          {onSavePhotoAndVerify &&
+            ((!isPdf && rotation !== 0) ||
+              (matchedRows.length > 0 && !isAllVerified) ||
+              saveMessage) && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSaveAndVerify()}
+                className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-55 text-white px-3.5 py-1.5 rounded-[8px] text-[13px] font-medium transition cursor-pointer whitespace-nowrap shadow-xs"
+              >
+                {isSaving
+                  ? "Saving…"
+                  : saveMessage
+                  ? saveMessage
+                  : !isPdf && rotation !== 0
+                  ? matchedRows.length > 0
+                    ? `Save Picture (${rotation}°) & Verify ✓`
+                    : `Save Picture (${rotation}°) ✓`
+                  : "Mark Verified ✓"}
+              </button>
+            )}
 
           {!isPdf && (
             <div className="inline-flex items-center bg-white/10 rounded-[8px] border border-white/15 p-0.5 tabular-nums">

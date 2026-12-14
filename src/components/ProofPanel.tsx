@@ -32,6 +32,14 @@ interface ProofPanelProps {
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
+  onSavePhotoAndVerify?: (
+    photoId: string,
+    options?: {
+      rowNumber?: number;
+      markVerified?: boolean;
+      markAllRowsOnPhoto?: boolean;
+    }
+  ) => Promise<boolean>;
   onOpenLightbox?: () => void;
   onDeleteRow?: (rowId: string) => void;
   onClose: () => void;
@@ -50,6 +58,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   onSelectRow,
   onUpdateRow,
   onRotatePhoto,
+  onSavePhotoAndVerify,
   onOpenLightbox,
   onDeleteRow,
   onClose,
@@ -71,6 +80,8 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     origPanY: number;
   } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const imageContainerRef = useRef<HTMLDivElement | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<
     "nw" | "ne" | "sw" | "se" | null
@@ -223,10 +234,55 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     setDraftBox(null);
     draftBoxRef.current = null;
     setConfirmDelete(false);
+    setSaveFeedback(null);
     setManualZoom(1);
     setPanOffsetPx({ x: 0, y: 0 });
     setUseBase64Fallback(false);
   }, [row.row, photo?.id]);
+
+  const isRowVerified = Boolean(row.checked || (!row.needs_check && !row.excluded));
+  const otherUnverifiedInPhoto = useMemo(
+    () =>
+      allRowsInPhoto.filter(
+        (r) => r.row !== row.row && r.needs_check && !r.excluded
+      ),
+    [allRowsInPhoto, row.row]
+  );
+
+  const handleSaveAndVerify = async (markAllRowsOnPhoto = false) => {
+    if (isSaving) return;
+    setIsSaving(true);
+    setSaveFeedback(null);
+    try {
+      const hadUnsavedRotation = Boolean(!isPdf && rotation !== 0);
+      if (photo && onSavePhotoAndVerify) {
+        const ok = await onSavePhotoAndVerify(photo.id, {
+          rowNumber: row.row,
+          markVerified: !row.excluded,
+          markAllRowsOnPhoto,
+        });
+        if (ok) {
+          setSaveFeedback(
+            hadUnsavedRotation
+              ? "Saved rotated picture & verified ✓"
+              : markAllRowsOnPhoto
+              ? `Saved & verified all ${allRowsInPhoto.length} rows ✓`
+              : "Saved & Verified ✓"
+          );
+        }
+      } else {
+        if (!row.excluded && !row.checked) {
+          onUpdateRow(row.row, (prev) => ({
+            ...prev,
+            checked: true,
+          }));
+        }
+        setSaveFeedback("Saved & Verified ✓");
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
 
   // Drag-to-pan viewport when zoomed in
   useEffect(() => {
@@ -497,7 +553,10 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             <div className="inline-flex items-center bg-[#F2F7FF] border border-[#006EFF]/25 rounded-[6px] p-0.5">
               <button
                 type="button"
-                onClick={() => onRotatePhoto(photo.id, -90)}
+                onClick={() => {
+                  setSaveFeedback(null);
+                  onRotatePhoto(photo.id, -90);
+                }}
                 title="Rotate Left 90°"
                 className="px-2 py-1 text-[12px] font-medium hover:bg-white rounded transition cursor-pointer whitespace-nowrap"
               >
@@ -505,12 +564,26 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => onRotatePhoto(photo.id, 90)}
+                onClick={() => {
+                  setSaveFeedback(null);
+                  onRotatePhoto(photo.id, 90);
+                }}
                 title="Rotate Right 90°"
                 className="px-2 py-1 text-[12px] font-medium hover:bg-white rounded transition cursor-pointer whitespace-nowrap border-l border-[#006EFF]/15"
               >
                 ↻ Rotate
               </button>
+              {rotation !== 0 && onSavePhotoAndVerify && (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void handleSaveAndVerify(false)}
+                  title="Permanently save rotated picture and mark receipt verified"
+                  className="ml-1 px-2.5 py-1 text-[12px] font-medium bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded transition cursor-pointer whitespace-nowrap"
+                >
+                  {isSaving ? "Saving…" : `Save Rotation (${rotation}°) & Verify ✓`}
+                </button>
+              )}
             </div>
           )}
 
@@ -807,22 +880,24 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
 
       {/* Editable proof details + 3-line sum below the photo */}
       <div className="pt-3 shrink-0 flex flex-col gap-2.5">
-        {/* Active flags & verification banner when receipt has review flags or is marked checked */}
-        {(row.all_flags.length > 0 || row.checked) && (
+        {/* Active flags & verification banner when receipt has review flags or is verified */}
+        {(row.all_flags.length > 0 || row.checked || otherUnverifiedInPhoto.length > 0) && (
           <div
-            className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 bg-white/75 text-[#006EFF] text-[14.5px] lg:text-[15.5px] tabular-nums"
+            className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 bg-white/80 text-[#006EFF] text-[14.5px] lg:text-[15.5px] tabular-nums rounded-[6px]"
             style={{
               opacity: stage >= 4 ? 1 : 0,
               transition: "opacity 250ms var(--ease-out)",
             }}
           >
             <span className="truncate">
-              {row.checked && !row.needs_check
-                ? "✓ Checked — review flags resolved"
-                : `To check: ${row.all_flags.map((f) => f.note).join(" · ")}`}
+              {isRowVerified
+                ? otherUnverifiedInPhoto.length > 0
+                  ? `✓ Verified (this row) · ${otherUnverifiedInPhoto.length} other ${otherUnverifiedInPhoto.length === 1 ? "row" : "rows"} on Photo ${row.photo_index} still needs check`
+                  : "✓ Verified — checked & confirmed"
+                : `Needs check: ${row.all_flags.map((f) => f.note).join(" · ")}`}
             </span>
 
-            <div className="flex flex-wrap items-center gap-4 shrink-0">
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
               {row.tip_mismatch && (
                 <button
                   type="button"
@@ -855,17 +930,28 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                 </button>
               )}
 
+              {otherUnverifiedInPhoto.length > 0 && onSavePhotoAndVerify && (
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void handleSaveAndVerify(true)}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-0.5 rounded text-[13px] font-medium cursor-pointer"
+                >
+                  Verify all {allRowsInPhoto.length} on Photo {row.photo_index}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() =>
                   onUpdateRow(row.row, (prev) => ({
                     ...prev,
-                    checked: !prev.checked,
+                    checked: !isRowVerified,
                   }))
                 }
                 className="shoebox-link text-[14.5px]"
               >
-                {row.checked ? "uncheck" : "mark checked"}
+                {row.checked ? "unverify" : isRowVerified ? "✓ Verified" : "✓ Verify"}
               </button>
             </div>
           </div>
@@ -1253,38 +1339,70 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
           </div>
         </div>
 
-        {/* Bottom confidence & exclusion line */}
+        {/* Bottom confidence, Save & Verify button, and exclusion line */}
         <div
-          className="flex flex-wrap items-center justify-between gap-4 pt-1 text-[16px] text-[#006EFF]"
+          className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#006EFF]/20 text-[15px] text-[#006EFF]"
           style={{
             opacity: stage >= 4 ? 1 : 0,
             transition: "opacity 250ms var(--ease-out) 160ms",
           }}
         >
-          <span>
-            Calculated in code · {relevantConfidence.label} read at{" "}
-            {relevantConfidence.pct}% confidence
-            {row.converted_main_total !== null
-              ? ` · converted: ${formatCurrencyAmount(
-                  row.converted_main_total,
-                  mainCurrency
-                )} (${row.user_conversion_date})`
-              : ""}
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span>
+              Calculated in code · {relevantConfidence.label} read at{" "}
+              {relevantConfidence.pct}% confidence
+              {row.converted_main_total !== null
+                ? ` · converted: ${formatCurrencyAmount(
+                    row.converted_main_total,
+                    mainCurrency
+                  )} (${row.user_conversion_date})`
+                : ""}
+            </span>
+            {saveFeedback && (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded bg-emerald-600 text-white text-[13px] font-medium">
+                {saveFeedback}
+              </span>
+            )}
+          </div>
 
-          <div className="flex items-center gap-5">
+          <div className="flex flex-wrap items-center gap-3 sm:gap-4">
             {!row.excluded && (
               <button
                 type="button"
                 onClick={() =>
                   onUpdateRow(row.row, (prev) => ({
                     ...prev,
-                    checked: !prev.checked,
+                    checked: !isRowVerified,
                   }))
                 }
-                className="shoebox-link text-[16px]"
+                className={`px-3 py-1 rounded-[7px] text-[14px] font-medium border cursor-pointer transition ${
+                  isRowVerified
+                    ? "bg-emerald-50 text-emerald-800 border-emerald-400 hover:bg-emerald-100"
+                    : "bg-white text-[#006EFF] border-[#006EFF]/35 hover:bg-[#F2F7FF]"
+                }`}
               >
-                {row.checked ? "✓ checked" : "mark checked"}
+                {isRowVerified ? "✓ Verified" : "✓ Verify"}
+              </button>
+            )}
+
+            {photo && (
+              <button
+                type="button"
+                disabled={isSaving}
+                onClick={() => void handleSaveAndVerify(false)}
+                className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-55 text-white px-4 py-1.5 rounded-[8px] text-[14.5px] font-medium shadow-xs cursor-pointer transition whitespace-nowrap"
+              >
+                {isSaving
+                  ? "Saving…"
+                  : rotation !== 0 && !isPdf
+                  ? row.excluded
+                    ? `Save Picture (${rotation}°)`
+                    : `Save Picture (${rotation}°) & Verify ✓`
+                  : row.excluded
+                  ? "Save Changes ✓"
+                  : isRowVerified
+                  ? "Save Changes ✓"
+                  : "Save & Mark Verified ✓"}
               </button>
             )}
 
@@ -1296,7 +1414,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                   excluded: !prev.excluded,
                 }))
               }
-              className="shoebox-link text-[16px]"
+              className="shoebox-link text-[15px]"
             >
               {row.excluded ? "include in totals" : "exclude from totals"}
             </button>
@@ -1323,7 +1441,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setConfirmDelete(true)}
-                  className="text-[16px] text-red-700 hover:text-red-800 underline underline-offset-4 cursor-pointer"
+                  className="text-[15px] text-red-700 hover:text-red-800 underline underline-offset-4 cursor-pointer"
                 >
                   delete receipt
                 </button>

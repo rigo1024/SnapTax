@@ -69,6 +69,14 @@ interface ResultsViewProps {
     updater: (prev: ReceiptRow) => ReceiptRow
   ) => void;
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
+  onSavePhotoAndVerify?: (
+    photoId: string,
+    options?: {
+      rowNumber?: number;
+      markVerified?: boolean;
+      markAllRowsOnPhoto?: boolean;
+    }
+  ) => Promise<boolean>;
   onOpenOrCreateRowForPhoto?: (photoId: string) => number | null;
   onRecategorizeAll?: () => void;
   vendorRules?: VendorCategoryRuleMap;
@@ -154,6 +162,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onSwitchToLocalAndRetry,
   onUpdateRow,
   onRotatePhoto,
+  onSavePhotoAndVerify,
   onOpenOrCreateRowForPhoto,
   onRecategorizeAll,
   vendorRules = {},
@@ -544,7 +553,11 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   const selectedPhotoRows = useMemo(
     () =>
       selectedRow
-        ? computedRows.filter((r) => r.photo_index === selectedRow.photo_index)
+        ? computedRows.filter((r) =>
+            selectedRow.source_photo_id
+              ? r.source_photo_id === selectedRow.source_photo_id
+              : r.photo_index === selectedRow.photo_index
+          )
         : [],
     [computedRows, selectedRow]
   );
@@ -1607,6 +1620,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 className="absolute bottom-2 right-2 flex items-center gap-1.5"
                                 onClick={(e) => e.stopPropagation()}
                               >
+                                {!isPdf &&
+                                  ((photo.rotation ?? 0) % 360 + 360) % 360 !== 0 &&
+                                  onSavePhotoAndVerify && (
+                                    <button
+                                      type="button"
+                                      title="Save rotated picture & verify"
+                                      onClick={() => {
+                                        void onSavePhotoAndVerify(photo.id, {
+                                          markVerified: matchedForYear.length > 0,
+                                          markAllRowsOnPhoto: true,
+                                        });
+                                      }}
+                                      className="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] px-2 py-1 rounded shadow-sm cursor-pointer font-medium"
+                                    >
+                                      Save ↻
+                                    </button>
+                                  )}
                                 {!isPdf && onRotatePhoto && (
                                   <button
                                     type="button"
@@ -2214,7 +2244,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             </span>
                             {catRows.length > 0 && needsCheckCatCount === 0 && (
                               <span className="text-[10.5px] font-medium bg-emerald-100 text-emerald-800 px-1.5 py-0.5 rounded">
-                                ✓ All checked
+                                ✓ All verified
                               </span>
                             )}
                           </div>
@@ -2348,6 +2378,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onSelectRow={(rowNum) => setSelectedRowNumber(rowNum)}
               onUpdateRow={onUpdateRow}
               onRotatePhoto={onRotatePhoto}
+              onSavePhotoAndVerify={onSavePhotoAndVerify}
               onOpenLightbox={
                 selectedRowPhoto
                   ? () => setPreviewPhotoId(selectedRowPhoto.id)
@@ -2376,6 +2407,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           mainCurrency={reconciliation.mainCurrency}
           onSelectPhoto={(photoId) => setPreviewPhotoId(photoId)}
           onRotatePhoto={onRotatePhoto}
+          onSavePhotoAndVerify={onSavePhotoAndVerify}
           onInspectPhoto={(photo) => {
             setPreviewPhotoId(null);
             handleInspectPhoto(photo);

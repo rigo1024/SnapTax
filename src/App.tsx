@@ -134,7 +134,7 @@ function computeSyncStateDigest(
   const photoSig = photos
     .map(
       (p) =>
-        `${p.id}|${p.globalIndex}|${p.rotation ?? 0}|${p.status}|${p.receiptsCount}|${p.updatedAt ?? 0}`
+        `${p.id}|${p.globalIndex}|${p.rotation ?? 0}|${p.width ?? 0}|${p.height ?? 0}|${p.byteSize ?? 0}|${p.status}|${p.receiptsCount}|${p.updatedAt ?? 0}`
     )
     .join(";");
   const rowSig = rows
@@ -467,6 +467,18 @@ export default function App() {
             rotation: remoteNewer
               ? remoteMeta.rotation ?? 0
               : localExisting.rotation ?? remoteMeta.rotation ?? 0,
+            mimeType: remoteNewer
+              ? remoteMeta.mimeType || localExisting.mimeType
+              : localExisting.mimeType,
+            width: remoteNewer
+              ? remoteMeta.width ?? localExisting.width
+              : localExisting.width,
+            height: remoteNewer
+              ? remoteMeta.height ?? localExisting.height
+              : localExisting.height,
+            byteSize: remoteNewer
+              ? remoteMeta.byteSize ?? localExisting.byteSize
+              : localExisting.byteSize,
             status:
               remoteMeta.status === "done" || localExisting.status === "done"
                 ? "done"
@@ -1830,8 +1842,13 @@ export default function App() {
       const prevTarget = prevRows.find((r) => r.row === rowNumber);
       if (!prevTarget) return;
 
-      let updatedTarget = {
-        ...updater(prevTarget),
+      const rawUpdated = updater(prevTarget);
+      let updatedTarget: ReceiptRow = {
+        ...rawUpdated,
+        box_2d:
+          rawUpdated.checked && !isBoxValid(rawUpdated.box_2d)
+            ? ([25, 25, 975, 975] as [number, number, number, number])
+            : rawUpdated.box_2d,
         updatedAt: Date.now(),
       };
       const categoryChanged = updatedTarget.category !== prevTarget.category;
@@ -2074,6 +2091,120 @@ export default function App() {
       });
     },
     []
+  );
+
+  const handleSavePhotoAndVerify = useCallback(
+    async (
+      photoId: string,
+      options?: {
+        rowNumber?: number;
+        markVerified?: boolean;
+        markAllRowsOnPhoto?: boolean;
+      }
+    ): Promise<boolean> => {
+      const targetPhoto = photosRef.current.find((p) => p.id === photoId);
+      if (!targetPhoto) return false;
+
+      const markVerified = options?.markVerified !== false;
+      const markAllRowsOnPhoto =
+        Boolean(options?.markAllRowsOnPhoto) || !options?.rowNumber;
+      const now = Date.now();
+      const normalizedRot = (((targetPhoto.rotation ?? 0) % 360) + 360) % 360;
+      const isPdf =
+        targetPhoto.mimeType === "application/pdf" ||
+        targetPhoto.name.toLowerCase().endsWith(".pdf");
+
+      let updatedPhoto = targetPhoto;
+      let bakedDeg: 0 | 90 | 180 | 270 = 0;
+
+      if (
+        !isPdf &&
+        (normalizedRot === 90 || normalizedRot === 180 || normalizedRot === 270)
+      ) {
+        try {
+          const baked = await bakePhotoRotationUpright(targetPhoto, normalizedRot);
+          const stampedBaked: UploadedPhoto = {
+            ...baked,
+            rotation: 0,
+            updatedAt: now,
+          };
+          bakedDeg = normalizedRot;
+          updatedPhoto = stampedBaked;
+
+          const oldUrl = targetPhoto.objectUrl;
+          const nextPhotos = photosRef.current.map((p) =>
+            p.id === photoId ? stampedBaked : p
+          );
+          photosRef.current = nextPhotos;
+          setPhotos(nextPhotos);
+
+          if (oldUrl.startsWith("blob:") && oldUrl !== stampedBaked.objectUrl) {
+            window.setTimeout(() => URL.revokeObjectURL(oldUrl), 2500);
+          }
+
+          if (stampedBaked.base64Data) {
+            await saveLocalPhotoBlob(
+              stampedBaked.id,
+              stampedBaked.mimeType || "image/jpeg",
+              stampedBaked.base64Data
+            );
+            const uploadedOk = await uploadPhotoPayloadToServer(stampedBaked);
+            if (uploadedOk) {
+              syncedBlobIdsRef.current.add(stampedBaked.id);
+            }
+          }
+        } catch (err) {
+          console.error("Failed to save rotated receipt photo:", err);
+          return false;
+        }
+      }
+
+      let rowMutated = false;
+      const nextRows = rowsRef.current.map((r) => {
+        const belongsToPhoto = r.source_photo_id
+          ? r.source_photo_id === photoId
+          : r.photo_index === updatedPhoto.globalIndex;
+        if (!belongsToPhoto) return r;
+
+        let nextBox = r.box_2d;
+        if (bakedDeg !== 0) {
+          nextBox = rotateBox2dCW(r.box_2d, bakedDeg);
+        }
+
+        const shouldVerifyThisRow =
+          markVerified &&
+          (markAllRowsOnPhoto || r.row === options?.rowNumber);
+
+        if (shouldVerifyThisRow && !isBoxValid(nextBox)) {
+          nextBox = [25, 25, 975, 975];
+        }
+
+        if (bakedDeg !== 0 || shouldVerifyThisRow) {
+          rowMutated = true;
+          return {
+            ...r,
+            box_2d: nextBox,
+            checked: shouldVerifyThisRow ? true : r.checked,
+            updatedAt: now,
+          };
+        }
+        return r;
+      });
+
+      if (rowMutated) {
+        rowsRef.current = nextRows;
+        setRows(nextRows);
+        rebuildReceiptsByPhotoIdMap(nextRows, receiptsByPhotoIdRef.current);
+      }
+
+      if (syncTimeoutRef.current !== null) {
+        window.clearTimeout(syncTimeoutRef.current);
+        syncTimeoutRef.current = null;
+      }
+      await syncWithServerAndSaveLocal();
+      return true;
+    },
+    [syncWithServerAndSaveLocal]
   );
 
   const handleOpenOrCreateRowForPhoto = useCallback(
@@ -2437,6 +2568,7 @@ export default function App() {
           onSwitchToLocalAndRetry={handleSwitchToLocalAndRetry}
           onUpdateRow={handleUpdateRow}
           onRotatePhoto={handleRotatePhoto}
+          onSavePhotoAndVerify={handleSavePhotoAndVerify}
           onOpenOrCreateRowForPhoto={handleOpenOrCreateRowForPhoto}
           onRecategorizeAll={handleRecategorizeAll}
           vendorRules={vendorRules}
