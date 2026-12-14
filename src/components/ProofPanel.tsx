@@ -38,8 +38,12 @@ interface ProofPanelProps {
       rowNumber?: number;
       markVerified?: boolean;
       markAllRowsOnPhoto?: boolean;
+      cropBox?: [number, number, number, number] | null;
     }
   ) => Promise<boolean>;
+  onUndoCropPhoto?: (photoId: string) => Promise<boolean>;
+  canUndoCrop?: boolean;
+  onKeepOnlyRowOnPhoto?: (photoId: string, keepRowNumber: number) => number;
   onOpenLightbox?: () => void;
   onDeleteRow?: (rowId: string) => void;
   onClose: () => void;
@@ -59,6 +63,9 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   onUpdateRow,
   onRotatePhoto,
   onSavePhotoAndVerify,
+  onUndoCropPhoto,
+  canUndoCrop = false,
+  onKeepOnlyRowOnPhoto,
   onOpenLightbox,
   onDeleteRow,
   onClose,
@@ -82,9 +89,10 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
+  const [userAdjustedBox, setUserAdjustedBox] = useState<boolean>(false);
   const imageContainerRef = useRef<HTMLDivElement | null>(null);
   const [draggingCorner, setDraggingCorner] = useState<
-    "nw" | "ne" | "sw" | "se" | null
+    "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e" | null
   >(null);
   const frozenCameraRef = useRef<{
     scale: number;
@@ -235,12 +243,17 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     draftBoxRef.current = null;
     setConfirmDelete(false);
     setSaveFeedback(null);
+    setUserAdjustedBox(false);
     setManualZoom(1);
     setPanOffsetPx({ x: 0, y: 0 });
     setUseBase64Fallback(false);
   }, [row.row, photo?.id]);
 
   const isRowVerified = Boolean(row.checked || (!row.needs_check && !row.excluded));
+  const activeRowsInPhoto = useMemo(
+    () => allRowsInPhoto.filter((r) => !r.excluded),
+    [allRowsInPhoto]
+  );
   const otherUnverifiedInPhoto = useMemo(
     () =>
       allRowsInPhoto.filter(
@@ -249,21 +262,53 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     [allRowsInPhoto, row.row]
   );
 
-  const handleSaveAndVerify = async (markAllRowsOnPhoto = false) => {
+  const [ymin, xmin, ymax, xmax] = draftBox ?? row.box_2d;
+  const hasCropSelection = Boolean(
+    photo &&
+      !isPdf &&
+      (userAdjustedBox
+        ? ymin > 6 || xmin > 6 || ymax < 994 || xmax < 994
+        : ymin > 28 || xmin > 28 || ymax < 972 || xmax < 972)
+  );
+  const shouldCropOnPrimarySave = Boolean(
+    hasCropSelection && (userAdjustedBox || activeRowsInPhoto.length <= 1)
+  );
+
+  const handleSaveAndVerify = async (
+    markAllRowsOnPhoto = false,
+    explicitCrop?: boolean
+  ) => {
     if (isSaving) return;
     setIsSaving(true);
     setSaveFeedback(null);
     try {
       const hadUnsavedRotation = Boolean(!isPdf && rotation !== 0);
+      const applyCrop =
+        explicitCrop !== undefined ? explicitCrop : shouldCropOnPrimarySave;
+      const cropBoxToUse =
+        applyCrop && hasCropSelection
+          ? ([ymin, xmin, ymax, xmax] as [number, number, number, number])
+          : null;
+
       if (photo && onSavePhotoAndVerify) {
         const ok = await onSavePhotoAndVerify(photo.id, {
           rowNumber: row.row,
           markVerified: !row.excluded,
           markAllRowsOnPhoto,
+          cropBox: cropBoxToUse,
         });
         if (ok) {
+          if (cropBoxToUse) {
+            setUserAdjustedBox(false);
+            setManualZoom(1);
+            setPanOffsetPx({ x: 0, y: 0 });
+          }
           setSaveFeedback(
-            hadUnsavedRotation
+            cropBoxToUse && hadUnsavedRotation
+              ? "Cropped, rotated & saved ✓"
+              : cropBoxToUse
+              ? "Cropped to selection & saved ✓"
+              : hadUnsavedRotation
               ? "Saved rotated picture & verified ✓"
               : markAllRowsOnPhoto
               ? `Saved & verified all ${allRowsInPhoto.length} rows ✓`
@@ -278,6 +323,21 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
           }));
         }
         setSaveFeedback("Saved & Verified ✓");
+      }
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleUndoCrop = async () => {
+    if (!photo || !onUndoCropPhoto || isSaving) return;
+    setIsSaving(true);
+    setSaveFeedback(null);
+    try {
+      const ok = await onUndoCropPhoto(photo.id);
+      if (ok) {
+        setUserAdjustedBox(false);
+        setSaveFeedback("Crop undone — original photo restored");
       }
     } finally {
       setIsSaving(false);
@@ -342,26 +402,34 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
         Math.min(1000, Math.round(unrotatedY * 1000))
       );
 
-      let [ymin, xmin, ymax, xmax] = draftBoxRef.current ?? row.box_2d;
+      let [bymin, bxmin, bymax, bxmax] = draftBoxRef.current ?? row.box_2d;
       const minSize = 25;
       if (draggingCorner === "nw") {
-        ymin = Math.min(relY, ymax - minSize);
-        xmin = Math.min(relX, xmax - minSize);
+        bymin = Math.min(relY, bymax - minSize);
+        bxmin = Math.min(relX, bxmax - minSize);
       } else if (draggingCorner === "ne") {
-        ymin = Math.min(relY, ymax - minSize);
-        xmax = Math.max(relX, xmin + minSize);
+        bymin = Math.min(relY, bymax - minSize);
+        bxmax = Math.max(relX, bxmin + minSize);
       } else if (draggingCorner === "sw") {
-        ymax = Math.max(relY, ymin + minSize);
-        xmin = Math.min(relX, xmax - minSize);
+        bymax = Math.max(relY, bymin + minSize);
+        bxmin = Math.min(relX, bxmax - minSize);
       } else if (draggingCorner === "se") {
-        ymax = Math.max(relY, ymin + minSize);
-        xmax = Math.max(relX, xmin + minSize);
+        bymax = Math.max(relY, bymin + minSize);
+        bxmax = Math.max(relX, bxmin + minSize);
+      } else if (draggingCorner === "n") {
+        bymin = Math.min(relY, bymax - minSize);
+      } else if (draggingCorner === "s") {
+        bymax = Math.max(relY, bymin + minSize);
+      } else if (draggingCorner === "w") {
+        bxmin = Math.min(relX, bxmax - minSize);
+      } else if (draggingCorner === "e") {
+        bxmax = Math.max(relX, bxmin + minSize);
       }
       const nextBox: [number, number, number, number] = [
-        ymin,
-        xmin,
-        ymax,
-        xmax,
+        bymin,
+        bxmin,
+        bymax,
+        bxmax,
       ];
       draftBoxRef.current = nextBox;
       setDraftBox(nextBox);
@@ -374,6 +442,8 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
       frozenCameraRef.current = null;
       setDraggingCorner(null);
       if (committedBox) {
+        setUserAdjustedBox(true);
+        setSaveFeedback(null);
         onUpdateRow(row.row, (prev) => ({
           ...prev,
           box_2d: committedBox,
@@ -391,7 +461,6 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     };
   }, [draggingCorner, row.row, row.box_2d, onUpdateRow, rotation]);
 
-  const [ymin, xmin, ymax, xmax] = draftBox ?? row.box_2d;
   const boxCenterX = (xmin + xmax) / 20; // 0..100%
   const boxCenterY = (ymin + ymax) / 20; // 0..100%
   const boxWPercent = Math.max(8, (xmax - xmin) / 10);
@@ -402,10 +471,12 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
     panOffsetPx.x !== 0 ||
     panOffsetPx.y !== 0;
 
-  // Camera pan & scale to centre the receipt box when stage >= 3 (unless manual zoom is active)
+  // Camera pan & scale to centre the receipt box when stage >= 3 (unless manual zoom is active or receipt already fills frame)
+  const isAlreadyFullFrame = boxWPercent >= 88 && boxHPercent >= 88;
   const shouldCameraPan =
     !isManualZoomActive &&
     !reducedMotion &&
+    !isAlreadyFullFrame &&
     stage >= 3 &&
     zoomToBox &&
     ymin >= 0 &&
@@ -414,7 +485,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
   const computedScale = isManualZoomActive
     ? manualZoom
     : shouldCameraPan
-    ? Math.min(2.15, Math.max(1.18, 72 / Math.max(boxWPercent, boxHPercent)))
+    ? Math.min(2.15, Math.max(1.08, 76 / Math.max(boxWPercent, boxHPercent)))
     : 1;
   const computedPanX = shouldCameraPan ? (50 - boxCenterX) * 0.55 : 0;
   const computedPanY = shouldCameraPan ? (50 - boxCenterY) * 0.55 : 0;
@@ -587,6 +658,30 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
             </div>
           )}
 
+          {photo && !isPdf && hasCropSelection && onSavePhotoAndVerify && (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleSaveAndVerify(false, true)}
+              title="Crop out everything outside the selected blue box and save the photo"
+              className="px-2.5 py-1 text-[12px] font-medium bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-[6px] transition cursor-pointer whitespace-nowrap shadow-xs"
+            >
+              {isSaving ? "Cropping…" : "✂ Crop to Selection"}
+            </button>
+          )}
+
+          {photo && !isPdf && canUndoCrop && onUndoCropPhoto && (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleUndoCrop()}
+              title="Restore full uncropped photo"
+              className="px-2.5 py-1 text-[12px] font-medium bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 rounded-[6px] transition cursor-pointer whitespace-nowrap"
+            >
+              ↺ Undo Crop
+            </button>
+          )}
+
           {photo && !isPdf && (
             <div className="inline-flex items-center bg-[#F2F7FF] border border-[#006EFF]/25 rounded-[6px] p-0.5">
               <button
@@ -755,6 +850,38 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                 />
               )}
 
+              {/* Dimmed crop-out preview overlay outside the active selection box */}
+              {!isPdf && (hasCropSelection || draggingCorner !== null) && (
+                <>
+                  <div
+                    className="absolute pointer-events-none bg-slate-950/45"
+                    style={{ top: 0, left: 0, right: 0, height: `${ymin / 10}%` }}
+                  />
+                  <div
+                    className="absolute pointer-events-none bg-slate-950/45"
+                    style={{ top: `${ymax / 10}%`, left: 0, right: 0, bottom: 0 }}
+                  />
+                  <div
+                    className="absolute pointer-events-none bg-slate-950/45"
+                    style={{
+                      top: `${ymin / 10}%`,
+                      left: 0,
+                      width: `${xmin / 10}%`,
+                      height: `${Math.max(0, (ymax - ymin) / 10)}%`,
+                    }}
+                  />
+                  <div
+                    className="absolute pointer-events-none bg-slate-950/45"
+                    style={{
+                      top: `${ymin / 10}%`,
+                      left: `${xmax / 10}%`,
+                      right: 0,
+                      height: `${Math.max(0, (ymax - ymin) / 10)}%`,
+                    }}
+                  />
+                </>
+              )}
+
               {/* Other receipts on the same photo (click to select that row) */}
               {allRowsInPhoto
                 .filter((other) => other.row !== row.row)
@@ -768,8 +895,12 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                         e.stopPropagation();
                         onSelectRow(other.row);
                       }}
-                      title={`Select Row ${other.row}`}
-                      className="absolute border border-dashed border-[#006EFF]/60 hover:border-[#006EFF] bg-[#006EFF]/5 hover:bg-[#006EFF]/15 transition-colors cursor-pointer group"
+                      title={`Select Row ${other.row}${other.excluded ? " (excluded)" : ""}`}
+                      className={`absolute border border-dashed transition-colors cursor-pointer group ${
+                        other.excluded
+                          ? "border-slate-400/50 bg-slate-400/5 opacity-45 hover:opacity-80"
+                          : "border-[#006EFF]/60 hover:border-[#006EFF] bg-[#006EFF]/5 hover:bg-[#006EFF]/15"
+                      }`}
                       style={{
                         top: `${oYmin / 10}%`,
                         left: `${oXmin / 10}%`,
@@ -784,7 +915,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                   );
                 })}
 
-              {/* Active receipt box: 2px blue-900 clockwise SVG draw + draggable corners */}
+              {/* Active receipt box: 2px blue-900 clockwise SVG draw + draggable corners & edges */}
               <div
                 className="absolute pointer-events-none"
                 style={{
@@ -804,7 +935,7 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                     y="0"
                     width="100"
                     height="100"
-                    fill="rgba(0, 110, 255, 0.08)"
+                    fill="rgba(0, 110, 255, 0.04)"
                     stroke="#006EFF"
                     strokeWidth="2"
                     vectorEffect="non-scaling-stroke"
@@ -837,37 +968,52 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
                   Row {row.row}
                 </div>
 
-                {/* Draggable corner handles to adjust box_2d in code */}
-                {(["nw", "ne", "sw", "se"] as const).map((corner) => {
-                  const posClass =
-                    corner === "nw"
-                      ? "-top-1.5 -left-1.5 cursor-nwse-resize"
-                      : corner === "ne"
-                      ? "-top-1.5 -right-1.5 cursor-nesw-resize"
-                      : corner === "sw"
-                      ? "-bottom-1.5 -left-1.5 cursor-nesw-resize"
-                      : "-bottom-1.5 -right-1.5 cursor-nwse-resize";
-                  return (
-                    <div
-                      key={corner}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        frozenCameraRef.current = {
-                          scale: computedScale,
-                          panX: computedPanX,
-                          panY: computedPanY,
-                        };
-                        setDraggingCorner(corner);
-                      }}
-                      title="Drag corner to adjust receipt bounding box"
-                      className={`pointer-events-auto absolute w-3 h-3 bg-white border-2 border-[#006EFF] ${posClass}`}
-                      style={{
-                        opacity: stage >= 2 ? 1 : 0,
-                        transition: "opacity 200ms var(--ease-out)",
-                      }}
-                    />
-                  );
-                })}
+                {/* Draggable corner & edge handles to adjust crop selection */}
+                {(["nw", "ne", "sw", "se", "n", "s", "w", "e"] as const).map(
+                  (handle) => {
+                    const isCorner = handle.length === 2;
+                    const posClass =
+                      handle === "nw"
+                        ? "-top-1.5 -left-1.5 w-3.5 h-3.5 cursor-nwse-resize"
+                        : handle === "ne"
+                        ? "-top-1.5 -right-1.5 w-3.5 h-3.5 cursor-nesw-resize"
+                        : handle === "sw"
+                        ? "-bottom-1.5 -left-1.5 w-3.5 h-3.5 cursor-nesw-resize"
+                        : handle === "se"
+                        ? "-bottom-1.5 -right-1.5 w-3.5 h-3.5 cursor-nwse-resize"
+                        : handle === "n"
+                        ? "-top-1.5 left-1/2 -translate-x-1/2 w-6 h-2.5 cursor-ns-resize rounded-xs"
+                        : handle === "s"
+                        ? "-bottom-1.5 left-1/2 -translate-x-1/2 w-6 h-2.5 cursor-ns-resize rounded-xs"
+                        : handle === "w"
+                        ? "top-1/2 -left-1.5 -translate-y-1/2 w-2.5 h-6 cursor-ew-resize rounded-xs"
+                        : "top-1/2 -right-1.5 -translate-y-1/2 w-2.5 h-6 cursor-ew-resize rounded-xs";
+                    return (
+                      <div
+                        key={handle}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          frozenCameraRef.current = {
+                            scale: computedScale,
+                            panX: computedPanX,
+                            panY: computedPanY,
+                          };
+                          setDraggingCorner(handle);
+                        }}
+                        title={
+                          isCorner
+                            ? "Drag corner to adjust crop selection"
+                            : "Drag edge to adjust crop selection"
+                        }
+                        className={`pointer-events-auto absolute bg-white border-2 border-[#006EFF] ${posClass}`}
+                        style={{
+                          opacity: stage >= 2 ? 1 : 0,
+                          transition: "opacity 200ms var(--ease-out)",
+                        }}
+                      />
+                    );
+                  }
+                )}
               </div>
             </div>
           </div>
@@ -880,6 +1026,60 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
 
       {/* Editable proof details + 3-line sum below the photo */}
       <div className="pt-3 shrink-0 flex flex-col gap-2.5">
+        {/* Multi-entry / Repeated Photo Manual Review Bar (e.g., 2x–9x rows on one photo) */}
+        {allRowsInPhoto.length > 1 && (
+          <div className="px-3 py-2 bg-amber-50 border border-amber-300 rounded-[8px] flex flex-col gap-1.5 text-[13px] text-amber-950">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">
+                ⚠ {activeRowsInPhoto.length} active{" "}
+                {activeRowsInPhoto.length === 1 ? "entry" : "entries"} on Photo{" "}
+                {row.photo_index} ({allRowsInPhoto.length} total extracted)
+              </span>
+              {photo && activeRowsInPhoto.length > 1 && onKeepOnlyRowOnPhoto && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const excludedCount = onKeepOnlyRowOnPhoto(photo.id, row.row);
+                    if (excludedCount > 0) {
+                      setSaveFeedback(
+                        `Kept Row #${row.row} & excluded ${excludedCount} repeated ${
+                          excludedCount === 1 ? "entry" : "entries"
+                        } ✓`
+                      );
+                    }
+                  }}
+                  className="bg-amber-600 hover:bg-amber-700 text-white px-2.5 py-1 rounded-[6px] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
+                >
+                  Keep Only Row #{row.row} (Exclude {activeRowsInPhoto.length - (row.excluded ? 0 : 1)} Extras)
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {allRowsInPhoto.map((rItem) => (
+                <button
+                  key={rItem.id}
+                  type="button"
+                  onClick={() => onSelectRow(rItem.row)}
+                  className={`px-2 py-0.5 rounded text-[11.5px] font-medium border cursor-pointer transition tabular-nums ${
+                    rItem.row === row.row
+                      ? "bg-[#006EFF] text-white border-[#006EFF]"
+                      : rItem.excluded
+                      ? "bg-white/60 text-slate-500 border-slate-300 line-through hover:bg-white"
+                      : "bg-white text-amber-900 border-amber-300 hover:bg-amber-100"
+                  }`}
+                >
+                  #{rItem.row} ·{" "}
+                  {formatCurrencyAmount(
+                    rItem.code_calculated_total,
+                    rItem.effective_currency
+                  )}
+                  {rItem.excluded ? " (excl.)" : ""}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Active flags & verification banner when receipt has review flags or is verified */}
         {(row.all_flags.length > 0 || row.checked || otherUnverifiedInPhoto.length > 0) && (
           <div
@@ -1394,10 +1594,20 @@ export const ProofPanel: React.FC<ProofPanelProps> = ({
               >
                 {isSaving
                   ? "Saving…"
+                  : rotation !== 0 && !isPdf && shouldCropOnPrimarySave
+                  ? row.excluded
+                    ? `Rotate, Crop & Save`
+                    : `Rotate, Crop & Verify ✓`
                   : rotation !== 0 && !isPdf
                   ? row.excluded
                     ? `Save Picture (${rotation}°)`
                     : `Save Picture (${rotation}°) & Verify ✓`
+                  : shouldCropOnPrimarySave
+                  ? row.excluded
+                    ? "Crop & Save ✓"
+                    : isRowVerified
+                    ? "Crop & Save ✓"
+                    : "Crop, Save & Verify ✓"
                   : row.excluded
                   ? "Save Changes ✓"
                   : isRowVerified

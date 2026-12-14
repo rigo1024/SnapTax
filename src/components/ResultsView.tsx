@@ -46,6 +46,7 @@ interface ResultsViewProps {
     photoIds: string[],
     updates: {
       checked?: boolean;
+      markForReview?: boolean;
       category?: ReceiptCategory;
       schedule_c_line?: number;
     }
@@ -75,8 +76,13 @@ interface ResultsViewProps {
       rowNumber?: number;
       markVerified?: boolean;
       markAllRowsOnPhoto?: boolean;
+      cropBox?: [number, number, number, number] | null;
     }
   ) => Promise<boolean>;
+  onUndoCropPhoto?: (photoId: string) => Promise<boolean>;
+  undoableCropPhotoIds?: string[];
+  onKeepOnlyRowOnPhoto?: (photoId: string, keepRowNumber?: number) => number;
+  onDeduplicatePhotos?: (photoIds: string[]) => number;
   onOpenOrCreateRowForPhoto?: (photoId: string) => number | null;
   onRecategorizeAll?: () => void;
   vendorRules?: VendorCategoryRuleMap;
@@ -163,6 +169,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onUpdateRow,
   onRotatePhoto,
   onSavePhotoAndVerify,
+  onUndoCropPhoto,
+  undoableCropPhotoIds = [],
+  onKeepOnlyRowOnPhoto,
+  onDeduplicatePhotos,
   onOpenOrCreateRowForPhoto,
   onRecategorizeAll,
   vendorRules = {},
@@ -184,7 +194,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     "gallery"
   );
   const [receiptsFilter, setReceiptsFilter] = useState<
-    "all" | "needs_check" | "verified" | "parsing_unparsed"
+    "all" | "needs_check" | "duplicates_review" | "verified" | "parsing_unparsed"
   >("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [sectionFilter, setSectionFilter] = useState<string>("all");
@@ -218,11 +228,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   }, [computedRows, selectedTaxYear]);
 
   const handleInspectPhoto = (photo: UploadedPhoto) => {
-    const matched = computedRows.find((r) =>
+    const matchedRowsForPhoto = computedRows.filter((r) =>
       r.source_photo_id
         ? r.source_photo_id === photo.id
         : r.photo_index === photo.globalIndex
     );
+    const matched =
+      matchedRowsForPhoto.find((r) => !r.excluded) ?? matchedRowsForPhoto[0];
     if (matched) {
       setSelectedRowNumber(matched.row);
       return;
@@ -251,15 +263,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           : matchedAll.filter(
               (r) => !r.date || r.date.startsWith(selectedTaxYear)
             );
+      const activeRowsForYear = matchedForYear.filter((r) => !r.excluded);
+      const activeEntryCount = activeRowsForYear.length;
+      const hasDuplicateFlag = activeRowsForYear.some(
+        (r) =>
+          Boolean(r.duplicate_of) ||
+          r.all_flags.some(
+            (f) =>
+              f.type === "possible_duplicate" ||
+              f.type === "cross_source_duplicate"
+          )
+      );
+      const needsDuplicateReview = activeEntryCount > 1 || hasDuplicateFlag;
       const isUnparsed = matchedAll.length === 0;
       const isParsing = photo.status === "reading";
       const isError = photo.status === "error";
-      const needsCheck = matchedForYear.some((r) => r.needs_check && !r.excluded);
+      const needsCheck = activeRowsForYear.some((r) => r.needs_check);
       const isVerified =
         !isUnparsed &&
         matchedForYear.length > 0 &&
-        matchedForYear.every((r) => !r.needs_check || r.checked);
-      const photoTotal = matchedForYear.reduce(
+        matchedForYear.every((r) => r.excluded || !r.needs_check || r.checked);
+      const photoTotal = activeRowsForYear.reduce(
         (acc, r) =>
           acc +
           (r.converted_main_total !== null
@@ -271,7 +295,11 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         photo,
         matchedAll,
         matchedForYear,
-        primaryRow: matchedForYear[0] ?? matchedAll[0] ?? null,
+        activeRowsForYear,
+        activeEntryCount,
+        hasDuplicateFlag,
+        needsDuplicateReview,
+        primaryRow: activeRowsForYear[0] ?? matchedForYear[0] ?? matchedAll[0] ?? null,
         isUnparsed,
         isParsing,
         isError,
@@ -295,6 +323,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       }
 
       if (receiptsFilter === "needs_check" && !item.needsCheck) {
+        return false;
+      }
+      if (receiptsFilter === "duplicates_review" && !item.needsDuplicateReview) {
         return false;
       }
       if (receiptsFilter === "verified" && !item.isVerified) {
@@ -369,6 +400,21 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     [allGalleryItems]
   );
 
+  const duplicateReviewPhotos = useMemo(
+    () => allGalleryItems.filter((item) => item.needsDuplicateReview),
+    [allGalleryItems]
+  );
+
+  const duplicateReviewPhotosCount = duplicateReviewPhotos.length;
+
+  const multiEntryDuplicatePhotoIds = useMemo(
+    () =>
+      allGalleryItems
+        .filter((item) => item.activeEntryCount > 1)
+        .map((item) => item.photo.id),
+    [allGalleryItems]
+  );
+
   const verifiedPhotosCount = useMemo(
     () => allGalleryItems.filter((item) => item.isVerified).length,
     [allGalleryItems]
@@ -387,6 +433,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     );
     return activeSelectedIds.filter((id) => parsedPhotoIdSet.has(id));
   }, [activeSelectedIds, allGalleryItems]);
+
+  const selectedMultiEntryIds = useMemo(() => {
+    if (activeSelectedIds.length === 0) return [] as string[];
+    const multiSet = new Set(multiEntryDuplicatePhotoIds);
+    return activeSelectedIds.filter((id) => multiSet.has(id));
+  }, [activeSelectedIds, multiEntryDuplicatePhotoIds]);
 
   const selectedHasVerified = useMemo(() => {
     if (selectedParsedIds.length === 0) return false;
@@ -440,6 +492,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           .filter((item) => item.needsCheck)
           .map((item) => item.photo.id)
       )
+    );
+  };
+
+  const handleSelectDuplicates = () => {
+    setConfirmDeleteSelected(false);
+    setSelectedPhotoIds(
+      new Set(duplicateReviewPhotos.map((item) => item.photo.id))
     );
   };
 
@@ -499,9 +558,32 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
 
   const filteredTableRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const multiEntryPhotoKeys = new Set<string>();
+    const activeCountByPhoto = new Map<string, number>();
+    for (const r of filteredRows) {
+      if (r.excluded) continue;
+      const key = r.source_photo_id || `idx_${r.photo_index}`;
+      const nextCount = (activeCountByPhoto.get(key) || 0) + 1;
+      activeCountByPhoto.set(key, nextCount);
+      if (nextCount > 1) multiEntryPhotoKeys.add(key);
+    }
+
     return filteredRows.filter((row) => {
       if (receiptsFilter === "needs_check" && (!row.needs_check || row.excluded)) {
         return false;
+      }
+      if (receiptsFilter === "duplicates_review") {
+        if (row.excluded) return false;
+        const key = row.source_photo_id || `idx_${row.photo_index}`;
+        const isMulti = multiEntryPhotoKeys.has(key);
+        const isDup =
+          Boolean(row.duplicate_of) ||
+          row.all_flags.some(
+            (f) =>
+              f.type === "possible_duplicate" ||
+              f.type === "cross_source_duplicate"
+          );
+        if (!isMulti && !isDup) return false;
       }
       if (receiptsFilter === "verified" && (row.needs_check || row.excluded)) {
         return false;
@@ -1083,6 +1165,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 setSectionFilter("all");
                 setActiveSaasTab("receipts");
               }}
+              duplicateReviewCount={duplicateReviewPhotosCount}
+              onOpenDuplicatesReview={() => {
+                setReceiptsFilter("duplicates_review");
+                setCategoryFilter("all");
+                setSectionFilter("all");
+                setActiveSaasTab("receipts");
+              }}
               unparsedCount={unparsedOrParsingPhotos.length}
               isReading={isReading}
               onParseUnparsed={
@@ -1188,6 +1277,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setReceiptsFilter("duplicates_review")}
+                    title="Filter supposed duplicates and photos with multiple repeated entries (e.g. 2x–11x) for manual review"
+                    className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      receiptsFilter === "duplicates_review"
+                        ? "bg-amber-600 text-white border-amber-600 shadow-xs"
+                        : duplicateReviewPhotosCount > 0
+                        ? "bg-amber-50 text-amber-900 border-amber-400 hover:bg-amber-100"
+                        : "bg-white text-amber-800 border-amber-300 hover:bg-amber-50"
+                    }`}
+                  >
+                    ⚠ Duplicates / Review ({duplicateReviewPhotosCount})
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setReceiptsFilter("verified")}
                     className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
                       receiptsFilter === "verified"
@@ -1276,6 +1379,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                         </button>
                       )}
 
+                      {duplicateReviewPhotosCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={handleSelectDuplicates}
+                          className="px-3 py-1.5 rounded-[8px] bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                        >
+                          Select Duplicates ({duplicateReviewPhotosCount})
+                        </button>
+                      )}
+
                       {unparsedOrParsingPhotos.length > 0 && (
                         <button
                           type="button"
@@ -1305,8 +1418,49 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                     <div className="flex flex-wrap items-center gap-2">
                       {activeSelectedIds.length > 0 ? (
                         <>
+                          {onDeduplicatePhotos && selectedMultiEntryIds.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const excludedCount = onDeduplicatePhotos(
+                                  selectedMultiEntryIds
+                                );
+                                if (excludedCount > 0) {
+                                  setBulkActionNotice(
+                                    `Kept 1 best entry per file and excluded ${excludedCount} repeated ${
+                                      excludedCount === 1 ? "entry" : "entries"
+                                    } from totals.`
+                                  );
+                                }
+                                handleClearSelection();
+                              }}
+                              className="bg-amber-600 hover:bg-amber-700 text-white px-3.5 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                            >
+                              Keep Best 1 &amp; Exclude Extras ({selectedMultiEntryIds.length})
+                            </button>
+                          )}
                           {onBulkUpdatePhotos && selectedParsedIds.length > 0 && (
                             <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const flagged = onBulkUpdatePhotos(
+                                    selectedParsedIds,
+                                    { checked: false, markForReview: true }
+                                  );
+                                  if (flagged > 0) {
+                                    setBulkActionNotice(
+                                      `Flagged ${flagged} ${
+                                        flagged === 1 ? "entry" : "entries"
+                                      } for manual review (unverified & moved to Needs Check + Duplicates / Review).`
+                                    );
+                                  }
+                                  handleClearSelection();
+                                }}
+                                className="bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400 px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium cursor-pointer transition whitespace-nowrap"
+                              >
+                                ⚑ Mark for Review ({selectedParsedIds.length})
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleBulkVerify(true, false)}
@@ -1475,6 +1629,63 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       </button>
                     </div>
                   )}
+                  {/* Special Manual Review Context Strip for Duplicates / Multi-Entry Filter */}
+                  {receiptsFilter === "duplicates_review" && (
+                    <div className="pt-2 border-t border-amber-200 flex flex-wrap items-center justify-between gap-3 bg-amber-50 -mx-6 px-6 py-2.5 -mb-3">
+                      <div className="text-[12.5px] text-amber-950">
+                        <strong>Manual Review — Supposed Duplicates &amp; Multi-Entry Files:</strong>{" "}
+                        Isolates photos inserted multiple times (e.g. 2×–11×) or flagged as possible duplicates, even if previously verified. Mark them for review, inspect any card, or keep only the best entry per file.
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {onBulkUpdatePhotos && duplicateReviewPhotos.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const ids = duplicateReviewPhotos.map(
+                                (item) => item.photo.id
+                              );
+                              const flagged = onBulkUpdatePhotos(ids, {
+                                checked: false,
+                                markForReview: true,
+                              });
+                              if (flagged > 0) {
+                                setBulkActionNotice(
+                                  `Marked ${ids.length} supposed duplicate ${
+                                    ids.length === 1 ? "file" : "files"
+                                  } (${flagged} entries) for manual review.`
+                                );
+                              }
+                            }}
+                            className="bg-white hover:bg-amber-100 text-amber-950 border border-amber-400 px-3 py-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer transition whitespace-nowrap"
+                          >
+                            ⚑ Mark All for Review ({duplicateReviewPhotos.length})
+                          </button>
+                        )}
+                        {onDeduplicatePhotos && multiEntryDuplicatePhotoIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const excludedCount = onDeduplicatePhotos(
+                                multiEntryDuplicatePhotoIds
+                              );
+                              if (excludedCount > 0) {
+                                setBulkActionNotice(
+                                  `Kept 1 best entry on ${multiEntryDuplicatePhotoIds.length} repeated ${
+                                    multiEntryDuplicatePhotoIds.length === 1 ? "file" : "files"
+                                  } and excluded ${excludedCount} extra ${
+                                    excludedCount === 1 ? "entry" : "entries"
+                                  } from totals.`
+                                );
+                              }
+                            }}
+                            className="bg-amber-600 hover:bg-amber-700 text-white px-3.5 py-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                          >
+                            Keep Best 1 on All Repeated Files ({multiEntryDuplicatePhotoIds.length})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1520,6 +1731,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       ({
                         photo,
                         matchedForYear,
+                        activeEntryCount,
+                        hasDuplicateFlag,
+                        needsDuplicateReview,
                         primaryRow,
                         isParsing,
                         isError,
@@ -1540,6 +1754,8 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             className={`group bg-[#F2F7FF]/70 rounded-[12px] border overflow-hidden cursor-pointer transition shadow-xs flex flex-col ${
                               isSelected
                                 ? "border-[#006EFF] ring-2 ring-[#006EFF]"
+                                : needsDuplicateReview
+                                ? "border-amber-400 hover:border-amber-600 ring-1 ring-amber-300/70"
                                 : isVerified
                                 ? "border-emerald-300 hover:border-emerald-500"
                                 : "border-[#006EFF]/20 hover:border-[#006EFF]"
@@ -1584,7 +1800,22 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                 </span>
                               </div>
 
-                              <div className="absolute top-2 right-2 flex items-center gap-1">
+                              <div className="absolute top-2 right-2 flex flex-wrap justify-end items-center gap-1 max-w-[70%]">
+                                {activeEntryCount > 1 ? (
+                                  <span
+                                    title={`This file currently has ${activeEntryCount} active entries counted in totals — click to review`}
+                                    className="text-[10.5px] px-2 py-0.5 rounded font-semibold bg-amber-600 text-white shadow-xs"
+                                  >
+                                    ⚠ {activeEntryCount}× entries
+                                  </span>
+                                ) : hasDuplicateFlag ? (
+                                  <span
+                                    title="Flagged as possible duplicate — click to review"
+                                    className="text-[10.5px] px-2 py-0.5 rounded font-semibold bg-amber-600 text-white shadow-xs"
+                                  >
+                                    ⚠ Duplicate
+                                  </span>
+                                ) : null}
                                 {isVerified && (
                                   <span className="text-[10.5px] px-2 py-0.5 rounded font-medium bg-emerald-600 text-white shadow-xs">
                                     ✓ Verified
@@ -1743,36 +1974,58 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                     >
                                       Inspect
                                     </button>
-                                    {primaryRow && onBulkUpdatePhotos && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          onBulkUpdatePhotos([photo.id], {
-                                            checked: !isVerified,
-                                          })
-                                        }
-                                        className={`text-[11px] px-2 py-0.5 rounded font-medium cursor-pointer transition border ${
-                                          isVerified
-                                            ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
-                                            : "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600"
-                                        }`}
-                                      >
-                                        {isVerified ? "✓ Verified" : "✓ Verify"}
-                                      </button>
-                                    )}
-                                    {onReparsePhotos && (
-                                      <button
-                                        type="button"
-                                        disabled={isReading}
-                                        onClick={() =>
-                                          onReparsePhotos([photo.id], { forceAi: true })
-                                        }
-                                        className="text-[11px] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 text-[#006EFF] border border-[#006EFF]/25 px-2 py-0.5 rounded font-medium cursor-pointer transition"
-                                      >
-                                        {isUnparsed ? "Parse AI" : "Re-parse"}
-                                      </button>
-                                    )}
-                                  </div>
+                                      {activeEntryCount > 1 && onKeepOnlyRowOnPhoto && (
+                                        <button
+                                          type="button"
+                                          title={`Keep 1 best entry and exclude ${activeEntryCount - 1} repeated entries from totals`}
+                                          onClick={() => {
+                                            const excludedCount =
+                                              onKeepOnlyRowOnPhoto(photo.id);
+                                            if (excludedCount > 0) {
+                                              setBulkActionNotice(
+                                                `Photo #${photo.globalIndex}: kept 1 entry and excluded ${excludedCount} repeated ${
+                                                  excludedCount === 1
+                                                    ? "entry"
+                                                    : "entries"
+                                                }.`
+                                              );
+                                            }
+                                          }}
+                                          className="text-[11px] bg-amber-600 hover:bg-amber-700 text-white px-2 py-0.5 rounded font-medium cursor-pointer transition"
+                                        >
+                                          Keep 1
+                                        </button>
+                                      )}
+                                      {primaryRow && onBulkUpdatePhotos && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            onBulkUpdatePhotos([photo.id], {
+                                              checked: !isVerified,
+                                            })
+                                          }
+                                          className={`text-[11px] px-2 py-0.5 rounded font-medium cursor-pointer transition border ${
+                                            isVerified
+                                              ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
+                                              : "bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600"
+                                          }`}
+                                        >
+                                          {isVerified ? "✓ Verified" : "✓ Verify"}
+                                        </button>
+                                      )}
+                                      {onReparsePhotos && (
+                                        <button
+                                          type="button"
+                                          disabled={isReading}
+                                          onClick={() =>
+                                            onReparsePhotos([photo.id], { forceAi: true })
+                                          }
+                                          className="text-[11px] bg-[#F2F7FF] hover:bg-[#E5F0FF] disabled:opacity-50 text-[#006EFF] border border-[#006EFF]/25 px-2 py-0.5 rounded font-medium cursor-pointer transition"
+                                        >
+                                          {isUnparsed ? "Parse AI" : "Re-parse"}
+                                        </button>
+                                      )}
+                                    </div>
 
                                   {onDeletePhoto &&
                                     (confirmDeletePhotoId === photo.id ? (
@@ -2379,6 +2632,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               onUpdateRow={onUpdateRow}
               onRotatePhoto={onRotatePhoto}
               onSavePhotoAndVerify={onSavePhotoAndVerify}
+              onUndoCropPhoto={onUndoCropPhoto}
+              canUndoCrop={Boolean(
+                selectedRowPhoto &&
+                  undoableCropPhotoIds.includes(selectedRowPhoto.id)
+              )}
+              onKeepOnlyRowOnPhoto={onKeepOnlyRowOnPhoto}
               onOpenLightbox={
                 selectedRowPhoto
                   ? () => setPreviewPhotoId(selectedRowPhoto.id)

@@ -15,6 +15,7 @@ interface ReceiptPreviewModalProps {
       rowNumber?: number;
       markVerified?: boolean;
       markAllRowsOnPhoto?: boolean;
+      cropBox?: [number, number, number, number] | null;
     }
   ) => Promise<boolean>;
   onInspectPhoto?: (photo: UploadedPhoto) => void;
@@ -193,8 +194,9 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
     handleZoomBy(factor);
   };
 
-  const firstRow = matchedRows[0];
-  const photoTotal = matchedRows.reduce(
+  const activeRows = matchedRows.filter((r) => !r.excluded);
+  const firstRow = activeRows[0] ?? matchedRows[0];
+  const photoTotal = activeRows.reduce(
     (sum, r) =>
       sum +
       (r.converted_main_total !== null
@@ -208,9 +210,14 @@ export const ReceiptPreviewModal: React.FC<ReceiptPreviewModalProps> = ({
       ? { label: "Parsing…", cls: "bg-amber-500/20 text-amber-200 border-amber-400/40" }
       : photo.status === "error"
       ? { label: "Parse Error", cls: "bg-red-500/20 text-red-200 border-red-400/40" }
+      : activeRows.length > 1
+      ? {
+          label: `⚠ ${activeRows.length}× entries`,
+          cls: "bg-amber-500/30 text-amber-100 border-amber-400/60",
+        }
       : matchedRows.length > 0
       ? {
-          label: `${matchedRows.length} ${matchedRows.length === 1 ? "receipt" : "receipts"}`,
+          label: `${activeRows.length} ${activeRows.length === 1 ? "receipt" : "receipts"}`,
           cls: "bg-emerald-500/20 text-emerald-200 border-emerald-400/40",
         }
       : { label: "Unparsed", cls: "bg-white/15 text-white/90 border-white/25" };

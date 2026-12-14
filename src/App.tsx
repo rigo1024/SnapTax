@@ -49,9 +49,11 @@ import {
 import {
   bakePhotoRotationUpright,
   buildPhotoBatches,
+  cropAndRotatePhoto,
   isSupportedImageFile,
   processPhotoInBrowser,
   processPhotosConcurrently,
+  remapBoxAfterCrop,
   rotateBox2dCW,
   stripFileExtension,
 } from "./utils/imageProcessor";
@@ -304,6 +306,16 @@ export default function App() {
   );
   const [learnedNotice, setLearnedNotice] =
     useState<LearnedVendorNotice | null>(null);
+  const [undoableCropPhotoIds, setUndoableCropPhotoIds] = useState<string[]>([]);
+  const cropUndoSnapshotsRef = useRef<
+    Map<
+      string,
+      {
+        photo: UploadedPhoto;
+        boxesByRowId: Record<string, [number, number, number, number]>;
+      }
+    >
+  >(new Map());
 
   useEffect(() => {
     const unsubscribe = initAuth(
@@ -2100,6 +2112,7 @@ export default function App() {
         rowNumber?: number;
         markVerified?: boolean;
         markAllRowsOnPhoto?: boolean;
+        cropBox?: [number, number, number, number] | null;
       }
     ): Promise<boolean> => {
       const targetPhoto = photosRef.current.find((p) => p.id === photoId);
@@ -2110,51 +2123,93 @@ export default function App() {
         Boolean(options?.markAllRowsOnPhoto) || !options?.rowNumber;
       const now = Date.now();
       const normalizedRot = (((targetPhoto.rotation ?? 0) % 360) + 360) % 360;
+      const validRot =
+        normalizedRot === 90 || normalizedRot === 180 || normalizedRot === 270
+          ? normalizedRot
+          : (0 as const);
       const isPdf =
         targetPhoto.mimeType === "application/pdf" ||
         targetPhoto.name.toLowerCase().endsWith(".pdf");
 
+      const requestedCrop =
+        !isPdf &&
+        options?.cropBox &&
+        options.cropBox.length === 4 &&
+        isBoxValid(options.cropBox) &&
+        (options.cropBox[0] > 4 ||
+          options.cropBox[1] > 4 ||
+          options.cropBox[2] < 996 ||
+          options.cropBox[3] < 996)
+          ? options.cropBox
+          : null;
+
       let updatedPhoto = targetPhoto;
       let bakedDeg: 0 | 90 | 180 | 270 = 0;
+      let appliedCropBox: [number, number, number, number] | null = null;
 
-      if (
-        !isPdf &&
-        (normalizedRot === 90 || normalizedRot === 180 || normalizedRot === 270)
-      ) {
+      if (!isPdf && (validRot !== 0 || requestedCrop !== null)) {
         try {
-          const baked = await bakePhotoRotationUpright(targetPhoto, normalizedRot);
-          const stampedBaked: UploadedPhoto = {
-            ...baked,
+          if (requestedCrop) {
+            const existingBoxes: Record<string, [number, number, number, number]> = {};
+            for (const r of rowsRef.current) {
+              const belongs = r.source_photo_id
+                ? r.source_photo_id === photoId
+                : r.photo_index === targetPhoto.globalIndex;
+              if (belongs) {
+                existingBoxes[r.id] = [...r.box_2d] as [number, number, number, number];
+              }
+            }
+            cropUndoSnapshotsRef.current.set(photoId, {
+              photo: { ...targetPhoto },
+              boxesByRowId: existingBoxes,
+            });
+            setUndoableCropPhotoIds(Array.from(cropUndoSnapshotsRef.current.keys()));
+          }
+
+          const transformed = await cropAndRotatePhoto(
+            targetPhoto,
+            requestedCrop,
+            validRot
+          );
+          const stamped: UploadedPhoto = {
+            ...transformed,
             rotation: 0,
             updatedAt: now,
           };
-          bakedDeg = normalizedRot;
-          updatedPhoto = stampedBaked;
+          bakedDeg = validRot;
+          appliedCropBox = requestedCrop;
+          updatedPhoto = stamped;
 
           const oldUrl = targetPhoto.objectUrl;
           const nextPhotos = photosRef.current.map((p) =>
-            p.id === photoId ? stampedBaked : p
+            p.id === photoId ? stamped : p
           );
           photosRef.current = nextPhotos;
           setPhotos(nextPhotos);
 
-          if (oldUrl.startsWith("blob:") && oldUrl !== stampedBaked.objectUrl) {
+          // Keep old blob URL alive if saved in undo snapshot; only revoke if not referenced by undo
+          const undoHeldUrl = cropUndoSnapshotsRef.current.get(photoId)?.photo.objectUrl;
+          if (
+            oldUrl.startsWith("blob:") &&
+            oldUrl !== stamped.objectUrl &&
+            oldUrl !== undoHeldUrl
+          ) {
             window.setTimeout(() => URL.revokeObjectURL(oldUrl), 2500);
           }
 
-          if (stampedBaked.base64Data) {
+          if (stamped.base64Data) {
             await saveLocalPhotoBlob(
-              stampedBaked.id,
-              stampedBaked.mimeType || "image/jpeg",
-              stampedBaked.base64Data
+              stamped.id,
+              stamped.mimeType || "image/jpeg",
+              stamped.base64Data
             );
-            const uploadedOk = await uploadPhotoPayloadToServer(stampedBaked);
+            const uploadedOk = await uploadPhotoPayloadToServer(stamped);
             if (uploadedOk) {
-              syncedBlobIdsRef.current.add(stampedBaked.id);
+              syncedBlobIdsRef.current.add(stamped.id);
             }
           }
         } catch (err) {
-          console.error("Failed to save rotated receipt photo:", err);
+          console.error("Failed to save cropped/rotated receipt photo:", err);
           return false;
         }
       }
@@ -2167,7 +2222,12 @@ export default function App() {
         if (!belongsToPhoto) return r;
 
         let nextBox = r.box_2d;
-        if (bakedDeg !== 0) {
+        if (appliedCropBox) {
+          nextBox =
+            options?.rowNumber && r.row === options.rowNumber
+              ? ([0, 0, 1000, 1000] as [number, number, number, number])
+              : remapBoxAfterCrop(r.box_2d, appliedCropBox, bakedDeg);
+        } else if (bakedDeg !== 0) {
           nextBox = rotateBox2dCW(r.box_2d, bakedDeg);
         }
 
@@ -2179,7 +2239,7 @@ export default function App() {
           nextBox = [25, 25, 975, 975];
         }
 
-        if (bakedDeg !== 0 || shouldVerifyThisRow) {
+        if (appliedCropBox !== null || bakedDeg !== 0 || shouldVerifyThisRow) {
           rowMutated = true;
           return {
             ...r,
@@ -2205,6 +2265,140 @@ export default function App() {
       return true;
     },
     [syncWithServerAndSaveLocal]
+  );
+
+  const handleUndoCropPhoto = useCallback(
+    async (photoId: string): Promise<boolean> => {
+      const snap = cropUndoSnapshotsRef.current.get(photoId);
+      if (!snap) return false;
+
+      const now = Date.now();
+      const restoredPhoto: UploadedPhoto = {
+        ...snap.photo,
+        updatedAt: now,
+      };
+      cropUndoSnapshotsRef.current.delete(photoId);
+      setUndoableCropPhotoIds(Array.from(cropUndoSnapshotsRef.current.keys()));
+
+      const nextPhotos = photosRef.current.map((p) =>
+        p.id === photoId ? restoredPhoto : p
+      );
+      photosRef.current = nextPhotos;
+      setPhotos(nextPhotos);
+
+      const nextRows = rowsRef.current.map((r) => {
+        const origBox = snap.boxesByRowId[r.id];
+        if (!origBox) return r;
+        return {
+          ...r,
+          box_2d: origBox,
+          updatedAt: now,
+        };
+      });
+      rowsRef.current = nextRows;
+      setRows(nextRows);
+      rebuildReceiptsByPhotoIdMap(nextRows, receiptsByPhotoIdRef.current);
+
+      if (restoredPhoto.base64Data) {
+        await saveLocalPhotoBlob(
+          restoredPhoto.id,
+          restoredPhoto.mimeType || "image/jpeg",
+          restoredPhoto.base64Data
+        );
+        const uploadedOk = await uploadPhotoPayloadToServer(restoredPhoto);
+        if (uploadedOk) {
+          syncedBlobIdsRef.current.add(restoredPhoto.id);
+        }
+      }
+
+      if (syncTimeoutRef.current !== null) {
+        window.clearTimeout(syncTimeoutRef.current);
+        syncTimeoutRef.current = null;
+      }
+      await syncWithServerAndSaveLocal();
+      return true;
+    },
+    [syncWithServerAndSaveLocal]
+  );
+
+  const handleKeepOnlyRowOnPhoto = useCallback(
+    (photoId: string, keepRowNumber?: number): number => {
+      const targetPhoto = photosRef.current.find((p) => p.id === photoId);
+      if (!targetPhoto) return 0;
+
+      const matching = rowsRef.current.filter((r) =>
+        r.source_photo_id
+          ? r.source_photo_id === photoId
+          : r.photo_index === targetPhoto.globalIndex
+      );
+      if (matching.length <= 1) return 0;
+
+      let winner =
+        keepRowNumber !== undefined
+          ? matching.find((r) => r.row === keepRowNumber)
+          : undefined;
+
+      if (!winner) {
+        // Pick the best active row: prefer verified/checked, non-excluded, with a merchant name and total
+        const scored = [...matching].sort((a, b) => {
+          const score = (r: ReceiptRow) =>
+            (r.excluded ? -100 : 0) +
+            (r.checked ? 20 : 0) +
+            (r.merchant && r.merchant.trim().length > 2 ? 10 : 0) +
+            (r.final_total !== null || r.printed_total !== null ? 5 : 0) +
+            (r.date ? 3 : 0);
+          const diff = score(b) - score(a);
+          return diff !== 0 ? diff : a.row - b.row;
+        });
+        winner = scored[0];
+      }
+      if (!winner) return 0;
+
+      const now = Date.now();
+      let excludedCount = 0;
+      const nextRows = rowsRef.current.map((r) => {
+        const belongs = r.source_photo_id
+          ? r.source_photo_id === photoId
+          : r.photo_index === targetPhoto.globalIndex;
+        if (!belongs) return r;
+        if (r.id === winner!.id) {
+          return {
+            ...r,
+            excluded: false,
+            updatedAt: now,
+          };
+        }
+        if (!r.excluded) {
+          excludedCount++;
+          return {
+            ...r,
+            excluded: true,
+            updatedAt: now,
+          };
+        }
+        return r;
+      });
+
+      if (excludedCount > 0) {
+        const verified = applyCodeVerifiedDuplicates(nextRows, []);
+        rowsRef.current = verified;
+        setRows(verified);
+        rebuildReceiptsByPhotoIdMap(verified, receiptsByPhotoIdRef.current);
+      }
+      return excludedCount;
+    },
+    []
+  );
+
+  const handleDeduplicatePhotos = useCallback(
+    (photoIds: string[]): number => {
+      let totalExcluded = 0;
+      for (const pid of photoIds) {
+        totalExcluded += handleKeepOnlyRowOnPhoto(pid);
+      }
+      return totalExcluded;
+    },
+    [handleKeepOnlyRowOnPhoto]
   );
 
   const handleOpenOrCreateRowForPhoto = useCallback(
@@ -2330,6 +2524,7 @@ export default function App() {
       photoIds: string[],
       updates: {
         checked?: boolean;
+        markForReview?: boolean;
         category?: ReceiptCategory;
         schedule_c_line?: number;
       }
@@ -2399,10 +2594,36 @@ export default function App() {
           }
         }
 
+        const existingFlags = Array.isArray(r.flags) ? r.flags : [];
+        let nextFlags = existingFlags;
+        if (updates.markForReview) {
+          const alreadyMarked = existingFlags.some(
+            (f) => f.note === "Marked for manual duplicate review"
+          );
+          if (!alreadyMarked) {
+            nextFlags = [
+              ...existingFlags,
+              {
+                type: "possible_duplicate" as const,
+                note: "Marked for manual duplicate review",
+                source: "code" as const,
+              },
+            ];
+          }
+        } else if (updates.checked === true) {
+          nextFlags = existingFlags.filter(
+            (f) => f.note !== "Marked for manual duplicate review"
+          );
+        }
+
         return {
           ...r,
-          checked:
-            updates.checked !== undefined ? updates.checked : r.checked,
+          checked: updates.markForReview
+            ? false
+            : updates.checked !== undefined
+            ? updates.checked
+            : r.checked,
+          flags: nextFlags,
           category: nextCategory,
           schedule_c_line: nextSection,
           box_2d:
@@ -2569,6 +2790,10 @@ export default function App() {
           onUpdateRow={handleUpdateRow}
           onRotatePhoto={handleRotatePhoto}
           onSavePhotoAndVerify={handleSavePhotoAndVerify}
+          onUndoCropPhoto={handleUndoCropPhoto}
+          undoableCropPhotoIds={undoableCropPhotoIds}
+          onKeepOnlyRowOnPhoto={handleKeepOnlyRowOnPhoto}
+          onDeduplicatePhotos={handleDeduplicatePhotos}
           onOpenOrCreateRowForPhoto={handleOpenOrCreateRowForPhoto}
           onRecategorizeAll={handleRecategorizeAll}
           vendorRules={vendorRules}

@@ -312,6 +312,19 @@ export function applyCodeVerifiedDuplicates(
     }
   }
 
+  const computeBoxOverlapRatio = (
+    a: [number, number, number, number],
+    b: [number, number, number, number]
+  ): number => {
+    const interY = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+    const interX = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+    const interArea = interY * interX;
+    if (interArea <= 0) return 0;
+    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+    const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+    return interArea / Math.min(areaA, areaB);
+  };
+
   // 2. Deterministic fallback pass across all pairs in case model missed an obvious duplicate
   const sortedRows = Array.from(byRowNum.values()).sort((a, b) => a.row - b.row);
   for (let i = 0; i < sortedRows.length; i++) {
@@ -334,6 +347,29 @@ export function applyCodeVerifiedDuplicates(
         areDatesWithinOneDay(earlier.date, later.date);
       const simMerchant = areMerchantsSimilar(earlier.merchant, later.merchant);
 
+      const samePhoto =
+        earlier.source_photo_id && later.source_photo_id
+          ? earlier.source_photo_id === later.source_photo_id
+          : earlier.photo_index === later.photo_index;
+
+      const boxOverlap = samePhoto
+        ? computeBoxOverlapRatio(earlier.box_2d, later.box_2d)
+        : 0;
+
+      // Same photo repeated reading (e.g. single invoice extracted 2x-9x on the same image)
+      if (
+        samePhoto &&
+        sameAmount &&
+        (boxOverlap >= 0.35 || simMerchant || (closeDate && !earlier.excluded && !later.excluded))
+      ) {
+        markDuplicatePair(
+          earlier,
+          later,
+          `Repeated entry on Photo #${earlier.photo_index} (same total as row #${earlier.row})`
+        );
+        continue;
+      }
+
       const conflictingTime =
         Boolean(earlier.time?.trim() && later.time?.trim()) &&
         earlier.time!.trim() !== later.time!.trim();
@@ -345,8 +381,7 @@ export function applyCodeVerifiedDuplicates(
       const sameTimeOrDiffPhoto =
         !conflictingTime &&
         !conflictingCard &&
-        (earlier.photo_index !== later.photo_index ||
-          (earlier.time !== null && earlier.time === later.time));
+        (!samePhoto || (earlier.time !== null && earlier.time === later.time));
 
       if (sameAmount && sameCurrency && closeDate && simMerchant && sameTimeOrDiffPhoto) {
         markDuplicatePair(

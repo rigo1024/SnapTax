@@ -712,13 +712,72 @@ export function rotateBox2dCW(
   return [ymin, xmin, ymax, xmax];
 }
 
+async function loadImageElementForCanvas(photo: UploadedPhoto): Promise<HTMLImageElement> {
+  const candidates: string[] = [];
+  if (photo.objectUrl) candidates.push(photo.objectUrl);
+  if (photo.base64Data) {
+    candidates.push(
+      `data:${photo.mimeType || "image/jpeg"};base64,${photo.base64Data}`
+    );
+  }
+  let lastError: Error | null = null;
+  for (const src of candidates) {
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Could not load photo for canvas transform"));
+        el.src = src;
+      });
+      return img;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastError || new Error("No readable image source for photo");
+}
+
 /**
- * Bakes an upright clockwise rotation (90°, 180°, or 270°) into the photo's display canvas
- * so gallery thumbnails, previews, and ProofPanel all display upright cleanly with no clipping.
+ * Remaps a normalized [ymin, xmin, ymax, xmax] box (0..1000) into a newly cropped
+ * and optionally clockwise-rotated image coordinate space.
  */
-export async function bakePhotoRotationUpright(
+export function remapBoxAfterCrop(
+  box: number[],
+  cropBox: [number, number, number, number],
+  degCW: 0 | 90 | 180 | 270 = 0
+): [number, number, number, number] {
+  const [cymin, cxmin, cymax, cxmax] = cropBox;
+  const cw = Math.max(1, cxmax - cxmin);
+  const ch = Math.max(1, cymax - cymin);
+
+  const oymin = Number.isFinite(Number(box[0])) ? Number(box[0]) : 0;
+  const oxmin = Number.isFinite(Number(box[1])) ? Number(box[1]) : 0;
+  const oymax = Number.isFinite(Number(box[2])) ? Number(box[2]) : 1000;
+  const oxmax = Number.isFinite(Number(box[3])) ? Number(box[3]) : 1000;
+
+  const clamp = (v: number) => Math.max(0, Math.min(1000, Math.round(v)));
+  const nymin = clamp(((oymin - cymin) / ch) * 1000);
+  const nxmin = clamp(((oxmin - cxmin) / cw) * 1000);
+  const nymax = clamp(((oymax - cymin) / ch) * 1000);
+  const nxmax = clamp(((oxmax - cxmin) / cw) * 1000);
+
+  const remapped: [number, number, number, number] =
+    nymax - nymin < 20 || nxmax - nxmin < 20
+      ? [0, 0, 1000, 1000]
+      : [nymin, nxmin, nymax, nxmax];
+
+  return rotateBox2dCW(remapped, degCW);
+}
+
+/**
+ * Permanently crops a photo to the selected normalized box_2d [ymin, xmin, ymax, xmax] (0..1000)
+ * in the source image's orientation, and optionally bakes a clockwise rotation (0/90/180/270)
+ * in a single canvas pass so everything outside the selection is removed cleanly.
+ */
+export async function cropAndRotatePhoto(
   photo: UploadedPhoto,
-  degCW: 90 | 180 | 270
+  cropBox?: [number, number, number, number] | null,
+  degCW: 0 | 90 | 180 | 270 = 0
 ): Promise<UploadedPhoto> {
   if (
     photo.mimeType === "application/pdf" ||
@@ -726,25 +785,34 @@ export async function bakePhotoRotationUpright(
   ) {
     return photo;
   }
-  const src =
-    photo.objectUrl ||
-    (photo.base64Data
-      ? `data:${photo.mimeType || "image/jpeg"};base64,${photo.base64Data}`
-      : "");
-  if (!src) return photo;
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error("Could not load photo for auto-rotation"));
-    el.src = src;
-  });
-
+  const img = await loadImageElementForCanvas(photo);
   const w = img.naturalWidth || img.width || photo.width || 1000;
   const h = img.naturalHeight || img.height || photo.height || 1000;
+
+  let sx = 0;
+  let sy = 0;
+  let sw = w;
+  let sh = h;
+
+  if (cropBox && cropBox.length === 4) {
+    const [rawYmin, rawXmin, rawYmax, rawXmax] = cropBox;
+    const ymin = Math.max(0, Math.min(999, Number(rawYmin) || 0));
+    const xmin = Math.max(0, Math.min(999, Number(rawXmin) || 0));
+    const ymax = Math.max(ymin + 1, Math.min(1000, Number(rawYmax) || 1000));
+    const xmax = Math.max(xmin + 1, Math.min(1000, Number(rawXmax) || 1000));
+
+    sx = Math.max(0, Math.min(w - 1, Math.round((xmin / 1000) * w)));
+    sy = Math.max(0, Math.min(h - 1, Math.round((ymin / 1000) * h)));
+    const ex = Math.max(sx + 1, Math.min(w, Math.round((xmax / 1000) * w)));
+    const ey = Math.max(sy + 1, Math.min(h, Math.round((ymax / 1000) * h)));
+    sw = Math.max(1, ex - sx);
+    sh = Math.max(1, ey - sy);
+  }
+
   const swap = degCW === 90 || degCW === 270;
-  const outW = swap ? h : w;
-  const outH = swap ? w : h;
+  const outW = swap ? sh : sw;
+  const outH = swap ? sw : sh;
 
   const canvas = document.createElement("canvas");
   canvas.width = outW;
@@ -765,17 +833,17 @@ export async function bakePhotoRotationUpright(
     ctx.translate(0, outH);
     ctx.rotate(-Math.PI / 2);
   }
-  ctx.drawImage(img, 0, 0, w, h);
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
   ctx.restore();
 
   const blob: Blob = await new Promise((resolve, reject) => {
     canvas.toBlob(
       (b) => {
         if (b) resolve(b);
-        else reject(new Error("Canvas toBlob failed during rotation"));
+        else reject(new Error("Canvas toBlob failed during crop/rotation"));
       },
       "image/jpeg",
-      0.86
+      0.88
     );
   });
 
@@ -792,4 +860,15 @@ export async function bakePhotoRotationUpright(
     rotation: 0,
     byteSize: Math.ceil((nextBase64.length * 3) / 4),
   };
+}
+
+/**
+ * Bakes an upright clockwise rotation (90°, 180°, or 270°) into the photo's display canvas
+ * so gallery thumbnails, previews, and ProofPanel all display upright cleanly with no clipping.
+ */
+export async function bakePhotoRotationUpright(
+  photo: UploadedPhoto,
+  degCW: 90 | 180 | 270
+): Promise<UploadedPhoto> {
+  return cropAndRotatePhoto(photo, null, degCW);
 }

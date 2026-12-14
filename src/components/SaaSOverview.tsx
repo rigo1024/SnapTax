@@ -23,6 +23,8 @@ interface SaaSOverviewProps {
   onRotatePhoto?: (photoId: string, deltaDeg: 90 | -90) => void;
   onDeletePhoto?: (photoId: string) => void;
   onOpenNeedsCheck?: () => void;
+  duplicateReviewCount?: number;
+  onOpenDuplicatesReview?: () => void;
   unparsedCount?: number;
   isReading?: boolean;
   onParseUnparsed?: (forceAi: boolean) => void;
@@ -82,6 +84,8 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
   onRotatePhoto,
   onDeletePhoto,
   onOpenNeedsCheck,
+  duplicateReviewCount = 0,
+  onOpenDuplicatesReview,
   unparsedCount = 0,
   isReading = false,
   onParseUnparsed,
@@ -238,6 +242,30 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
         </div>
       </div>
 
+      {/* Repeated / Multi-Entry Manual Review Alert Banner */}
+      {duplicateReviewCount > 0 && onOpenDuplicatesReview && (
+        <div className="bg-amber-50 border border-amber-300 rounded-[14px] px-5 py-4 flex flex-wrap items-center justify-between gap-4 shadow-xs">
+          <div>
+            <div className="text-[15px] font-semibold text-amber-950">
+              ⚠ {duplicateReviewCount}{" "}
+              {duplicateReviewCount === 1
+                ? "receipt file flagged as duplicate / multi-entry"
+                : "receipt files flagged as duplicates / multi-entry"}
+            </div>
+            <p className="m-0 text-[13px] text-amber-900 mt-0.5">
+              Some receipt photos have multiple repeated entries attached or match another receipt. Open the Duplicates / Review filter to inspect them, mark them for review, or keep only 1 entry per file.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenDuplicatesReview}
+            className="bg-amber-600 hover:bg-amber-700 text-white px-4 py-2 rounded-[8px] text-[13.5px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap shrink-0"
+          >
+            Open Duplicates / Review ({duplicateReviewCount}) →
+          </button>
+        </div>
+      )}
+
       {/* Unparsed Receipts Quick-Action Banner */}
       {unparsedCount > 0 && !isReading && onParseUnparsed && (
         <div className="bg-amber-50 border border-amber-200 rounded-[14px] px-5 py-4 flex flex-wrap items-center justify-between gap-4 shadow-xs">
@@ -318,31 +346,41 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                       ? r.source_photo_id === photo.id
                       : r.photo_index === photo.globalIndex
                   );
-                  const photoTotal = matchedRows.reduce(
-                    (acc, r) => acc + (r.code_calculated_total || 0),
+                  const activeMatchedRows = matchedRows.filter((r) => !r.excluded);
+                  const displayRow = activeMatchedRows[0] ?? matchedRows[0];
+                  const photoTotal = activeMatchedRows.reduce(
+                    (acc, r) =>
+                      acc +
+                      (r.converted_main_total !== null
+                        ? r.converted_main_total
+                        : r.code_calculated_total || 0),
                     0
                   );
                   const isPdf =
                     photo.mimeType === "application/pdf" ||
                     photo.name.toLowerCase().endsWith(".pdf");
-                  const firstMethod = matchedRows[0]?.parse_method;
+                  const firstMethod = displayRow?.parse_method;
                   const isVerified =
                     matchedRows.length > 0 &&
-                    matchedRows.every((r) => r.checked || !r.needs_check);
+                    matchedRows.every((r) => r.excluded || r.checked || !r.needs_check);
 
                   return (
                     <div
                       key={photo.id}
                       onClick={() => {
-                        if (matchedRows[0]) {
-                          onSelectReceipt(matchedRows[0].row);
+                        if (displayRow) {
+                          onSelectReceipt(displayRow.row);
                         } else if (onInspectPhoto) {
                           onInspectPhoto(photo);
                         } else if (onPreviewPhoto) {
                           onPreviewPhoto(photo.id);
                         }
                       }}
-                      className="group relative bg-[#F2F7FF] rounded-[10px] border border-[#006EFF]/20 overflow-hidden cursor-pointer hover:border-[#006EFF] transition shadow-xs flex flex-col min-h-[184px]"
+                      className={`group relative bg-[#F2F7FF] rounded-[10px] border overflow-hidden cursor-pointer transition shadow-xs flex flex-col min-h-[184px] ${
+                        activeMatchedRows.length > 1
+                          ? "border-amber-400 hover:border-amber-600"
+                          : "border-[#006EFF]/20 hover:border-[#006EFF]"
+                      }`}
                     >
                       <div className="w-full h-28 shrink-0 bg-black/5 relative overflow-hidden flex items-center justify-center">
                         {isPdf ? (
@@ -360,7 +398,11 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                         <span className="absolute top-1 left-1 bg-[#006EFF] text-white text-[10px] px-1.5 py-0.5 rounded font-mono">
                           #{photo.globalIndex}
                         </span>
-                        {photo.status === "reading" ? (
+                        {activeMatchedRows.length > 1 ? (
+                          <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-semibold bg-amber-600 text-white">
+                            ⚠ {activeMatchedRows.length}×
+                          </span>
+                        ) : photo.status === "reading" ? (
                           <span className="absolute top-1 right-1 text-[9.5px] px-1.5 py-0.5 rounded font-medium bg-amber-500 text-white">
                             Parsing…
                           </span>
@@ -414,7 +456,7 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                     <div className="p-2.5 flex flex-col justify-between flex-1">
                       <div className="flex items-start justify-between gap-1.5">
                         <span className="text-[12px] font-medium text-[#006EFF] truncate block">
-                          {matchedRows[0]?.merchant || photo.displayName}
+                          {displayRow?.merchant || photo.displayName}
                         </span>
                         {onDeletePhoto &&
                           (confirmDeletePhotoId === photo.id ? (
@@ -460,8 +502,8 @@ export const SaaSOverview: React.FC<SaaSOverviewProps> = ({
                             ? "Parsing… (click to view)"
                             : matchedRows.length === 0
                             ? "Click to inspect"
-                            : `${matchedRows.length} ${
-                                matchedRows.length === 1 ? "item" : "items"
+                            : `${activeMatchedRows.length} ${
+                                activeMatchedRows.length === 1 ? "item" : "items"
                               }`}
                         </span>
                         <span className="font-medium text-[#006EFF]">
