@@ -2323,6 +2323,8 @@ export default function App() {
           const updated: ReceiptRow = {
             ...r,
             excluded: true,
+            duplicate_of: primary.row,
+            duplicate_of_id: primary.id,
             duplicate_resolution: "confirmed_duplicate",
             updatedAt: ts,
           };
@@ -2849,6 +2851,8 @@ export default function App() {
           const excl: ReceiptRow = {
             ...r,
             excluded: true,
+            duplicate_of: winner!.row,
+            duplicate_of_id: winner!.id,
             duplicate_resolution: "confirmed_duplicate",
             updatedAt: ts,
           };
@@ -2885,16 +2889,114 @@ export default function App() {
     async (
       photoIds: string[]
     ): Promise<{ excludedCount: number; persisted: boolean }> => {
-      let totalExcluded = 0;
-      let allPersisted = true;
-      for (const pid of photoIds) {
-        const res = await handleKeepOnlyRowOnPhoto(pid);
-        totalExcluded += res.excludedCount;
-        if (!res.persisted) allPersisted = false;
+      if (photoIds.length === 0) return { excludedCount: 0, persisted: true };
+      const targetPhotos = photosRef.current.filter((p) =>
+        photoIds.includes(p.id)
+      );
+      if (targetPhotos.length === 0) return { excludedCount: 0, persisted: true };
+
+      // Determine winning row per photo in one atomic pass
+      const winnerByPhotoId = new Map<string, ReceiptRow>();
+      const photoById = new Map<string, UploadedPhoto>();
+      const photoByIndex = new Map<number, UploadedPhoto>();
+      for (const p of targetPhotos) {
+        photoById.set(p.id, p);
+        photoByIndex.set(p.globalIndex, p);
       }
-      return { excludedCount: totalExcluded, persisted: allPersisted };
+
+      const rowsByTargetPhotoId = new Map<string, ReceiptRow[]>();
+      for (const r of rowsRef.current) {
+        const target =
+          (r.source_photo_id ? photoById.get(r.source_photo_id) : undefined) ??
+          photoByIndex.get(r.photo_index);
+        if (!target) continue;
+        const list = rowsByTargetPhotoId.get(target.id) || [];
+        list.push(r);
+        rowsByTargetPhotoId.set(target.id, list);
+      }
+
+      for (const [pid, matching] of rowsByTargetPhotoId.entries()) {
+        if (matching.length <= 1) continue;
+        const scored = [...matching].sort((a, b) => {
+          const score = (r: ReceiptRow) =>
+            (r.excluded ? -100 : 0) +
+            (r.verified === true || r.checked ? 20 : 0) +
+            (r.merchant && r.merchant.trim().length > 2 ? 10 : 0) +
+            (r.final_total !== null || r.printed_total !== null ? 5 : 0) +
+            (r.date ? 3 : 0);
+          const diff = score(b) - score(a);
+          return diff !== 0 ? diff : a.row - b.row;
+        });
+        if (scored[0]) winnerByPhotoId.set(pid, scored[0]);
+      }
+
+      if (winnerByPhotoId.size === 0) {
+        return { excludedCount: 0, persisted: true };
+      }
+
+      let totalExcluded = 0;
+      const nextRows = rowsRef.current.map((r) => {
+        const target =
+          (r.source_photo_id ? photoById.get(r.source_photo_id) : undefined) ??
+          photoByIndex.get(r.photo_index);
+        if (!target) return r;
+        const winner = winnerByPhotoId.get(target.id);
+        if (!winner) return r;
+        if (r.id === winner.id) {
+          if (!r.excluded) return r;
+          const ts = nextRowTimestamp(r);
+          const restored: ReceiptRow = {
+            ...r,
+            excluded: false,
+            updatedAt: ts,
+          };
+          restored.audit_history = appendAuditEntry(
+            restored,
+            "keep_primary_entry",
+            `Kept Row #${r.row} as primary entry for Photo #${target.globalIndex}`,
+            { excluded: true },
+            { excluded: false }
+          );
+          return restored;
+        }
+        if (!r.excluded) {
+          totalExcluded++;
+          const ts = nextRowTimestamp(r);
+          const excl: ReceiptRow = {
+            ...r,
+            excluded: true,
+            duplicate_of: winner.row,
+            duplicate_of_id: winner.id,
+            duplicate_resolution: "confirmed_duplicate",
+            updatedAt: ts,
+          };
+          excl.audit_history = appendAuditEntry(
+            excl,
+            "confirm_duplicate",
+            `Excluded repeated entry on Photo #${target.globalIndex} in favor of Row #${winner.row}`,
+            { excluded: false },
+            { excluded: true, duplicate_resolution: "confirmed_duplicate" }
+          );
+          return excl;
+        }
+        return r;
+      });
+
+      if (totalExcluded > 0) {
+        const verified = applyCodeVerifiedDuplicates(
+          nextRows,
+          [],
+          photosRef.current
+        );
+        rowsRef.current = verified;
+        setRows(verified);
+        rebuildReceiptsByPhotoIdMap(verified, receiptsByPhotoIdRef.current);
+        const persisted = await flushPersistNow();
+        return { excludedCount: totalExcluded, persisted };
+      }
+      return { excludedCount: 0, persisted: true };
     },
-    [handleKeepOnlyRowOnPhoto]
+    [flushPersistNow]
   );
 
   const handleOpenOrCreateRowForPhoto = useCallback(
@@ -3099,26 +3201,11 @@ export default function App() {
         }
 
         const existingFlags = Array.isArray(r.flags) ? r.flags : [];
-        let nextFlags = existingFlags;
-        if (updates.markForReview) {
-          const alreadyMarked = existingFlags.some(
-            (f) => f.note === "Marked for manual duplicate review"
-          );
-          if (!alreadyMarked) {
-            nextFlags = [
-              ...existingFlags,
-              {
-                type: "possible_duplicate" as const,
-                note: "Marked for manual duplicate review",
-                source: "code" as const,
-              },
-            ];
-          }
-        } else if (wantVerify) {
-          nextFlags = existingFlags.filter(
-            (f) => f.note !== "Marked for manual duplicate review"
-          );
-        }
+        // Never inject fake possible_duplicate flags when marking for manual review;
+        // manual_review_override + manual_review_reason handles review status cleanly.
+        const nextFlags = existingFlags.filter(
+          (f) => f.note !== "Marked for manual duplicate review"
+        );
 
         const prevSnap = {
           verified: r.verified ?? null,

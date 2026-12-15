@@ -409,24 +409,25 @@ export function applyCodeVerifiedDuplicates(
   const byRowId = new Map<string, ReceiptRow>();
 
   rows.forEach((r) => {
+    const isExcluded = Boolean(r.excluded);
     const cleanRow: ReceiptRow = {
       ...r,
-      // Only strip system-generated auto-duplicate flags; preserve all manual/model flags & overrides
+      // Strip stale duplicate flags; applyCodeVerifiedDuplicates + computeRows re-derive active duplicate flags authoritatively
       flags: (r.flags || []).filter(
         (f) =>
           f.type !== "cross_source_duplicate" &&
-          !(
-            f.type === "possible_duplicate" &&
-            f.source === "code" &&
-            f.note !== "Marked for manual duplicate review"
-          )
+          f.type !== "possible_duplicate"
       ),
-      duplicate_of: null,
-      duplicate_of_id: null,
-      duplicate_reason: null,
-      duplicate_confidence: null,
-      duplicate_classification: null,
-      duplicate_explanation: null,
+      // Preserve reference link on already-excluded duplicates so restore/compare UI can show what they were excluded against,
+      // while clearing auto-detected duplicate fields on active rows before fresh evaluation.
+      duplicate_of: isExcluded ? (r.duplicate_of ?? null) : null,
+      duplicate_of_id: isExcluded ? (r.duplicate_of_id ?? null) : null,
+      duplicate_reason: isExcluded ? (r.duplicate_reason ?? null) : null,
+      duplicate_confidence: isExcluded ? (r.duplicate_confidence ?? null) : null,
+      duplicate_classification: isExcluded
+        ? (r.duplicate_classification ?? null)
+        : null,
+      duplicate_explanation: isExcluded ? (r.duplicate_explanation ?? null) : null,
     };
     byRowNum.set(cleanRow.row, cleanRow);
     byRowId.set(cleanRow.id, cleanRow);
@@ -780,7 +781,7 @@ export function applyCodeVerifiedDuplicates(
     return null;
   };
 
-  // 1. Evaluate model-suggested duplicate pairs through code verification
+  // 1. Evaluate model-suggested duplicate pairs through code verification (ACTIVE rows only!)
   for (const cand of modelDuplicates) {
     const laterRowNum = Math.max(cand.row, cand.duplicate_of);
     const earlierRowNum = Math.min(cand.row, cand.duplicate_of);
@@ -789,6 +790,8 @@ export function applyCodeVerifiedDuplicates(
     const later = byRowNum.get(laterRowNum);
     const earlier = byRowNum.get(earlierRowNum);
     if (!later || !earlier) continue;
+    // Never let an already-excluded row flag an active row (or vice versa)
+    if (earlier.excluded || later.excluded) continue;
 
     const match = evaluatePair(earlier, later, cand.reason);
     if (match) {
@@ -796,12 +799,13 @@ export function applyCodeVerifiedDuplicates(
     }
   }
 
-  // 2. Deterministic multi-signal pass across all row pairs
+  // 2. Deterministic multi-signal pass across ACTIVE row pairs only
   const sortedRows = Array.from(byRowNum.values()).sort((a, b) => a.row - b.row);
-  for (let i = 0; i < sortedRows.length; i++) {
-    for (let j = i + 1; j < sortedRows.length; j++) {
-      const earlier = sortedRows[i];
-      const later = sortedRows[j];
+  const activeSortedRows = sortedRows.filter((r) => !r.excluded);
+  for (let i = 0; i < activeSortedRows.length; i++) {
+    for (let j = i + 1; j < activeSortedRows.length; j++) {
+      const earlier = activeSortedRows[i];
+      const later = activeSortedRows[j];
       const match = evaluatePair(earlier, later);
       if (match) {
         applyCandidateMatch(earlier, later, match);
@@ -1111,8 +1115,8 @@ export function computeShoeboxEngine(
       });
     }
 
-    // 4. Duplicate flag (including cross-source duplicates)
-    if (row.duplicate_of) {
+    // 4. Duplicate flag (only for active non-excluded rows)
+    if (!row.excluded && row.duplicate_of) {
       const earlierTarget = rows.find((r) => r.row === row.duplicate_of);
       const isCrossSource =
         (row.flags || []).some((f) => f.type === "cross_source_duplicate") ||

@@ -221,7 +221,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     "gallery"
   );
   const [receiptsFilter, setReceiptsFilter] = useState<
-    "all" | "needs_check" | "duplicates_review" | "verified" | "parsing_unparsed"
+    | "all"
+    | "needs_check"
+    | "duplicates_review"
+    | "excluded_restorable"
+    | "verified"
+    | "parsing_unparsed"
   >("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [sectionFilter, setSectionFilter] = useState<string>("all");
@@ -287,10 +292,101 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
     setPreviewPhotoId(photo.id);
   };
 
-  // Build ordered list of all duplicate / reviewable comparison pairs (including restorable excluded duplicates)
-  const duplicatePairs = useMemo(() => {
-    const pairs: Array<{ primaryId: string; candidateId: string }> = [];
-    const seenKeys = new Set<string>();
+  // Build ordered list of ACTIVE unresolved duplicate pairs (linear per photo, never quadratic, and never includes already-excluded rows)
+  const { duplicatePairs, excludedRestorePairs } = useMemo(() => {
+    const activePairs: Array<{ primaryId: string; candidateId: string }> = [];
+    const seenActiveKeys = new Set<string>();
+    const restorePairs: Array<{ primaryId: string; candidateId: string }> = [];
+    const seenRestoreKeys = new Set<string>();
+
+    const rowById = new Map<string, ComputedRow>();
+    const rowByNum = new Map<number, ComputedRow>();
+    const activeByPhoto = new Map<string, ComputedRow[]>();
+    for (const r of computedRows) {
+      rowById.set(r.id, r);
+      rowByNum.set(r.row, r);
+      if (!r.excluded) {
+        const k = r.source_photo_id || `idx_${r.photo_index}`;
+        const list = activeByPhoto.get(k) || [];
+        list.push(r);
+        activeByPhoto.set(k, list);
+      }
+    }
+
+    const pushActivePair = (aId: string, bId: string) => {
+      if (aId === bId) return;
+      const a = rowById.get(aId);
+      const b = rowById.get(bId);
+      if (!a || !b || a.excluded || b.excluded) return;
+      const key = aId < bId ? `${aId}::${bId}` : `${bId}::${aId}`;
+      if (seenActiveKeys.has(key)) return;
+      seenActiveKeys.add(key);
+      activePairs.push({ primaryId: aId, candidateId: bId });
+    };
+
+    const pushRestorePair = (primaryId: string, excludedId: string) => {
+      if (primaryId === excludedId) return;
+      const key = `${primaryId}::${excludedId}`;
+      if (seenRestoreKeys.has(key)) return;
+      seenRestoreKeys.add(key);
+      restorePairs.push({ primaryId, candidateId: excludedId });
+    };
+
+    // 1. Engine-detected active duplicates
+    for (const r of computedRows) {
+      if (r.excluded) {
+        // Build restore comparison pair against its active primary (or active sibling on same photo)
+        const linkedPrimary =
+          (r.duplicate_of_id ? rowById.get(r.duplicate_of_id) : undefined) ??
+          (r.duplicate_of !== null && r.duplicate_of !== undefined
+            ? rowByNum.get(r.duplicate_of)
+            : undefined);
+        if (linkedPrimary && linkedPrimary.id !== r.id) {
+          pushRestorePair(linkedPrimary.id, r.id);
+        } else {
+          const photoKey = r.source_photo_id || `idx_${r.photo_index}`;
+          const activeSibling = (activeByPhoto.get(photoKey) || [])[0];
+          if (activeSibling && activeSibling.id !== r.id) {
+            pushRestorePair(activeSibling.id, r.id);
+          }
+        }
+        continue;
+      }
+
+      if (r.duplicate_of_id && rowById.has(r.duplicate_of_id)) {
+        pushActivePair(r.duplicate_of_id, r.id);
+      } else if (
+        r.duplicate_of !== null &&
+        r.duplicate_of !== undefined &&
+        rowByNum.has(r.duplicate_of)
+      ) {
+        pushActivePair(rowByNum.get(r.duplicate_of)!.id, r.id);
+      }
+    }
+
+    // 2. Overlapping active rows on the SAME photo — pair linearly against 1 primary active row (K-1 pairs, not K*(K-1)/2)
+    for (const group of activeByPhoto.values()) {
+      if (group.length < 2) continue;
+      const ordered = [...group].sort((a, b) => a.row - b.row);
+      const primary = ordered[0];
+      for (let i = 1; i < ordered.length; i++) {
+        const candidate = ordered[i];
+        const suppressed =
+          (primary.not_duplicate_of_ids || []).includes(candidate.id) ||
+          (candidate.not_duplicate_of_ids || []).includes(primary.id);
+        if (suppressed) continue;
+        const overlap = computeBoxOverlapRatio(primary.box_2d, candidate.box_2d);
+        if (overlap >= 0.15) {
+          pushActivePair(primary.id, candidate.id);
+        }
+      }
+    }
+
+    return { duplicatePairs: activePairs, excludedRestorePairs: restorePairs };
+  }, [computedRows]);
+
+  // Unified gallery entries over ALL imported photos (parsed, parsing, idle, or errored)
+  const allGalleryItems = useMemo(() => {
     const rowById = new Map<string, ComputedRow>();
     const rowByNum = new Map<number, ComputedRow>();
     for (const r of computedRows) {
@@ -298,58 +394,6 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       rowByNum.set(r.row, r);
     }
 
-    const pushPair = (aId: string, bId: string) => {
-      if (aId === bId) return;
-      const key = aId < bId ? `${aId}::${bId}` : `${bId}::${aId}`;
-      if (seenKeys.has(key)) return;
-      seenKeys.add(key);
-      pairs.push({ primaryId: aId, candidateId: bId });
-    };
-
-    for (const r of computedRows) {
-      if (r.duplicate_of_id && rowById.has(r.duplicate_of_id)) {
-        pushPair(r.duplicate_of_id, r.id);
-      } else if (
-        r.duplicate_of !== null &&
-        r.duplicate_of !== undefined &&
-        rowByNum.has(r.duplicate_of)
-      ) {
-        pushPair(rowByNum.get(r.duplicate_of)!.id, r.id);
-      }
-    }
-
-    // Also include overlapping active rows on the same photo unless explicitly marked not duplicates
-    const byPhoto = new Map<string, ComputedRow[]>();
-    for (const r of computedRows) {
-      if (r.excluded) continue;
-      const k = r.source_photo_id || `idx_${r.photo_index}`;
-      const list = byPhoto.get(k) || [];
-      list.push(r);
-      byPhoto.set(k, list);
-    }
-    for (const group of byPhoto.values()) {
-      if (group.length < 2) continue;
-      for (let i = 0; i < group.length; i++) {
-        for (let j = i + 1; j < group.length; j++) {
-          const a = group[i];
-          const b = group[j];
-          const suppressed =
-            (a.not_duplicate_of_ids || []).includes(b.id) ||
-            (b.not_duplicate_of_ids || []).includes(a.id);
-          if (suppressed) continue;
-          const overlap = computeBoxOverlapRatio(a.box_2d, b.box_2d);
-          if (overlap >= 0.15) {
-            pushPair(a.id, b.id);
-          }
-        }
-      }
-    }
-
-    return pairs;
-  }, [computedRows]);
-
-  // Unified gallery entries over ALL imported photos (parsed, parsing, idle, or errored)
-  const allGalleryItems = useMemo(() => {
     return photos.map((photo) => {
       const matchedAll = computedRows.filter((r) =>
         r.source_photo_id
@@ -363,6 +407,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               (r) => !r.date || r.date.startsWith(selectedTaxYear)
             );
       const activeRowsForYear = matchedForYear.filter((r) => !r.excluded);
+      const excludedRowsForYear = matchedForYear.filter((r) => r.excluded);
       const activeEntryCount = activeRowsForYear.length;
       const hasDuplicateFlag = activeRowsForYear.some(
         (r) =>
@@ -374,13 +419,19 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               f.type === "cross_source_duplicate"
           )
       );
-      const hasExcludedDuplicate = matchedForYear.some(
-        (r) =>
-          r.excluded &&
-          (Boolean(r.duplicate_of_id) ||
-            Boolean(r.duplicate_of) ||
-            r.duplicate_resolution === "confirmed_duplicate")
-      );
+      const hasCrossPhotoDuplicate = activeRowsForYear.some((r) => {
+        const target =
+          (r.duplicate_of_id ? rowById.get(r.duplicate_of_id) : undefined) ??
+          (r.duplicate_of !== null && r.duplicate_of !== undefined
+            ? rowByNum.get(r.duplicate_of)
+            : undefined);
+        if (!target || target.excluded) return false;
+        const targetPhotoId = target.source_photo_id;
+        return targetPhotoId
+          ? targetPhotoId !== photo.id
+          : target.photo_index !== photo.globalIndex;
+      });
+      const hasExcludedRows = excludedRowsForYear.length > 0;
       let hasOverlappingMultiEntry = false;
       if (activeRowsForYear.length > 1) {
         for (let i = 0; i < activeRowsForYear.length && !hasOverlappingMultiEntry; i++) {
@@ -397,13 +448,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           }
         }
       }
-      const needsDuplicateReview =
-        hasDuplicateFlag || hasOverlappingMultiEntry || hasExcludedDuplicate;
-      const photoRowIds = new Set(matchedForYear.map((r) => r.id));
+      // Only ACTIVE unresolved duplicates belong in Duplicates / Review (already-excluded rows live in Excluded / Restorable)
+      const needsDuplicateReview = hasDuplicateFlag || hasOverlappingMultiEntry;
+      const activeRowIds = new Set(activeRowsForYear.map((r) => r.id));
+      const excludedRowIds = new Set(excludedRowsForYear.map((r) => r.id));
       const firstComparePair =
         duplicatePairs.find(
-          (p) => photoRowIds.has(p.primaryId) || photoRowIds.has(p.candidateId)
+          (p) => activeRowIds.has(p.primaryId) || activeRowIds.has(p.candidateId)
         ) ?? null;
+      const firstExcludedPair =
+        excludedRestorePairs.find((p) => excludedRowIds.has(p.candidateId)) ?? null;
 
       const isUnparsed = matchedAll.length === 0;
       const isParsing = photo.status === "reading";
@@ -431,12 +485,15 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         matchedAll,
         matchedForYear,
         activeRowsForYear,
+        excludedRowsForYear,
         activeEntryCount,
         hasDuplicateFlag,
+        hasCrossPhotoDuplicate,
         hasOverlappingMultiEntry,
-        hasExcludedDuplicate,
+        hasExcludedRows,
         needsDuplicateReview,
         firstComparePair,
+        firstExcludedPair,
         primaryRow: activeRowsForYear[0] ?? matchedForYear[0] ?? matchedAll[0] ?? null,
         isUnparsed,
         isParsing,
@@ -447,7 +504,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         photoTotal,
       };
     });
-  }, [photos, computedRows, selectedTaxYear, duplicatePairs]);
+  }, [photos, computedRows, selectedTaxYear, duplicatePairs, excludedRestorePairs]);
 
   const filteredGalleryItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -465,6 +522,9 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         return false;
       }
       if (receiptsFilter === "duplicates_review" && !item.needsDuplicateReview) {
+        return false;
+      }
+      if (receiptsFilter === "excluded_restorable" && !item.hasExcludedRows) {
         return false;
       }
       if (receiptsFilter === "verified" && !item.isVerified) {
@@ -545,6 +605,16 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   );
 
   const duplicateReviewPhotosCount = duplicateReviewPhotos.length;
+
+  const excludedPhotosCount = useMemo(
+    () => allGalleryItems.filter((item) => item.hasExcludedRows).length,
+    [allGalleryItems]
+  );
+
+  const crossPhotoDuplicatePhotosCount = useMemo(
+    () => allGalleryItems.filter((item) => item.hasCrossPhotoDuplicate).length,
+    [allGalleryItems]
+  );
 
   const multiEntryDuplicatePhotoIds = useMemo(
     () =>
@@ -727,17 +797,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         return false;
       }
       if (receiptsFilter === "duplicates_review") {
+        if (row.excluded) return false;
         const isDup =
           pairRowIds.has(row.id) ||
           Boolean(row.duplicate_of) ||
           Boolean(row.duplicate_of_id) ||
-          row.duplicate_resolution === "confirmed_duplicate" ||
           row.all_flags.some(
             (f) =>
               f.type === "possible_duplicate" ||
               f.type === "cross_source_duplicate"
           );
         if (!isDup) return false;
+      }
+      if (receiptsFilter === "excluded_restorable" && !row.excluded) {
+        return false;
       }
       if (receiptsFilter === "verified" && (!row.is_verified || row.excluded)) {
         return false;
@@ -1442,7 +1515,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setReceiptsFilter("duplicates_review")}
-                    title="Filter supposed duplicates and photos with multiple repeated entries (e.g. 2x–11x) for manual review"
+                    title="Filter active unresolved duplicates and photos with repeated overlapping scans"
                     className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
                       receiptsFilter === "duplicates_review"
                         ? "bg-amber-600 text-white border-amber-600 shadow-xs"
@@ -1453,6 +1526,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   >
                     ⚠ Duplicates / Review ({duplicateReviewPhotosCount})
                   </button>
+                  {excludedPhotosCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setReceiptsFilter("excluded_restorable")}
+                      title="Inspect excluded duplicate entries safely preserved out of totals — compare or restore anytime"
+                      className={`px-3 py-1.5 rounded-[8px] text-[12.5px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                        receiptsFilter === "excluded_restorable"
+                          ? "bg-slate-700 text-white border-slate-700 shadow-xs"
+                          : "bg-white text-slate-700 border-slate-300 hover:bg-slate-50"
+                      }`}
+                    >
+                      Excluded / Restorable ({excludedPhotosCount})
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setReceiptsFilter("verified")}
@@ -1827,8 +1914,25 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                   {receiptsFilter === "duplicates_review" && (
                     <div className="pt-2 border-t border-amber-200 flex flex-wrap items-center justify-between gap-3 bg-amber-50 -mx-6 px-6 py-2.5 -mb-3">
                       <div className="text-[12.5px] text-amber-950">
-                        <strong>Manual Review — Duplicate &amp; Overlap Inspector:</strong>{" "}
-                        Compares exact amount, merchant, date/time, receipt #, image similarity, and bounding boxes. Non-overlapping multi-receipt photos and separate purchases are preserved automatically.
+                        <strong>Active Duplicate &amp; Repeated-Scan Review:</strong>{" "}
+                        {multiEntryDuplicatePhotoIds.length > 0 && (
+                          <span>
+                            <strong>{multiEntryDuplicatePhotoIds.length}</strong>{" "}
+                            {multiEntryDuplicatePhotoIds.length === 1 ? "file has" : "files have"}{" "}
+                            repeated overlapping OCR scans on the same photo
+                          </span>
+                        )}
+                        {multiEntryDuplicatePhotoIds.length > 0 && crossPhotoDuplicatePhotosCount > 0 && " · "}
+                        {crossPhotoDuplicatePhotosCount > 0 && (
+                          <span>
+                            <strong>{crossPhotoDuplicatePhotosCount}</strong> cross-photo{" "}
+                            {crossPhotoDuplicatePhotosCount === 1 ? "match" : "matches"}
+                          </span>
+                        )}
+                        {multiEntryDuplicatePhotoIds.length === 0 && crossPhotoDuplicatePhotosCount === 0 && (
+                          <span>No active unresolved duplicates remain.</span>
+                        )}
+                        . Already-excluded duplicates live in <em>Excluded / Restorable</em> and never inflate totals.
                       </div>
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {duplicatePairs.length > 0 && (
@@ -1919,6 +2023,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       </div>
                     </div>
                   )}
+                  {receiptsFilter === "excluded_restorable" && (
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50 -mx-6 px-6 py-2.5 -mb-3">
+                      <div className="text-[12.5px] text-slate-800">
+                        <strong>Excluded / Restorable Entries ({excludedPhotosCount} files):</strong>{" "}
+                        Previously excluded duplicate scans are kept safely out of your totals (never deleted). Compare side-by-side or restore any entry whenever needed.
+                      </div>
+                      {excludedRestorePairs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setComparePair(excludedRestorePairs[0])}
+                          className="bg-slate-700 hover:bg-slate-800 text-white px-3.5 py-1.5 rounded-[8px] text-[12px] font-medium cursor-pointer shadow-xs transition whitespace-nowrap"
+                        >
+                          ⚖ Compare / Restore ({excludedRestorePairs.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1964,12 +2085,14 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                       ({
                         photo,
                         matchedForYear,
+                        excludedRowsForYear,
                         activeEntryCount,
                         hasDuplicateFlag,
                         hasOverlappingMultiEntry,
-                        hasExcludedDuplicate,
+                        hasExcludedRows,
                         needsDuplicateReview,
                         firstComparePair,
+                        firstExcludedPair,
                         primaryRow,
                         isParsing,
                         isError,
@@ -2040,10 +2163,10 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                               <div className="absolute top-2 right-2 flex flex-wrap justify-end items-center gap-1 max-w-[70%]">
                                 {hasOverlappingMultiEntry ? (
                                   <span
-                                    title={`This file has ${activeEntryCount} overlapping active entries — click Compare to review`}
+                                    title={`This photo has ${activeEntryCount} overlapping OCR scans — click Keep 1 or Compare`}
                                     className="text-[10.5px] px-2 py-0.5 rounded font-semibold bg-amber-600 text-white shadow-xs"
                                   >
-                                    ⚠ {activeEntryCount}× overlap
+                                    ⚠ {activeEntryCount}× scans
                                   </span>
                                 ) : hasDuplicateFlag ? (
                                   <span
@@ -2052,12 +2175,12 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                   >
                                     ⚠ Duplicate
                                   </span>
-                                ) : hasExcludedDuplicate ? (
+                                ) : receiptsFilter === "excluded_restorable" && hasExcludedRows ? (
                                   <span
-                                    title="Has excluded duplicate entry that can be restored"
+                                    title={`${excludedRowsForYear.length} excluded duplicate ${excludedRowsForYear.length === 1 ? "entry" : "entries"} preserved — click Compare or Inspect to restore`}
                                     className="text-[10.5px] px-2 py-0.5 rounded font-semibold bg-slate-600 text-white shadow-xs"
                                   >
-                                    Excluded dup
+                                    {excludedRowsForYear.length} excluded
                                   </span>
                                 ) : activeEntryCount > 1 ? (
                                   <span
@@ -2229,7 +2352,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                     >
                                       Inspect
                                     </button>
-                                      {firstComparePair && (
+                                      {firstComparePair ? (
                                         <button
                                           type="button"
                                           title="Open side-by-side duplicate comparison"
@@ -2238,7 +2361,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                                         >
                                           ⚖ Compare
                                         </button>
-                                      )}
+                                      ) : receiptsFilter === "excluded_restorable" &&
+                                        firstExcludedPair ? (
+                                        <button
+                                          type="button"
+                                          title="Compare excluded duplicate entry side-by-side or restore it"
+                                          onClick={() => setComparePair(firstExcludedPair)}
+                                          className="text-[11px] bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 px-2 py-0.5 rounded font-medium cursor-pointer transition"
+                                        >
+                                          ⚖ Compare / Restore
+                                        </button>
+                                      ) : null}
                                       {hasOverlappingMultiEntry && onKeepOnlyRowOnPhoto && (
                                         <button
                                           type="button"
@@ -2543,20 +2676,60 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                             >
                               <div className="inline-flex items-center justify-end gap-1.5">
                                 {(() => {
-                                  const rowPair = duplicatePairs.find(
-                                    (p) =>
-                                      p.primaryId === row.id ||
-                                      p.candidateId === row.id
-                                  );
-                                  if (!rowPair) return null;
+                                  const rowPair = row.excluded
+                                    ? excludedRestorePairs.find(
+                                        (p) => p.candidateId === row.id
+                                      )
+                                    : duplicatePairs.find(
+                                        (p) =>
+                                          p.primaryId === row.id ||
+                                          p.candidateId === row.id
+                                      );
                                   return (
-                                    <button
-                                      type="button"
-                                      onClick={() => setComparePair(rowPair)}
-                                      className="text-[12px] px-2 py-1 rounded font-medium cursor-pointer bg-amber-100 hover:bg-amber-200 text-amber-950 border border-amber-400"
-                                    >
-                                      ⚖ Compare
-                                    </button>
+                                    <>
+                                      {rowPair && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setComparePair(rowPair)}
+                                          className={`text-[12px] px-2 py-1 rounded font-medium cursor-pointer border ${
+                                            row.excluded
+                                              ? "bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300"
+                                              : "bg-amber-100 hover:bg-amber-200 text-amber-950 border-amber-400"
+                                          }`}
+                                        >
+                                          ⚖ Compare
+                                        </button>
+                                      )}
+                                      {row.excluded && onDuplicateReviewAction && (
+                                        <button
+                                          type="button"
+                                          disabled={isPersistingAction}
+                                          onClick={async () => {
+                                            if (isPersistingAction) return;
+                                            setIsPersistingAction(true);
+                                            try {
+                                              const primaryId =
+                                                rowPair?.primaryId ?? row.id;
+                                              const res =
+                                                await onDuplicateReviewAction(
+                                                  "restore_excluded",
+                                                  primaryId,
+                                                  row.id
+                                                );
+                                              showActionNotice(
+                                                res.message,
+                                                !res.ok
+                                              );
+                                            } finally {
+                                              setIsPersistingAction(false);
+                                            }
+                                          }}
+                                          className="text-[12px] px-2 py-1 rounded font-medium cursor-pointer bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white"
+                                        >
+                                          ↺ Restore
+                                        </button>
+                                      )}
+                                    </>
                                   );
                                 })()}
                                 <button
@@ -3053,7 +3226,20 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               ? p.id === candidateRow.source_photo_id
               : p.globalIndex === candidateRow.photo_index
           );
-          const pairIdx = duplicatePairs.findIndex(
+          const activeIdx = duplicatePairs.findIndex(
+            (p) =>
+              (p.primaryId === comparePair.primaryId &&
+                p.candidateId === comparePair.candidateId) ||
+              (p.primaryId === comparePair.candidateId &&
+                p.candidateId === comparePair.primaryId)
+          );
+          const navList =
+            activeIdx >= 0
+              ? duplicatePairs
+              : excludedRestorePairs.length > 0
+              ? excludedRestorePairs
+              : duplicatePairs;
+          const pairIdx = navList.findIndex(
             (p) =>
               (p.primaryId === comparePair.primaryId &&
                 p.candidateId === comparePair.candidateId) ||
@@ -3068,24 +3254,23 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               candidatePhoto={candidatePhoto}
               mainCurrency={reconciliation.mainCurrency}
               pairIndex={pairIdx >= 0 ? pairIdx : 0}
-              totalPairs={Math.max(1, duplicatePairs.length)}
+              totalPairs={Math.max(1, navList.length)}
               onPrevPair={
-                duplicatePairs.length > 1
+                navList.length > 1
                   ? () => {
                       const curr = pairIdx >= 0 ? pairIdx : 0;
                       const prev =
-                        (curr - 1 + duplicatePairs.length) %
-                        duplicatePairs.length;
-                      setComparePair(duplicatePairs[prev]);
+                        (curr - 1 + navList.length) % navList.length;
+                      setComparePair(navList[prev]);
                     }
                   : undefined
               }
               onNextPair={
-                duplicatePairs.length > 1
+                navList.length > 1
                   ? () => {
                       const curr = pairIdx >= 0 ? pairIdx : 0;
-                      const next = (curr + 1) % duplicatePairs.length;
-                      setComparePair(duplicatePairs[next]);
+                      const next = (curr + 1) % navList.length;
+                      setComparePair(navList[next]);
                     }
                   : undefined
               }
