@@ -34,6 +34,7 @@ interface LandingViewProps {
   onRetryFailedBatches: () => void;
   onOpenWorkspaceModal?: () => void;
   onGoToDashboard?: () => void;
+  onOpenBankStatements?: () => void;
 }
 
 export const LandingView: React.FC<LandingViewProps> = ({
@@ -51,6 +52,7 @@ export const LandingView: React.FC<LandingViewProps> = ({
   onRetryFailedBatches,
   onOpenWorkspaceModal,
   onGoToDashboard,
+  onOpenBankStatements,
 }) => {
   const reducedMotion = usePrefersReducedMotion();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -555,6 +557,18 @@ export const LandingView: React.FC<LandingViewProps> = ({
                     {!isDraggingOver && (
                       <div className="flex flex-wrap items-center gap-4 text-[16px] lg:text-[18px]">
                         <span className="shoebox-link">tap to take photo or choose files</span>
+                        {onOpenBankStatements && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenBankStatements();
+                            }}
+                            className="shoebox-link text-[15px] lg:text-[16px] text-[#006EFF] cursor-pointer bg-transparent border-0 p-0"
+                          >
+                            or import bank statement PDFs →
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

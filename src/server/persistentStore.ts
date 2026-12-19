@@ -1,7 +1,13 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
-import type { PersistedPhotoMeta, PersistedSessionState, ReceiptRow } from "../types.ts";
+import type {
+  BankStatementDoc,
+  BankTransaction,
+  PersistedPhotoMeta,
+  PersistedSessionState,
+  ReceiptRow,
+} from "../types.ts";
 import type { VendorCategoryRuleMap } from "../utils/categorizer.ts";
 
 export interface StoredPhotoPayload {
@@ -18,9 +24,13 @@ export interface MergeStateInput {
   photos?: PersistedPhotoMeta[];
   rows?: ReceiptRow[];
   vendorRules?: VendorCategoryRuleMap;
+  statements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
   removePhotoIds?: string[];
   removeRowIds?: string[];
   removeRuleKeys?: string[];
+  removeStatementIds?: string[];
+  removeBankTxIds?: string[];
 }
 
 const MAX_DELETED_HISTORY = 800;
@@ -70,8 +80,12 @@ function emptyState(version = 0): PersistedSessionState {
     photos: [],
     rows: [],
     vendorRules: {},
+    statements: [],
+    bankTransactions: [],
     deletedPhotoIds: [],
     deletedRowIds: [],
+    deletedStatementIds: [],
+    deletedBankTxIds: [],
   };
 }
 
@@ -107,11 +121,21 @@ export function readStoredState(): PersistedSessionState {
         parsed.vendorRules && typeof parsed.vendorRules === "object"
           ? (parsed.vendorRules as VendorCategoryRuleMap)
           : {},
+      statements: Array.isArray(parsed.statements) ? parsed.statements : [],
+      bankTransactions: Array.isArray(parsed.bankTransactions)
+        ? parsed.bankTransactions
+        : [],
       deletedPhotoIds: Array.isArray(parsed.deletedPhotoIds)
         ? parsed.deletedPhotoIds
         : [],
       deletedRowIds: Array.isArray(parsed.deletedRowIds)
         ? parsed.deletedRowIds
+        : [],
+      deletedStatementIds: Array.isArray(parsed.deletedStatementIds)
+        ? parsed.deletedStatementIds
+        : [],
+      deletedBankTxIds: Array.isArray(parsed.deletedBankTxIds)
+        ? parsed.deletedBankTxIds
         : [],
     };
   } catch {
@@ -127,6 +151,8 @@ export async function mergeAndSaveState(
 
     const deletedPhotoSet = new Set<string>(existing.deletedPhotoIds || []);
     const deletedRowSet = new Set<string>(existing.deletedRowIds || []);
+    const deletedStatementSet = new Set<string>(existing.deletedStatementIds || []);
+    const deletedBankTxSet = new Set<string>(existing.deletedBankTxIds || []);
 
     if (Array.isArray(input.removePhotoIds)) {
       for (const id of input.removePhotoIds) {
@@ -141,6 +167,22 @@ export async function mergeAndSaveState(
       for (const id of input.removeRowIds) {
         if (isValidEntityId(id)) {
           deletedRowSet.add(id);
+        }
+      }
+    }
+
+    if (Array.isArray(input.removeStatementIds)) {
+      for (const id of input.removeStatementIds) {
+        if (isValidEntityId(id)) {
+          deletedStatementSet.add(id);
+        }
+      }
+    }
+
+    if (Array.isArray(input.removeBankTxIds)) {
+      for (const id of input.removeBankTxIds) {
+        if (isValidEntityId(id)) {
+          deletedBankTxSet.add(id);
         }
       }
     }
@@ -302,14 +344,97 @@ export async function mergeAndSaveState(
       }
     }
 
+    // Merge bank statements by ID (allow re-uploading a previously deleted statement to resurrect it if explicitly sent in input.statements)
+    const incomingStatementIds = new Set(
+      (input.statements || []).map((s) => s?.id).filter(isValidEntityId)
+    );
+    for (const id of incomingStatementIds) {
+      if (!input.removeStatementIds?.includes(id)) {
+        deletedStatementSet.delete(id);
+      }
+    }
+    const stmtMap = new Map<string, BankStatementDoc>();
+    for (const s of existing.statements || []) {
+      if (isValidEntityId(s?.id) && !deletedStatementSet.has(s.id)) {
+        stmtMap.set(s.id, s);
+      }
+    }
+    if (Array.isArray(input.statements)) {
+      for (const incStmt of input.statements) {
+        if (!isValidEntityId(incStmt?.id) || deletedStatementSet.has(incStmt.id)) continue;
+        const prev = stmtMap.get(incStmt.id);
+        if (!prev || (incStmt.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          stmtMap.set(incStmt.id, {
+            ...prev,
+            ...incStmt,
+            updatedAt: Math.max(prev?.updatedAt ?? 0, incStmt.updatedAt ?? Date.now()),
+          });
+        }
+      }
+    }
+    const mergedStatements = Array.from(stmtMap.values()).sort((a, b) =>
+      (b.statementStart || "").localeCompare(a.statementStart || "")
+    );
+
+    // Merge bank transactions by ID (respect explicit boolean overrides)
+    const btxMap = new Map<string, BankTransaction>();
+    for (const tx of existing.bankTransactions || []) {
+      if (!isValidEntityId(tx?.id)) continue;
+      if (deletedBankTxSet.has(tx.id)) continue;
+      if (deletedStatementSet.has(tx.statementId)) continue;
+      btxMap.set(tx.id, tx);
+    }
+    if (Array.isArray(input.bankTransactions)) {
+      for (const incTx of input.bankTransactions) {
+        if (!isValidEntityId(incTx?.id)) continue;
+        if (deletedBankTxSet.has(incTx.id)) continue;
+        if (deletedStatementSet.has(incTx.statementId)) continue;
+        const prev = btxMap.get(incTx.id);
+        if (!prev) {
+          btxMap.set(incTx.id, {
+            ...incTx,
+            updatedAt: incTx.updatedAt ?? Date.now(),
+          });
+          continue;
+        }
+        const prevTs = prev.updatedAt ?? 0;
+        const incTs = incTx.updatedAt ?? 0;
+        if (incTs >= prevTs) {
+          btxMap.set(incTx.id, {
+            ...prev,
+            ...incTx,
+            includedInScheduleC:
+              incTx.includedInScheduleC !== undefined
+                ? incTx.includedInScheduleC
+                : prev.includedInScheduleC,
+            verified:
+              incTx.verified !== undefined ? incTx.verified : prev.verified,
+            needsReview:
+              incTx.needsReview !== undefined ? incTx.needsReview : prev.needsReview,
+            updatedAt: Math.max(prevTs, incTs),
+          });
+        }
+      }
+    }
+    const mergedBankTransactions = Array.from(btxMap.values()).sort((a, b) => {
+      const da = a.date || "9999-99-99";
+      const db = b.date || "9999-99-99";
+      if (da !== db) return da.localeCompare(db);
+      return a.pageNumber - b.pageNumber;
+    });
+
     const nextState: PersistedSessionState = {
       version: existing.version + 1,
       updatedAt: Date.now(),
       photos: mergedPhotos,
       rows: mergedRows,
       vendorRules: mergedVendorRules,
+      statements: mergedStatements,
+      bankTransactions: mergedBankTransactions,
       deletedPhotoIds: Array.from(deletedPhotoSet).slice(-MAX_DELETED_HISTORY),
       deletedRowIds: Array.from(deletedRowSet).slice(-MAX_DELETED_HISTORY),
+      deletedStatementIds: Array.from(deletedStatementSet).slice(-MAX_DELETED_HISTORY),
+      deletedBankTxIds: Array.from(deletedBankTxSet).slice(-MAX_DELETED_HISTORY),
     };
 
     atomicWriteJson(getStateFilePath(), nextState);
@@ -389,8 +514,16 @@ export async function clearAllStoredState(): Promise<PersistedSessionState> {
       photos: [],
       rows: [],
       vendorRules: existing.vendorRules || {},
+      statements: [],
+      bankTransactions: [],
       deletedPhotoIds: existing.photos.map((p) => p.id).slice(-MAX_DELETED_HISTORY),
       deletedRowIds: existing.rows.map((r) => r.id).slice(-MAX_DELETED_HISTORY),
+      deletedStatementIds: (existing.statements || [])
+        .map((s) => s.id)
+        .slice(-MAX_DELETED_HISTORY),
+      deletedBankTxIds: (existing.bankTransactions || [])
+        .map((t) => t.id)
+        .slice(-MAX_DELETED_HISTORY),
     };
     atomicWriteJson(getStateFilePath(), cleared);
 

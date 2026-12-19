@@ -29,6 +29,9 @@ import {
   saveStoredPhotoFile,
   type MergeStateInput,
 } from "./src/server/persistentStore.ts";
+import { parseBankStatementPdfLocally } from "./src/server/bankStatementParser.ts";
+import { classifyBankTransaction } from "./src/utils/categorizer.ts";
+import crypto from "crypto";
 
 function stripHttpOptions(val: any): any {
   if (!val || typeof val !== "object") return val;
@@ -1222,6 +1225,291 @@ async function startServer() {
       const message =
         error instanceof Error ? error.message : "Failed to check duplicates";
       logEvent("ERROR /api/check-duplicates", {
+        message,
+        elapsedMs: Date.now() - startTime,
+      });
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post("/api/parse-bank-statement", async (req, res) => {
+    const startTime = Date.now();
+    try {
+      const { fileName, base64Data, vendorRules, forceAiFallback } = (req.body || {}) as {
+        fileName?: string;
+        base64Data?: string;
+        vendorRules?: VendorCategoryRuleMap;
+        forceAiFallback?: boolean;
+      };
+
+      if (typeof base64Data !== "string" || !base64Data.trim()) {
+        res.status(400).json({ error: "Valid PDF base64Data is required." });
+        return;
+      }
+
+      const safeFileName =
+        typeof fileName === "string" && fileName.trim()
+          ? fileName.trim().slice(0, 180)
+          : "statement.pdf";
+
+      const cleanBase64 = base64Data.includes(",")
+        ? base64Data.split(",")[1] || base64Data
+        : base64Data;
+      const pdfBuffer = Buffer.from(cleanBase64, "base64");
+      if (pdfBuffer.length < 32) {
+        res.status(400).json({ error: "Uploaded PDF file appears empty." });
+        return;
+      }
+
+      const warnings: string[] = [];
+      const localResult = await parseBankStatementPdfLocally(
+        pdfBuffer,
+        safeFileName,
+        vendorRules
+      );
+
+      let finalStatement = localResult.statement;
+      let finalTransactions = localResult.transactions;
+      let parseMethod: "local_pdf" | "ai_fallback" = "local_pdf";
+
+      const shouldTryAi =
+        (Boolean(forceAiFallback) || localResult.needsAiFallback) &&
+        Boolean(resolveApiKey());
+
+      if (shouldTryAi) {
+        try {
+          const ai = getGenAIClient();
+          const schema = {
+            type: "object",
+            properties: {
+              bankName: { type: "string" },
+              accountName: { type: "string" },
+              accountNumberLast4: { type: "string" },
+              businessName: { type: "string" },
+              statementStart: { type: "string" },
+              statementEnd: { type: "string" },
+              beginningBalance: { type: "number" },
+              endingBalance: { type: "number" },
+              summaryDepositsTotal: { type: "number" },
+              summaryWithdrawalsTotal: { type: "number" },
+              transactions: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    date: { type: "string" },
+                    checkNumber: { type: "string" },
+                    rawDescription: { type: "string" },
+                    direction: { type: "string", enum: ["debit", "credit"] },
+                    amount: { type: "number" },
+                    runningBalance: { type: "number" },
+                    pageNumber: { type: "number" },
+                  },
+                  required: ["date", "rawDescription", "direction", "amount"],
+                },
+              },
+            },
+            required: ["transactions"],
+          };
+
+          const hasText = localResult.rawText.trim().length > 120;
+          const promptText =
+            "Extract every single transaction line item from this business bank statement PDF (do NOT include duplicate rows from 'Summary of Checks' or 'How to Balance Your Account'). Return dates as YYYY-MM-DD, direction as 'debit' for withdrawals/checks/fees or 'credit' for deposits/refunds, positive USD amounts, and activity summary totals.";
+
+          const interaction = await ai.interactions.create({
+            model: "gemini-helium",
+            store: false,
+            input: hasText
+              ? `${promptText}\n\nSTATEMENT TEXT:\n${localResult.rawText.slice(0, 120000)}`
+              : [
+                  { type: "text", text: promptText },
+                  {
+                    type: "document",
+                    data: cleanBase64,
+                    mime_type: "application/pdf",
+                  },
+                ],
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema,
+            },
+          });
+
+          const parsed = parseJsonSafely<{
+            bankName?: string;
+            accountName?: string;
+            accountNumberLast4?: string;
+            businessName?: string;
+            statementStart?: string;
+            statementEnd?: string;
+            beginningBalance?: number;
+            endingBalance?: number;
+            summaryDepositsTotal?: number;
+            summaryWithdrawalsTotal?: number;
+            transactions?: Array<{
+              date?: string;
+              checkNumber?: string;
+              rawDescription?: string;
+              direction?: "debit" | "credit";
+              amount?: number;
+              runningBalance?: number;
+              pageNumber?: number;
+            }>;
+          }>(interaction.output_text, {});
+
+          if (Array.isArray(parsed.transactions) && parsed.transactions.length > 0) {
+            const stmtEnd = parsed.statementEnd || finalStatement.statementEnd;
+            const stmtStart = parsed.statementStart || finalStatement.statementStart;
+            const refDate = stmtEnd || stmtStart || parsed.transactions[0]?.date || "";
+            const stmtYear = /^\d{4}/.test(refDate) ? refDate.slice(0, 4) : finalStatement.statementYear;
+            const stmtMonth = /^\d{4}-\d{2}/.test(refDate) ? refDate.slice(0, 7) : finalStatement.statementMonth;
+            const idSeed = `${parsed.bankName || finalStatement.bankName}|${parsed.accountNumberLast4 || finalStatement.accountNumberLast4}|${stmtStart || ""}|${stmtEnd || ""}|${safeFileName}`;
+            const stmtId = `stmt_${crypto.createHash("sha256").update(idSeed).digest("hex").slice(0, 16)}`;
+
+            let depTotal = 0;
+            let depCount = 0;
+            let wdTotal = 0;
+            let wdCount = 0;
+            const seenOcc = new Map<string, number>();
+            const now = Date.now();
+
+            const aiTxs = parsed.transactions
+              .filter((t) => typeof t.amount === "number" && t.amount > 0 && t.rawDescription)
+              .map((t) => {
+                const dir: "debit" | "credit" = t.direction === "credit" ? "credit" : "debit";
+                const amt = Math.round(Math.abs(t.amount!) * 100) / 100;
+                if (dir === "credit") {
+                  depTotal += amt;
+                  depCount += 1;
+                } else {
+                  wdTotal += amt;
+                  wdCount += 1;
+                }
+                const d = typeof t.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.date) ? t.date.slice(0, 10) : null;
+                const checkNum = t.checkNumber && t.checkNumber.trim() ? t.checkNumber.trim() : null;
+                const classified = classifyBankTransaction({
+                  rawDescription: t.rawDescription!,
+                  direction: dir,
+                  checkNumber: checkNum,
+                  customRules: vendorRules,
+                });
+                const baseKey = `${stmtId}|${d || ""}|${checkNum || ""}|${dir}|${amt.toFixed(2)}|${t.rawDescription!.slice(0, 48)}`;
+                const occ = (seenOcc.get(baseKey) ?? 0) + 1;
+                seenOcc.set(baseKey, occ);
+                const txId = `btx_${crypto.createHash("sha256").update(`${baseKey}|#${occ}`).digest("hex").slice(0, 18)}`;
+
+                return {
+                  id: txId,
+                  statementId: stmtId,
+                  statementFileName: safeFileName,
+                  pageNumber: typeof t.pageNumber === "number" && t.pageNumber >= 1 ? Math.round(t.pageNumber) : 1,
+                  date: d,
+                  monthKey: d ? d.slice(0, 7) : stmtMonth,
+                  year: d ? d.slice(0, 4) : stmtYear,
+                  checkNumber: checkNum,
+                  rawDescription: t.rawDescription!.trim(),
+                  merchant: classified.merchant,
+                  amount: amt,
+                  direction: dir,
+                  kind: classified.kind,
+                  category: classified.category,
+                  scheduleCLine: classified.scheduleCLine,
+                  runningBalance: typeof t.runningBalance === "number" ? Math.round(t.runningBalance * 100) / 100 : null,
+                  includedInScheduleC: classified.includedInScheduleC,
+                  verified: false,
+                  needsReview: classified.needsReview,
+                  reviewReason: classified.reviewReason,
+                  matchedReceiptRowId: null,
+                  note: "",
+                  updatedAt: now,
+                };
+              });
+
+            depTotal = Math.round(depTotal * 100) / 100;
+            wdTotal = Math.round(wdTotal * 100) / 100;
+            const sumDep = parsed.summaryDepositsTotal ?? finalStatement.summaryDepositsTotal;
+            const sumWd = parsed.summaryWithdrawalsTotal ?? finalStatement.summaryWithdrawalsTotal;
+            const depDiff = sumDep !== null && sumDep !== undefined ? Math.round((depTotal - sumDep) * 100) / 100 : 0;
+            const wdDiff = sumWd !== null && sumWd !== undefined ? Math.round((wdTotal - sumWd) * 100) / 100 : 0;
+            const delta = Math.round((Math.abs(depDiff) + Math.abs(wdDiff)) * 100) / 100;
+            const aiReconciles =
+              sumDep !== null && sumWd !== null
+                ? Math.abs(depDiff) <= 0.05 && Math.abs(wdDiff) <= 0.05
+                : aiTxs.length > 0;
+
+            if (
+              localResult.transactions.length === 0 ||
+              (aiReconciles && !localResult.statement.reconciles) ||
+              delta < localResult.statement.reconcileDelta
+            ) {
+              parseMethod = "ai_fallback";
+              finalTransactions = aiTxs;
+              finalStatement = {
+                ...finalStatement,
+                id: stmtId,
+                bankName: parsed.bankName || finalStatement.bankName,
+                accountName: parsed.accountName || finalStatement.accountName,
+                accountNumberLast4: parsed.accountNumberLast4 || finalStatement.accountNumberLast4,
+                businessName: parsed.businessName || finalStatement.businessName,
+                statementStart: stmtStart,
+                statementEnd: stmtEnd,
+                statementYear: stmtYear,
+                statementMonth: stmtMonth,
+                beginningBalance: parsed.beginningBalance ?? finalStatement.beginningBalance,
+                endingBalance: parsed.endingBalance ?? finalStatement.endingBalance,
+                summaryDepositsTotal: sumDep ?? null,
+                summaryWithdrawalsTotal: sumWd ?? null,
+                extractedDepositsTotal: depTotal,
+                extractedDepositsCount: depCount,
+                extractedWithdrawalsTotal: wdTotal,
+                extractedWithdrawalsCount: wdCount,
+                reconciles: aiReconciles,
+                reconcileDelta: delta,
+                txCount: aiTxs.length,
+                parseMethod: "ai_fallback",
+                updatedAt: now,
+              };
+            }
+          }
+        } catch (aiErr: unknown) {
+          const info = classifyGeminiError(aiErr);
+          warnings.push(`AI statement fallback could not complete: ${info.message}`);
+        }
+      } else if (localResult.needsAiFallback && !resolveApiKey()) {
+        warnings.push(
+          "Statement totals did not fully reconcile locally. Verify extracted lines or configure a Gemini API key for scanned PDFs."
+        );
+      }
+
+      if (finalTransactions.length === 0) {
+        warnings.push(
+          "No transactions could be extracted from this PDF. It may be a scanned image PDF without embedded text."
+        );
+      } else if (!finalStatement.reconciles) {
+        warnings.push(
+          `Extracted totals differ from statement summary by $${finalStatement.reconcileDelta.toFixed(2)}. Review line items carefully.`
+        );
+      }
+
+      logEvent("DONE /api/parse-bank-statement", {
+        fileName: safeFileName,
+        parseMethod,
+        txCount: finalTransactions.length,
+        reconciles: finalStatement.reconciles,
+        elapsedMs: Date.now() - startTime,
+      });
+
+      res.json({
+        statement: finalStatement,
+        transactions: finalTransactions,
+        warnings,
+        parseMethod,
+      });
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : "Failed to parse bank statement PDF";
+      logEvent("ERROR /api/parse-bank-statement", {
         message,
         elapsedMs: Date.now() - startTime,
       });

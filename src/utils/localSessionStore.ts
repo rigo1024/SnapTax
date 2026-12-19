@@ -1,4 +1,6 @@
 import type {
+  BankStatementDoc,
+  BankTransaction,
   PersistedPhotoMeta,
   PersistedSessionState,
   ReceiptRow,
@@ -20,8 +22,12 @@ interface LocalSnapshotRecord {
   photos: PersistedPhotoMeta[];
   rows: ReceiptRow[];
   vendorRules: VendorCategoryRuleMap;
+  statements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
   deletedPhotoIds: string[];
   deletedRowIds: string[];
+  deletedStatementIds?: string[];
+  deletedBankTxIds?: string[];
 }
 
 interface LocalPhotoBlobRecord {
@@ -140,8 +146,12 @@ export async function loadLocalSessionSnapshot(): Promise<{
   photos: UploadedPhoto[];
   rows: ReceiptRow[];
   vendorRules: VendorCategoryRuleMap;
+  statements: BankStatementDoc[];
+  bankTransactions: BankTransaction[];
   deletedPhotoIds: string[];
   deletedRowIds: string[];
+  deletedStatementIds: string[];
+  deletedBankTxIds: string[];
 } | null> {
   try {
     const db = await openLocalDb();
@@ -212,11 +222,21 @@ export async function loadLocalSessionSnapshot(): Promise<{
       photos,
       rows: Array.isArray(record.rows) ? record.rows : [],
       vendorRules: record.vendorRules || {},
+      statements: Array.isArray(record.statements) ? record.statements : [],
+      bankTransactions: Array.isArray(record.bankTransactions)
+        ? record.bankTransactions
+        : [],
       deletedPhotoIds: Array.isArray(record.deletedPhotoIds)
         ? record.deletedPhotoIds
         : [],
       deletedRowIds: Array.isArray(record.deletedRowIds)
         ? record.deletedRowIds
+        : [],
+      deletedStatementIds: Array.isArray(record.deletedStatementIds)
+        ? record.deletedStatementIds
+        : [],
+      deletedBankTxIds: Array.isArray(record.deletedBankTxIds)
+        ? record.deletedBankTxIds
         : [],
     };
   } catch {
@@ -229,8 +249,12 @@ export async function saveLocalSessionSnapshot(snapshot: {
   photos: PersistedPhotoMeta[];
   rows: ReceiptRow[];
   vendorRules: VendorCategoryRuleMap;
+  statements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
   deletedPhotoIds?: string[];
   deletedRowIds?: string[];
+  deletedStatementIds?: string[];
+  deletedBankTxIds?: string[];
 }): Promise<void> {
   const record: LocalSnapshotRecord = {
     version: snapshot.version,
@@ -238,8 +262,12 @@ export async function saveLocalSessionSnapshot(snapshot: {
     photos: snapshot.photos,
     rows: snapshot.rows,
     vendorRules: snapshot.vendorRules,
+    statements: snapshot.statements || [],
+    bankTransactions: snapshot.bankTransactions || [],
     deletedPhotoIds: snapshot.deletedPhotoIds || [],
     deletedRowIds: snapshot.deletedRowIds || [],
+    deletedStatementIds: snapshot.deletedStatementIds || [],
+    deletedBankTxIds: snapshot.deletedBankTxIds || [],
   };
 
   if (typeof window !== "undefined") {
@@ -358,9 +386,13 @@ export async function pushServerSessionState(payload: {
   photos?: PersistedPhotoMeta[];
   rows?: ReceiptRow[];
   vendorRules?: VendorCategoryRuleMap;
+  statements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
   removePhotoIds?: string[];
   removeRowIds?: string[];
   removeRuleKeys?: string[];
+  removeStatementIds?: string[];
+  removeBankTxIds?: string[];
 }): Promise<PersistedSessionState | null> {
   try {
     const res = await fetch("/api/store/state", {

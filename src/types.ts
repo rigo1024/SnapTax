@@ -268,6 +268,71 @@ export interface PersistedPhotoMeta {
   updatedAt?: number;
 }
 
+export type BankTxKind =
+  | "expense"
+  | "check"
+  | "fee"
+  | "deposit"
+  | "refund"
+  | "transfer"
+  | "personal";
+
+export interface BankStatementDoc {
+  id: string;
+  fileName: string;
+  bankName: string;
+  accountName: string;
+  accountNumberLast4: string;
+  businessName: string;
+  statementStart: string | null; // YYYY-MM-DD
+  statementEnd: string | null; // YYYY-MM-DD
+  statementYear: string; // YYYY or "Unknown"
+  statementMonth: string; // YYYY-MM or "Unknown"
+  beginningBalance: number | null;
+  endingBalance: number | null;
+  summaryDepositsTotal: number | null;
+  summaryDepositsCount: number | null;
+  summaryWithdrawalsTotal: number | null;
+  summaryWithdrawalsCount: number | null;
+  extractedDepositsTotal: number;
+  extractedDepositsCount: number;
+  extractedWithdrawalsTotal: number;
+  extractedWithdrawalsCount: number;
+  reconciles: boolean;
+  reconcileDelta: number;
+  pageCount: number;
+  txCount: number;
+  parseMethod: "local_pdf" | "ai_fallback";
+  uploadedAt: number;
+  updatedAt: number;
+}
+
+export interface BankTransaction {
+  id: string;
+  statementId: string;
+  statementFileName: string;
+  pageNumber: number;
+  date: string | null; // YYYY-MM-DD
+  monthKey: string; // YYYY-MM or "Unknown"
+  year: string; // YYYY or "Unknown"
+  checkNumber: string | null;
+  rawDescription: string;
+  merchant: string;
+  amount: number; // Always positive USD amount
+  direction: "debit" | "credit";
+  kind: BankTxKind;
+  category: ReceiptCategory;
+  scheduleCLine: number;
+  runningBalance: number | null;
+  includedInScheduleC: boolean;
+  verified: boolean;
+  needsReview: boolean;
+  reviewReason: string | null;
+  matchedReceiptRowId: string | null;
+  note: string;
+  updatedAt: number;
+}
+
 export interface PersistedSessionState {
   version: number;
   updatedAt: number;
@@ -282,8 +347,12 @@ export interface PersistedSessionState {
       updatedAt: number;
     }
   >;
+  statements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
   deletedPhotoIds?: string[];
   deletedRowIds?: string[];
+  deletedStatementIds?: string[];
+  deletedBankTxIds?: string[];
 }
 
 export interface FailedBatchInfo {

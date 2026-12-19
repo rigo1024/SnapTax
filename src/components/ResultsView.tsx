@@ -1,5 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import type {
+  BankStatementDoc,
+  BankTransaction,
   ComputedRow,
   FailedBatchInfo,
   MerchantTileData,
@@ -36,6 +38,7 @@ import type { ReadingPhase } from "./LandingView";
 import { ProofPanel } from "./ProofPanel";
 import { ReceiptPreviewModal } from "./ReceiptPreviewModal";
 import { SaaSOverview } from "./SaaSOverview";
+import { BankStatementsView } from "./BankStatementsView";
 import { ScheduleCFormModal } from "./ScheduleCFormModal";
 import { TaxReportModal } from "./TaxReportModal";
 
@@ -121,6 +124,28 @@ interface ResultsViewProps {
   onAddFiles?: (files: FileList | File[]) => void;
   onOpenWorkspaceModal?: () => void;
   onNewPile: () => void;
+  // Bank statements props
+  initialSaasTab?: "overview" | "receipts" | "categories" | "bank_statements" | "ai_settings";
+  bankStatements?: BankStatementDoc[];
+  bankTransactions?: BankTransaction[];
+  isParsingBankStatements?: boolean;
+  bankParseStatusText?: string | null;
+  bankParseWarnings?: string[];
+  bankParseError?: string | null;
+  onDismissBankNotice?: () => void;
+  onUploadBankStatements?: (files: FileList | File[]) => Promise<void>;
+  onLoadSampleBankStatement?: () => Promise<void>;
+  onUpdateBankTransaction?: (
+    txId: string,
+    patch: Partial<BankTransaction>,
+    options?: { learnVendorRule?: boolean }
+  ) => void;
+  onBulkUpdateBankTransactions?: (
+    txIds: string[],
+    patch: Partial<BankTransaction>,
+    options?: { learnVendorRule?: boolean }
+  ) => void;
+  onDeleteBankStatement?: (statementId: string) => void;
 }
 
 const CATEGORIES: ReceiptCategory[] = ALL_RECEIPT_CATEGORIES;
@@ -211,12 +236,25 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onDeletePhoto,
   onAddFiles,
   onNewPile,
+  initialSaasTab = "overview",
+  bankStatements = [],
+  bankTransactions = [],
+  isParsingBankStatements = false,
+  bankParseStatusText = null,
+  bankParseWarnings = [],
+  bankParseError = null,
+  onDismissBankNotice,
+  onUploadBankStatements,
+  onLoadSampleBankStatement,
+  onUpdateBankTransaction,
+  onBulkUpdateBankTransactions,
+  onDeleteBankStatement,
 }) => {
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
   const [activeSaasTab, setActiveSaasTab] = useState<
-    "overview" | "receipts" | "categories" | "schedule_c" | "reports" | "ai_settings"
-  >("overview");
+    "overview" | "receipts" | "categories" | "bank_statements" | "schedule_c" | "reports" | "ai_settings"
+  >(initialSaasTab);
   const [receiptsViewMode, setReceiptsViewMode] = useState<"gallery" | "table">(
     "gallery"
   );
@@ -1021,6 +1059,27 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               }`}
             >
               <span>Expense Categories</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveSaasTab("bank_statements")}
+              className={`w-full text-left px-3.5 py-2.5 rounded-[10px] text-[14.5px] font-medium flex items-center justify-between transition cursor-pointer ${
+                activeSaasTab === "bank_statements"
+                  ? "bg-white text-[#006EFF] shadow-sm"
+                  : "text-white/85 hover:bg-white/10 hover:text-white"
+              }`}
+            >
+              <span>Bank Statements</span>
+              <span
+                className={`text-[12px] font-mono px-1.5 py-0.5 rounded ${
+                  activeSaasTab === "bank_statements"
+                    ? "bg-[#006EFF]/10 text-[#006EFF]"
+                    : "bg-white/15 text-white"
+                }`}
+              >
+                {bankStatements.length}
+              </span>
             </button>
 
             <button
@@ -3147,6 +3206,36 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
             </div>
           )}
 
+          {activeSaasTab === "bank_statements" && (
+            <BankStatementsView
+              statements={bankStatements}
+              transactions={bankTransactions}
+              receiptRows={computedRows}
+              isParsing={isParsingBankStatements}
+              parseStatusText={bankParseStatusText}
+              parseWarnings={bankParseWarnings}
+              parseError={bankParseError}
+              onDismissNotice={() => onDismissBankNotice?.()}
+              onUploadStatements={async (files) => {
+                await onUploadBankStatements?.(files);
+              }}
+              onLoadSampleStatement={async () => {
+                await onLoadSampleBankStatement?.();
+              }}
+              onUpdateTransaction={(txId, patch, opts) =>
+                onUpdateBankTransaction?.(txId, patch, opts)
+              }
+              onBulkUpdateTransactions={(txIds, patch, opts) =>
+                onBulkUpdateBankTransactions?.(txIds, patch, opts)
+              }
+              onDeleteStatement={(stmtId) => onDeleteBankStatement?.(stmtId)}
+              onOpenScheduleC={(yr) => {
+                setSelectedTaxYear(yr);
+                setIsScheduleCModalOpen(true);
+              }}
+            />
+          )}
+
           {activeSaasTab === "ai_settings" && tokenMeter && (
             <AiSettingsPanel
               tokenMeter={tokenMeter}
@@ -3325,6 +3414,8 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       <ScheduleCFormModal
         computedRows={computedRows}
         reconciliation={reconciliation}
+        statements={bankStatements}
+        bankTransactions={bankTransactions}
         initialYear={selectedTaxYear}
         isOpen={isScheduleCModalOpen}
         onClose={() => setIsScheduleCModalOpen(false)}
@@ -3334,6 +3425,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
           setReceiptsFilter("all");
           setActiveSaasTab("receipts");
         }}
+        onOpenBankStatements={() => setActiveSaasTab("bank_statements")}
       />
     </div>
   );

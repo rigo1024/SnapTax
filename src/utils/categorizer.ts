@@ -45,6 +45,7 @@ export const SCHEDULE_C_SECTIONS: ScheduleCSectionInfo[] = [
   { line: 31, name: "Shipping & Postage", defaultCategory: "Office & Utilities" },
   { line: 32, name: "Printing & Reproduction", defaultCategory: "Office & Utilities" },
   { line: 33, name: "Training and Education", defaultCategory: "Office & Utilities" },
+  { line: 34, name: "Dental Lab Fees", defaultCategory: "Supplies & Tools" },
 ];
 
 const SCHEDULE_C_BY_LINE = new Map<number, ScheduleCSectionInfo>(
@@ -432,11 +433,22 @@ export const KNOWN_MERCHANT_RULES: MerchantRule[] = [
   { pattern: /\bh[\s-]*e[\s-]*b\b|\bmi\s*tienda\b/i, name: "H-E-B", category: "Meals" },
   { pattern: /\bkroger\b|\brandalls\b|\btom\s*thumb\b|\bfiesta\s*mart\b|\bjunior'?s\s*supermarket\b|\bel\s*rancho\b|\bsprouts\b|\bwhole\s*foods\b|\btrader\s*joe'?s\b|\baldi\b/i, name: "Grocery / Market", category: "Meals" },
 
+  // Dental Lab & Medical/Dental Suppliers
+  { pattern: /\bmars\s*dental|\bdental\s*lab\b|\bhenry\s*schein\b|\bpatterson\s*dental\b|\bbenco\s*dental\b|\bglidewell\b|\bstraumann\b|\bnobel\s*biocare\b|\bivoclar\b|\bdentsply\b/i, name: "Dental Lab Fees", category: "Supplies & Tools" },
+
   // Insurance & Accounting -> Other
-  { pattern: /\bstate\s*farm\b/i, name: "State Farm Insurance", category: "Other" },
+  { pattern: /\bb\s*&\s*b\s*insurance\b|\bfred\s*loya\b|\bstate\s*farm\b/i, name: "Insurance Agency", category: "Other" },
   { pattern: /\bgeico\b/i, name: "GEICO", category: "Other" },
   { pattern: /\bprogressive\b/i, name: "Progressive Insurance", category: "Other" },
   { pattern: /\bhiscox\b/i, name: "Hiscox Insurance", category: "Other" },
+
+  // Convenience / Fuel & Local RGV Merchants seen on bank statements
+  { pattern: /\bxoom\b|\bbreaktime\b|\bse40\d{3}\b/i, name: "Gas / Fuel Stop", category: "Fuel & Auto" },
+  { pattern: /\bsoapbox\s*express\b/i, name: "Soapbox Express Car Wash", category: "Fuel & Auto" },
+  { pattern: /\btvcmcamotorc\b/i, name: "Auto / Motor Service", category: "Fuel & Auto" },
+  { pattern: /\bparis\s*bakery\b|\blotus\s*cafe\b|\bgrand\s*china\b|\bla\s*costa\s*grill\b|\bcheddars\b|\brussos\b|\bbright\s*star\s*grocer\b|\btejano\b/i, name: "Restaurant / Cafe", category: "Meals" },
+  { pattern: /\bsed\*?magic\s*valley\b|\bmagic\s*valley\s*ec\b/i, name: "Magic Valley Electric Co-op", category: "Office & Utilities" },
+  { pattern: /\bverizonwrlss\b/i, name: "Verizon Wireless", category: "Office & Utilities" },
 ];
 
 /**
@@ -600,13 +612,20 @@ export function inferScheduleCLine(
   const combined = `${merchant || ""} ${extraText}`.toLowerCase();
   const cat = (category || "").trim();
 
+  if (
+    /\b(dental\s*lab|mars\s*dental|henry\s*schein|patterson\s*dental|benco\s*dental|glidewell|straumann|nobel\s*biocare|ivoclar|dentsply)\b/.test(
+      combined
+    )
+  ) {
+    return 34; // Dental Lab Fees
+  }
   if (/\b(google\s*ads|facebook\s*ads|meta\s*ads|advertising|marketing|yelp\s*ads|billboard|promo)\b/.test(combined)) {
     return 6; // Advertising
   }
   if (/\b(account|accounting|cpa|bookkeep|quickbooks|intuit|turbotax|mango\.tax|tax\s*prep)\b/.test(combined)) {
     return 7; // Accounting
   }
-  if (/\b(bank|stripe|paypal|square\s*fee|merchant\s*fee|wire\s*fee|overdraft)\b/.test(combined)) {
+  if (/\b(bank|paper\s*statement\s*fee|service\s*charge|monthly\s*fee|nsf\s*fee|stripe|paypal|square\s*fee|merchant\s*fee|wire\s*fee|overdraft)\b/.test(combined)) {
     return 8; // Bank Charges
   }
   if (/\b(clean|janitor|maid|pressure\s*wash|laundry)\b/.test(combined)) {
@@ -615,7 +634,7 @@ export function inferScheduleCLine(
   if (/\b(contract|subcontract|labor|freelance|upwork|fiverr)\b/.test(combined)) {
     return 10; // Contract Labor
   }
-  if (/\b(insurance|liability|geico|state\s*farm|progressive|allstate|usaa|hiscox)\b/.test(combined)) {
+  if (/\b(insurance|b\s*&\s*b\s*ins|fred\s*loya|liability|geico|state\s*farm|progressive|allstate|usaa|hiscox)\b/.test(combined)) {
     return 12; // Insurance
   }
   if (/\b(loan\s*interest|interest\s*charge)\b/.test(combined)) {
@@ -646,7 +665,7 @@ export function inferScheduleCLine(
   if (/\b(computer|apple\s*store|apple\.com|dell|best\s*buy|micro\s*center|lenovo|newegg|laptop|printer|toner|ink)\b/.test(combined)) {
     return 19; // Computer Services & Supplies
   }
-  if (/\b(office\s*rent|lease|storage|public\s*storage|extra\s*space|cubesmart|regus|wework)\b/.test(combined)) {
+  if (/\b(office\s*rent|lease|housing|mortgage|apartment|property\s*mgmt|property\s*management|landlord|hoa\b|rent\b|storage|public\s*storage|extra\s*space|cubesmart|regus|wework)\b/.test(combined)) {
     return 21; // Office Rent/Lease
   }
   if (
@@ -678,7 +697,7 @@ export function inferScheduleCLine(
     cat === "Fuel & Auto" ||
     cat === "Travel" ||
     cat === "Lodging" ||
-    /\b(citgo|el\s*rial|shell|chevron|exxon|mobil|valero|texaco|phillips\s*66|conoco|sunoco|buc-?ee|quiktrip|racetrac|love'?s|pilot|murphy|circle\s*k|stripes|7[\s-]*eleven|speedway|fuel|diesel|gas\s*station|car\s*wash|hotel|motel|marriott|hilton|hyatt|holiday\s*inn|la\s*quinta|airbnb|vrbo|airline|southwest|american\s*air|united\s*air|delta)\b/.test(
+    /\b(citgo|el\s*rial|shell|chevron|exxon|mobil|valero|texaco|phillips\s*66|conoco|sunoco|buc-?ee|quiktrip|racetrac|love'?s|pilot|murphy|circle\s*k|stripes|7[\s-]*eleven|speedway|xoom|breaktime|se40\d{3}|fuel|diesel|gas\s*station|car\s*wash|soapbox\s*express|hotel|motel|marriott|hilton|hyatt|holiday\s*inn|la\s*quinta|airbnb|vrbo|airline|southwest|american\s*air|united\s*air|delta)\b/.test(
       combined
     )
   ) {
@@ -686,7 +705,7 @@ export function inferScheduleCLine(
   }
   if (
     cat === "Meals" ||
-    /\b(restaurant|cafe|coffee|starbucks|whataburger|chick[\s-]*fil[\s-]*a|mcdonald|chipotle|panera|subway|chuy|torchy|rudy|pappas|grill|taqueria|taco|bbq|pizza|burger|bistro|diner|doordash|uber\s*eats|grubhub|sushi|h[\s-]*e[\s-]*b|kroger|grocery)\b/.test(
+    /\b(restaurant|cafe|coffee|starbucks|whataburger|chick[\s-]*fil[\s-]*a|mcdonald|chipotle|panera|subway|chuy|torchy|rudy|pappas|grill|taqueria|taco|bbq|pizza|pizzeri|burger|bistro|diner|bakery|cheddars|cracker\s*barrel|grand\s*china|buffet|doordash|uber\s*eats|grubhub|sushi|h[\s-]*e[\s-]*b|kroger|grocery|grocers)\b/.test(
       combined
     )
   ) {
@@ -759,3 +778,235 @@ export function syncCategoryFromScheduleCLine(
   return getScheduleCSectionInfo(newLine).defaultCategory;
 }
 
+/**
+ * Strips noisy BBVA/Chase/Wells Fargo debit card prefixes, masked card numbers,
+ * POS codes, and phone numbers so vendor names read cleanly in audit logs.
+ */
+export function cleanBankMerchantName(rawDescription: string): string {
+  let s = (rawDescription || "").replace(/\s+/g, " ").trim();
+  if (!s) return "Unknown Transaction";
+
+  // Preserve clear check/deposit/fee titles
+  if (/^branch\s+deposit/i.test(s)) return "Branch Deposit";
+  if (/^mobile\s+deposit/i.test(s)) return "Mobile Deposit";
+  if (/^check\s+cleared/i.test(s)) return "Check Cleared";
+  if (/paper\s+statement\s+fee/i.test(s)) return "Paper Statement Fee";
+
+  // Strip common card/ACH prefixes
+  s = s
+    .replace(/^credit\s+for\s+checkcard\s+[x*\d]+\s+\d{2}\/\d{2}\/\d{2}\s*/i, "")
+    .replace(/^debit\s+for\s+checkcard\s+[x*\d]+\s+\d{2}\/\d{2}\/\d{2}\s*/i, "")
+    .replace(/^checkcard\s+purchase\s*-\s*/i, "")
+    .replace(/^debit\s+for\s+/i, "")
+    .replace(/^ach\s+(?:debit|credit|withdrawal|deposit)\s*/i, "")
+    .replace(/^pos\s+(?:debit|purchase)\s*/i, "")
+    .replace(/\bvisa\s+\d+\s*/gi, " ")
+    .replace(/\bcard\s+[x*\d]+\s*/gi, " ")
+    .replace(/\bpos\s*-?\s*at\b.*$/i, "")
+    .replace(/\bco\s+ref-\s*[x*\d]+/gi, "")
+    .replace(/\b\d{3}-\d{3}-\d{4}\b/g, "")
+    .replace(/\b\d{10}\b/g, "")
+    .replace(/\s+\d{2}\/\d{2}\/\d{2}\b/g, "")
+    .replace(/\s+(?:TX|DE|FL|OK|CA|NY|IL|GA|AZ|NV|CO|WA|AL)\s*$/i, "")
+    .replace(/\s+(?:MCALLEN|MISSION|PHARR|SAN\s+JUAN|ALAMO|EDINBURG|HARLINGEN|BROWNSVILLE|AUSTIN|ROUND\s+ROCK|OLMITO|LA\s+FERIA|PROGRESO|WILMINGTON)\s*$/i, "")
+    .replace(/\s*#\s*$/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Fix common squished bank merchant strings
+  if (/^verizonwrlss/i.test(s)) return "Verizon Wireless";
+  if (/^sed\*?magic\s*valley/i.test(s)) return "Magic Valley Electric Co-op";
+  if (/^wal-?mart\s*super/i.test(s) || /^wm\s*supercenter/i.test(s)) return "Walmart Supercenter";
+  if (/^sam'?s\s*club/i.test(s)) return "Sam's Club";
+  if (/^usps\s*po/i.test(s)) return "USPS Post Office";
+  if (/^cracker\s*barrel/i.test(s)) return "Cracker Barrel";
+  if (/^murphy\d+/i.test(s)) return "Murphy USA";
+  if (/^sunoco\s*\d+/i.test(s)) return "Sunoco";
+  if (/^circle\s*k\s*#?\d+/i.test(s)) return "Circle K";
+  if (/^h-?e-?b\s*#?\d+/i.test(s)) return "H-E-B";
+  if (/^russos\s+new\s+york\s+pizzeri/i.test(s)) return "Russo's New York Pizzeria";
+  if (/^cheddars\s+\d+/i.test(s)) return "Cheddar's Scratch Kitchen";
+  if (/^barclaycard\s*us/i.test(s)) return "Barclaycard US (Card Payment)";
+  if (/^discover\s*payments/i.test(s)) return "Discover (Card Payment)";
+  if (/^wf\s*payment/i.test(s)) return "Wells Fargo Payment";
+  if (/^tpg\*?traffpymt/i.test(s)) return "Hidalgo Traffic Payment (TPG)";
+  if (/^tvcmcamotorc/i.test(s)) return "TVCMCA Motor Service";
+
+  return s.slice(0, 72) || rawDescription.slice(0, 72);
+}
+
+export interface BankTxClassification {
+  merchant: string;
+  kind: "expense" | "check" | "fee" | "deposit" | "refund" | "transfer" | "personal";
+  category: ReceiptCategory;
+  scheduleCLine: number;
+  includedInScheduleC: boolean;
+  needsReview: boolean;
+  reviewReason: string | null;
+}
+
+/**
+ * Classifies a raw bank statement line item into transaction type, tax category,
+ * IRS Schedule C line (including Line 34 Dental Lab Fees), and review flags.
+ */
+export function classifyBankTransaction(params: {
+  rawDescription: string;
+  direction: "debit" | "credit";
+  checkNumber?: string | null;
+  customRules?: VendorCategoryRuleMap;
+}): BankTxClassification {
+  const desc = (params.rawDescription || "").replace(/\s+/g, " ").trim();
+  const dl = desc.toLowerCase();
+  const merchant = cleanBankMerchantName(desc);
+
+  // Credits: Deposits vs Refunds/Returns
+  if (params.direction === "credit") {
+    const isRefund =
+      /credit\s+for\s+checkcard|refund|reversal|rebate|return\s+credit|chargeback|merchandise\s+return/i.test(
+        dl
+      );
+    if (isRefund) {
+      return {
+        merchant,
+        kind: "refund",
+        category: "Other",
+        scheduleCLine: 20,
+        includedInScheduleC: true,
+        needsReview: true,
+        reviewReason: "Refund/credit posted — applied to Schedule C Line 2 (Returns & allowances)",
+      };
+    }
+    return {
+      merchant,
+      kind: "deposit",
+      category: "Other",
+      scheduleCLine: 20,
+      includedInScheduleC: true,
+      needsReview: false,
+      reviewReason: null,
+    };
+  }
+
+  // Checks cleared
+  if (params.checkNumber || /^check\s+cleared/i.test(dl)) {
+    const learned = findLearnedVendorRule(merchant, params.customRules);
+    const cat = learned?.category ?? "Other";
+    const line =
+      learned && isValidScheduleCLine(learned.scheduleCLine)
+        ? learned.scheduleCLine
+        : 24;
+    return {
+      merchant: params.checkNumber ? `Check #${params.checkNumber}` : "Check Cleared (Unnumbered)",
+      kind: "check",
+      category: cat,
+      scheduleCLine: line,
+      includedInScheduleC: true,
+      needsReview: true,
+      reviewReason: params.checkNumber
+        ? `Check #${params.checkNumber} cleared — verify payee/memo from checkbook to assign exact deduction line`
+        : "Unnumbered check cleared — verify payee/memo from checkbook",
+    };
+  }
+
+  // Bank fees & statement charges
+  if (
+    /paper\s+statement\s+fee|monthly\s+(?:maintenance|service)\s+fee|service\s+charge|overdraft|nsf\s+fee|wire\s+(?:transfer\s+)?fee|atm\s+fee|stop\s+payment\s+fee|bank\s+fee/i.test(
+      dl
+    )
+  ) {
+    return {
+      merchant,
+      kind: "fee",
+      category: "Other",
+      scheduleCLine: 8, // Bank Charges
+      includedInScheduleC: true,
+      needsReview: false,
+      reviewReason: null,
+    };
+  }
+
+  // Credit card bill payments / loan payments / owner transfers (avoid double-counting!)
+  if (
+    /barclaycard|discover\s+payments?|chase\s+credit|amex\s+epayment|capital\s+one\s+(?:online|crcardpmt|payment)|citi\s+(?:autopay|card)|wf\s+payment|wells\s+fargo\s+(?:card|auto|payment)|transfer\s+to\s+(?:savings|checking)|owner\s+draw|zelle|venmo/i.test(
+      dl
+    )
+  ) {
+    return {
+      merchant,
+      kind: "transfer",
+      category: "Other",
+      scheduleCLine: 20,
+      includedInScheduleC: false,
+      needsReview: true,
+      reviewReason:
+        "Credit card, loan, or transfer payment — excluded by default to prevent double-counting. Review & include only deductible interest or business expenses.",
+    };
+  }
+
+  // Likely personal / non-deductible items (gym, fitness, traffic tickets)
+  if (
+    /tru\s*fit|planet\s*fitness|gold'?s\s*gym|la\s*fitness|athletic\s*club|anytime\s*fitness|gym\b/i.test(
+      dl
+    )
+  ) {
+    return {
+      merchant,
+      kind: "personal",
+      category: "Other",
+      scheduleCLine: 20,
+      includedInScheduleC: false,
+      needsReview: true,
+      reviewReason: "Possible personal expense (gym/fitness club) — excluded by default",
+    };
+  }
+
+  if (/traffpymt|traffic\s*(?:ticket|fine|court)|court\s*fine|municipal\s*court/i.test(dl)) {
+    return {
+      merchant,
+      kind: "personal",
+      category: "Other",
+      scheduleCLine: 25,
+      includedInScheduleC: false,
+      needsReview: true,
+      reviewReason: "Traffic or court fine — usually non-deductible (verify before including)",
+    };
+  }
+
+  // Respect user-learned rules first!
+  const learnedRule = findLearnedVendorRule(merchant, params.customRules);
+  if (learnedRule) {
+    const line = isValidScheduleCLine(learnedRule.scheduleCLine)
+      ? learnedRule.scheduleCLine
+      : inferScheduleCLine(merchant, learnedRule.category, desc);
+    return {
+      merchant,
+      kind: "expense",
+      category: learnedRule.category,
+      scheduleCLine: line,
+      includedInScheduleC: true,
+      needsReview: false,
+      reviewReason: null,
+    };
+  }
+
+  // Auto-classify regular business expenses using merchant rules & keywords
+  const category = classifyReceiptCategory(merchant, desc, params.customRules);
+  const scheduleCLine = inferScheduleCLine(merchant, category, desc);
+
+  // Flag vague gas/station codes or uncategorized "Other" items for a quick look
+  const isVague =
+    category === "Other" &&
+    scheduleCLine === 24;
+
+  return {
+    merchant,
+    kind: "expense",
+    category,
+    scheduleCLine,
+    includedInScheduleC: true,
+    needsReview: isVague,
+    reviewReason: isVague
+      ? "Vendor not recognized — confirm category & Schedule C deduction line"
+      : null,
+  };
+}

@@ -5,6 +5,8 @@ import { ResultsView } from "./components/ResultsView";
 import { WorkspaceSyncModal } from "./components/WorkspaceSyncModal";
 import type {
   AuditHistoryEntry,
+  BankStatementDoc,
+  BankTransaction,
   FailedBatchInfo,
   PersistedSessionState,
   RawReceiptFromModel,
@@ -13,6 +15,7 @@ import type {
   UploadedPhoto,
   WorkspaceSourceMeta,
 } from "./types";
+import { matchBankTransactionsToReceipts } from "./utils/bankStatementUtils";
 import {
   buildServerPhotoUrl,
   clearLocalSessionStorage,
@@ -138,7 +141,9 @@ function nextRowTimestamp(prev?: { updatedAt?: number }): number {
 function computeSyncStateDigest(
   photos: UploadedPhoto[],
   rows: ReceiptRow[],
-  vendorRules: VendorCategoryRuleMap
+  vendorRules: VendorCategoryRuleMap,
+  statements: BankStatementDoc[] = [],
+  bankTransactions: BankTransaction[] = []
 ): string {
   const photoSig = photos
     .map(
@@ -159,7 +164,16 @@ function computeSyncStateDigest(
       return `${k}|${v?.category ?? ""}|${v?.scheduleCLine ?? ""}|${v?.updatedAt ?? 0}`;
     })
     .join(";");
-  return `${photoSig}#${rowSig}#${ruleSig}`;
+  const stmtSig = statements
+    .map((s) => `${s.id}|${s.txCount}|${s.updatedAt ?? 0}`)
+    .join(";");
+  const btxSig = bankTransactions
+    .map(
+      (t) =>
+        `${t.id}|${t.category}|${t.scheduleCLine}|${t.includedInScheduleC}|${t.verified}|${t.needsReview}|${t.note}|${t.matchedReceiptRowId ?? ""}|${t.updatedAt ?? 0}`
+    )
+    .join(";");
+  return `${photoSig}#${rowSig}#${ruleSig}#${stmtSig}#${btxSig}`;
 }
 
 export interface LearnedVendorNotice {
@@ -325,6 +339,15 @@ export default function App() {
   const [learnedNotice, setLearnedNotice] =
     useState<LearnedVendorNotice | null>(null);
   const [undoableCropPhotoIds, setUndoableCropPhotoIds] = useState<string[]>([]);
+  const [initialResultsTab, setInitialResultsTab] = useState<
+    "overview" | "receipts" | "categories" | "bank_statements" | "ai_settings"
+  >("overview");
+  const [bankStatements, setBankStatements] = useState<BankStatementDoc[]>([]);
+  const [bankTransactions, setBankTransactions] = useState<BankTransaction[]>([]);
+  const [isParsingBankStatements, setIsParsingBankStatements] = useState(false);
+  const [bankParseStatusText, setBankParseStatusText] = useState<string | null>(null);
+  const [bankParseWarnings, setBankParseWarnings] = useState<string[]>([]);
+  const [bankParseError, setBankParseError] = useState<string | null>(null);
   const cropUndoSnapshotsRef = useRef<
     Map<
       string,
@@ -367,6 +390,16 @@ export default function App() {
     vendorRulesRef.current = vendorRules;
   }, [vendorRules]);
 
+  const bankStatementsRef = useRef<BankStatementDoc[]>([]);
+  useEffect(() => {
+    bankStatementsRef.current = bankStatements;
+  }, [bankStatements]);
+
+  const bankTransactionsRef = useRef<BankTransaction[]>([]);
+  useEffect(() => {
+    bankTransactionsRef.current = bankTransactions;
+  }, [bankTransactions]);
+
   const readingPhaseRef = useRef<ReadingPhase>(readingPhase);
   useEffect(() => {
     readingPhaseRef.current = readingPhase;
@@ -387,6 +420,8 @@ export default function App() {
   const pendingDeletedPhotoIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletedRowIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletedRuleKeysRef = useRef<Set<string>>(new Set());
+  const pendingDeletedStatementIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedBankTxIdsRef = useRef<Set<string>>(new Set());
   const syncTimeoutRef = useRef<number | null>(null);
   const isSyncingRef = useRef<boolean>(false);
   const queuedSyncAfterFinishRef = useRef<boolean>(false);
@@ -651,19 +686,74 @@ export default function App() {
       );
       rebuildReceiptsByPhotoIdMap(verifiedRows, receiptsByPhotoIdRef.current);
 
+      const deletedStatementSet = new Set<string>([
+        ...(remoteState.deletedStatementIds || []),
+        ...Array.from(pendingDeletedStatementIdsRef.current),
+      ]);
+      const deletedBankTxSet = new Set<string>([
+        ...(remoteState.deletedBankTxIds || []),
+        ...Array.from(pendingDeletedBankTxIdsRef.current),
+      ]);
+
+      // Merge bank statements by ID
+      const stmtMap = new Map<string, BankStatementDoc>();
+      for (const s of remoteState.statements || []) {
+        if (s?.id && !deletedStatementSet.has(s.id)) stmtMap.set(s.id, s);
+      }
+      for (const s of bankStatementsRef.current) {
+        if (!s?.id || deletedStatementSet.has(s.id)) continue;
+        const prev = stmtMap.get(s.id);
+        if (!prev || (s.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          stmtMap.set(s.id, s);
+        }
+      }
+      const mergedStatements = Array.from(stmtMap.values()).sort((a, b) =>
+        (b.statementStart || "").localeCompare(a.statementStart || "")
+      );
+
+      // Merge bank transactions by ID
+      const btxMap = new Map<string, BankTransaction>();
+      for (const t of remoteState.bankTransactions || []) {
+        if (t?.id && !deletedBankTxSet.has(t.id) && !deletedStatementSet.has(t.statementId)) {
+          btxMap.set(t.id, t);
+        }
+      }
+      for (const t of bankTransactionsRef.current) {
+        if (!t?.id || deletedBankTxSet.has(t.id) || deletedStatementSet.has(t.statementId)) continue;
+        const prev = btxMap.get(t.id);
+        if (!prev || (t.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          btxMap.set(t.id, t);
+        }
+      }
+      const mergedBankTxs = matchBankTransactionsToReceipts(
+        Array.from(btxMap.values()),
+        verifiedRows
+      ).transactions.sort((a, b) => {
+        const da = a.date || "9999-99-99";
+        const db = b.date || "9999-99-99";
+        if (da !== db) return da.localeCompare(db);
+        return a.pageNumber - b.pageNumber;
+      });
+
       if (options?.isRemoteSource) {
         lastSyncedDigestRef.current = computeSyncStateDigest(
           indexedPhotos,
           verifiedRows,
-          mergedRules
+          mergedRules,
+          mergedStatements,
+          mergedBankTxs
         );
       }
       vendorRulesRef.current = mergedRules;
       photosRef.current = indexedPhotos;
       rowsRef.current = verifiedRows;
+      bankStatementsRef.current = mergedStatements;
+      bankTransactionsRef.current = mergedBankTxs;
       setVendorRules(mergedRules);
       setPhotos(indexedPhotos);
       setRows(verifiedRows);
+      setBankStatements(mergedStatements);
+      setBankTransactions(mergedBankTxs);
       setTotalReceiptsFound(verifiedRows.length);
 
       const recent = verifiedRows
@@ -681,8 +771,12 @@ export default function App() {
         photos: indexedPhotos.map(photoToPersistedMeta),
         rows: verifiedRows,
         vendorRules: mergedRules,
+        statements: mergedStatements,
+        bankTransactions: mergedBankTxs,
         deletedPhotoIds: Array.from(deletedPhotoSet),
         deletedRowIds: Array.from(deletedRowSet),
+        deletedStatementIds: Array.from(deletedStatementSet),
+        deletedBankTxIds: Array.from(deletedBankTxSet),
       });
     },
     []
@@ -709,10 +803,14 @@ export default function App() {
         const currentPhotos = photosRef.current;
         const currentRows = rowsRef.current;
         const currentRules = vendorRulesRef.current;
+        const currentStatements = bankStatementsRef.current;
+        const currentBankTxs = bankTransactionsRef.current;
         const syncedDigest = computeSyncStateDigest(
           currentPhotos,
           currentRows,
-          currentRules
+          currentRules,
+          currentStatements,
+          currentBankTxs
         );
 
         await saveLocalSessionSnapshot({
@@ -720,13 +818,19 @@ export default function App() {
           photos: currentPhotos.map(photoToPersistedMeta),
           rows: currentRows,
           vendorRules: currentRules,
+          statements: currentStatements,
+          bankTransactions: currentBankTxs,
           deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
           deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+          deletedStatementIds: Array.from(pendingDeletedStatementIdsRef.current),
+          deletedBankTxIds: Array.from(pendingDeletedBankTxIdsRef.current),
         });
 
         const removePhotoIds = Array.from(pendingDeletedPhotoIdsRef.current);
         const removeRowIds = Array.from(pendingDeletedRowIdsRef.current);
         const removeRuleKeys = Array.from(pendingDeletedRuleKeysRef.current);
+        const removeStatementIds = Array.from(pendingDeletedStatementIdsRef.current);
+        const removeBankTxIds = Array.from(pendingDeletedBankTxIdsRef.current);
 
         // Push fast state metadata & rows in parallel with pending photo binary uploads
         const photosToUpload = currentPhotos.filter(
@@ -752,9 +856,13 @@ export default function App() {
             photos: currentPhotos.map(photoToPersistedMeta),
             rows: currentRows,
             vendorRules: currentRules,
+            statements: currentStatements,
+            bankTransactions: currentBankTxs,
             removePhotoIds: removePhotoIds.length > 0 ? removePhotoIds : undefined,
             removeRowIds: removeRowIds.length > 0 ? removeRowIds : undefined,
             removeRuleKeys: removeRuleKeys.length > 0 ? removeRuleKeys : undefined,
+            removeStatementIds: removeStatementIds.length > 0 ? removeStatementIds : undefined,
+            removeBankTxIds: removeBankTxIds.length > 0 ? removeBankTxIds : undefined,
           }),
           uploadBlobsTask,
         ]);
@@ -770,13 +878,21 @@ export default function App() {
           for (const k of removeRuleKeys) {
             pendingDeletedRuleKeysRef.current.delete(k);
           }
+          for (const id of removeStatementIds) {
+            pendingDeletedStatementIdsRef.current.delete(id);
+          }
+          for (const id of removeBankTxIds) {
+            pendingDeletedBankTxIdsRef.current.delete(id);
+          }
 
           serverVersionRef.current = serverResult.version;
 
           const nowDigest = computeSyncStateDigest(
             photosRef.current,
             rowsRef.current,
-            vendorRulesRef.current
+            vendorRulesRef.current,
+            bankStatementsRef.current,
+            bankTransactionsRef.current
           );
           if (nowDigest !== syncedDigest) {
             queuedSyncAfterFinishRef.current = true;
@@ -784,15 +900,18 @@ export default function App() {
             lastSyncedDigestRef.current = syncedDigest;
           }
 
-          // Only merge if the server actually holds receipts/photos added externally that we don't have locally
+          // Only merge if the server actually holds receipts/photos/statements added externally that we don't have locally
           const localPhotoIds = new Set(photosRef.current.map((p) => p.id));
           const localRowIds = new Set(rowsRef.current.map((r) => r.id));
+          const localStmtIds = new Set(bankStatementsRef.current.map((s) => s.id));
           const serverPhotoIds = new Set(serverResult.photos.map((p) => p.id));
           const serverRowIds = new Set(serverResult.rows.map((r) => r.id));
+          const serverStmtIds = new Set((serverResult.statements || []).map((s) => s.id));
 
           if (
             photosRef.current.some((p) => !serverPhotoIds.has(p.id)) ||
-            rowsRef.current.some((r) => !serverRowIds.has(r.id))
+            rowsRef.current.some((r) => !serverRowIds.has(r.id)) ||
+            bankStatementsRef.current.some((s) => !serverStmtIds.has(s.id))
           ) {
             queuedSyncAfterFinishRef.current = true;
           }
@@ -809,6 +928,11 @@ export default function App() {
                 !pendingDeletedRowIdsRef.current.has(r.id) &&
                 (!r.source_photo_id ||
                   !pendingDeletedPhotoIdsRef.current.has(r.source_photo_id))
+            ) ||
+            (serverResult.statements || []).some(
+              (s) =>
+                !localStmtIds.has(s.id) &&
+                !pendingDeletedStatementIdsRef.current.has(s.id)
             );
 
           if (hasTrueRemoteAdditions && readingPhaseRef.current === "idle") {
@@ -819,8 +943,12 @@ export default function App() {
               photos: photosRef.current.map(photoToPersistedMeta),
               rows: rowsRef.current,
               vendorRules: vendorRulesRef.current,
+              statements: bankStatementsRef.current,
+              bankTransactions: bankTransactionsRef.current,
               deletedPhotoIds: serverResult.deletedPhotoIds,
               deletedRowIds: serverResult.deletedRowIds,
+              deletedStatementIds: serverResult.deletedStatementIds,
+              deletedBankTxIds: serverResult.deletedBankTxIds,
             });
           }
         }
@@ -877,6 +1005,7 @@ export default function App() {
           localSnap &&
           (localSnap.photos.length > 0 ||
             localSnap.rows.length > 0 ||
+            (localSnap.statements?.length ?? 0) > 0 ||
             Object.keys(localSnap.vendorRules || {}).length > 0)
         ) {
           const localPhotoLookup = new Map<string, UploadedPhoto>();
@@ -890,8 +1019,12 @@ export default function App() {
               photos: localSnap.photos.map(photoToPersistedMeta),
               rows: localSnap.rows,
               vendorRules: localSnap.vendorRules,
+              statements: localSnap.statements || [],
+              bankTransactions: localSnap.bankTransactions || [],
               deletedPhotoIds: localSnap.deletedPhotoIds,
               deletedRowIds: localSnap.deletedRowIds,
+              deletedStatementIds: localSnap.deletedStatementIds || [],
+              deletedBankTxIds: localSnap.deletedBankTxIds || [],
             },
             { isRemoteSource: false, localPhotoLookup }
           );
@@ -915,6 +1048,9 @@ export default function App() {
                 (!r.source_photo_id || !deletedPhotoSet.has(r.source_photo_id)) &&
                 !serverState.rows.some((sr) => sr.id === r.id)
             ) ||
+            bankStatementsRef.current.some(
+              (s) => !(serverState.statements || []).some((ss) => ss.id === s.id)
+            ) ||
             Object.keys(vendorRulesRef.current).some(
               (k) => !serverState.vendorRules?.[k]
             );
@@ -927,13 +1063,21 @@ export default function App() {
           }
         } else {
           isHydratedRef.current = true;
-          if (photosRef.current.length > 0 || rowsRef.current.length > 0) {
+          if (
+            photosRef.current.length > 0 ||
+            rowsRef.current.length > 0 ||
+            bankStatementsRef.current.length > 0
+          ) {
             void syncWithServerAndSaveLocal();
           }
         }
       } catch {
         isHydratedRef.current = true;
-        if (photosRef.current.length > 0 || rowsRef.current.length > 0) {
+        if (
+          photosRef.current.length > 0 ||
+          rowsRef.current.length > 0 ||
+          bankStatementsRef.current.length > 0
+        ) {
           void syncWithServerAndSaveLocal();
         }
       }
@@ -945,13 +1089,19 @@ export default function App() {
     };
   }, [applyMergedSessionToState, syncWithServerAndSaveLocal]);
 
-  // Persist changes to IndexedDB + shared server whenever receipts, photos, or vendor rules change
+  // Persist changes to IndexedDB + shared server whenever receipts, photos, bank statements, or vendor rules change
   useEffect(() => {
     if (!isHydratedRef.current) return;
-    const digest = computeSyncStateDigest(photos, rows, vendorRules);
+    const digest = computeSyncStateDigest(
+      photos,
+      rows,
+      vendorRules,
+      bankStatements,
+      bankTransactions
+    );
     if (digest === lastSyncedDigestRef.current) return;
     schedulePersistenceSync(350);
-  }, [photos, rows, vendorRules, schedulePersistenceSync]);
+  }, [photos, rows, vendorRules, bankStatements, bankTransactions, schedulePersistenceSync]);
 
   // Poll shared server store periodically & on window focus so uploads from other browsers/logins appear automatically
   useEffect(() => {
@@ -3366,6 +3516,306 @@ export default function App() {
     });
   }, []);
 
+  const parseSingleStatementBuffer = useCallback(
+    async (fileName: string, base64Data: string) => {
+      const res = await fetch("/api/parse-bank-statement", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName,
+          base64Data,
+          vendorRules: vendorRulesRef.current,
+        }),
+      });
+      const json = (await res.json()) as {
+        statement?: BankStatementDoc;
+        transactions?: BankTransaction[];
+        warnings?: string[];
+        error?: string;
+      };
+      if (!res.ok || json.error || !json.statement) {
+        throw new Error(json.error || `Failed to parse ${fileName}`);
+      }
+      return {
+        statement: json.statement,
+        transactions: Array.isArray(json.transactions) ? json.transactions : [],
+        warnings: Array.isArray(json.warnings) ? json.warnings : [],
+      };
+    },
+    []
+  );
+
+  const integrateParsedStatements = useCallback(
+    (
+      results: Array<{
+        statement: BankStatementDoc;
+        transactions: BankTransaction[];
+      }>
+    ) => {
+      if (results.length === 0) return;
+      const now = Date.now();
+      const stmtMap = new Map(bankStatementsRef.current.map((s) => [s.id, s]));
+      const replacedStmtIds = new Set<string>();
+      const newTxs: BankTransaction[] = [];
+
+      for (const r of results) {
+        pendingDeletedStatementIdsRef.current.delete(r.statement.id);
+        stmtMap.set(r.statement.id, { ...r.statement, updatedAt: now });
+        replacedStmtIds.add(r.statement.id);
+        for (const tx of r.transactions) {
+          pendingDeletedBankTxIdsRef.current.delete(tx.id);
+          newTxs.push({ ...tx, updatedAt: now });
+        }
+      }
+
+      const existingKeptTxs = bankTransactionsRef.current.filter(
+        (t) => !replacedStmtIds.has(t.statementId)
+      );
+      const existingById = new Map(
+        bankTransactionsRef.current.map((t) => [t.id, t])
+      );
+      const mergedNewTxs = newTxs.map((tx) => {
+        const prev = existingById.get(tx.id);
+        if (!prev) return tx;
+        // Preserve user's manual edits if re-uploading the same statement PDF
+        return {
+          ...tx,
+          category: prev.category,
+          scheduleCLine: prev.scheduleCLine,
+          includedInScheduleC: prev.includedInScheduleC,
+          verified: prev.verified,
+          needsReview: prev.needsReview,
+          note: prev.note || tx.note,
+          updatedAt: now,
+        };
+      });
+
+      const allTxs = matchBankTransactionsToReceipts(
+        [...existingKeptTxs, ...mergedNewTxs],
+        rowsRef.current
+      ).transactions.sort((a, b) => {
+        const da = a.date || "9999-99-99";
+        const db = b.date || "9999-99-99";
+        if (da !== db) return da.localeCompare(db);
+        return a.pageNumber - b.pageNumber;
+      });
+
+      const nextStmts = Array.from(stmtMap.values()).sort((a, b) =>
+        (b.statementStart || "").localeCompare(a.statementStart || "")
+      );
+
+      bankStatementsRef.current = nextStmts;
+      bankTransactionsRef.current = allTxs;
+      setBankStatements(nextStmts);
+      setBankTransactions(allTxs);
+      void flushPersistNow();
+    },
+    [flushPersistNow]
+  );
+
+  const handleUploadBankStatements = useCallback(
+    async (files: FileList | File[]) => {
+      const pdfs = Array.from(files).filter(
+        (f) => f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf")
+      );
+      if (pdfs.length === 0) {
+        setBankParseError("Please choose one or more PDF bank statement files.");
+        return;
+      }
+      setIsParsingBankStatements(true);
+      setBankParseError(null);
+      setBankParseWarnings([]);
+      const collected: Array<{
+        statement: BankStatementDoc;
+        transactions: BankTransaction[];
+      }> = [];
+      const warnings: string[] = [];
+
+      try {
+        for (let i = 0; i < pdfs.length; i++) {
+          const f = pdfs[i];
+          setBankParseStatusText(
+            `Reading statement ${i + 1} of ${pdfs.length}: ${f.name}…`
+          );
+          const buf = await f.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let binary = "";
+          const chunkSize = 0x8000;
+          for (let j = 0; j < bytes.length; j += chunkSize) {
+            binary += String.fromCharCode(...bytes.subarray(j, j + chunkSize));
+          }
+          const base64Data = btoa(binary);
+          const parsed = await parseSingleStatementBuffer(f.name, base64Data);
+          collected.push({
+            statement: parsed.statement,
+            transactions: parsed.transactions,
+          });
+          warnings.push(...parsed.warnings);
+        }
+
+        integrateParsedStatements(collected);
+        const totalTx = collected.reduce((sum, c) => sum + c.transactions.length, 0);
+        setBankParseStatusText(
+          `Imported ${collected.length} ${collected.length === 1 ? "statement" : "statements"} (${totalTx} transactions).`
+        );
+        setBankParseWarnings(warnings);
+      } catch (err: unknown) {
+        setBankParseError(
+          err instanceof Error ? err.message : "Failed to parse statement PDF."
+        );
+        setBankParseStatusText(null);
+      } finally {
+        setIsParsingBankStatements(false);
+      }
+    },
+    [integrateParsedStatements, parseSingleStatementBuffer]
+  );
+
+  const handleLoadSampleBankStatement = useCallback(async () => {
+    setIsParsingBankStatements(true);
+    setBankParseError(null);
+    setBankParseWarnings([]);
+    setBankParseStatusText("Loading attached Jan 2021 BBVA statement…");
+    try {
+      const resp = await fetch("/assets/aistudio/statement_1__13cb1f8e.pdf");
+      if (!resp.ok) {
+        throw new Error("Could not load attached BBVA statement PDF.");
+      }
+      const buf = await resp.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = "";
+      const chunkSize = 0x8000;
+      for (let j = 0; j < bytes.length; j += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(j, j + chunkSize));
+      }
+      const base64Data = btoa(binary);
+      const parsed = await parseSingleStatementBuffer(
+        "BBVA_Creative_Dental_Lab_2021-01.pdf",
+        base64Data
+      );
+      integrateParsedStatements([
+        { statement: parsed.statement, transactions: parsed.transactions },
+      ]);
+      setBankParseStatusText(
+        `Loaded ${parsed.statement.businessName} (${parsed.statement.statementMonth}) — ${parsed.transactions.length} transactions${parsed.statement.reconciles ? ", reconciled to the penny." : "."}`
+      );
+      setBankParseWarnings(parsed.warnings);
+    } catch (err: unknown) {
+      setBankParseError(
+        err instanceof Error ? err.message : "Failed to load attached statement."
+      );
+      setBankParseStatusText(null);
+    } finally {
+      setIsParsingBankStatements(false);
+    }
+  }, [integrateParsedStatements, parseSingleStatementBuffer]);
+
+  const handleUpdateBankTransaction = useCallback(
+    (
+      txId: string,
+      patch: Partial<BankTransaction>,
+      options?: { learnVendorRule?: boolean }
+    ) => {
+      const now = Date.now();
+      const target = bankTransactionsRef.current.find((t) => t.id === txId);
+      if (!target) return;
+
+      const updatedTarget: BankTransaction = {
+        ...target,
+        ...patch,
+        updatedAt: Math.max((target.updatedAt ?? 0) + 1, now),
+      };
+
+      const shouldLearn =
+        options?.learnVendorRule &&
+        target.kind === "expense" &&
+        (patch.category !== undefined || patch.scheduleCLine !== undefined);
+
+      let vendorKey = "";
+      if (shouldLearn) {
+        vendorKey = normalizeVendorKey(target.merchant);
+        if (vendorKey) {
+          const saved = upsertVendorCategoryRule(
+            vendorRulesRef.current,
+            target.merchant,
+            updatedTarget.category,
+            updatedTarget.scheduleCLine
+          );
+          if (saved) {
+            vendorRulesRef.current = saved.rules;
+            setVendorRules(saved.rules);
+            persistVendorCategoryRules(saved.rules);
+          }
+        }
+      }
+
+      const nextTxs = bankTransactionsRef.current.map((t) => {
+        if (t.id === txId) return updatedTarget;
+        if (
+          shouldLearn &&
+          vendorKey &&
+          t.kind === "expense" &&
+          normalizeVendorKey(t.merchant) === vendorKey
+        ) {
+          return {
+            ...t,
+            category: updatedTarget.category,
+            scheduleCLine: updatedTarget.scheduleCLine,
+            updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
+          };
+        }
+        return t;
+      });
+
+      bankTransactionsRef.current = nextTxs;
+      setBankTransactions(nextTxs);
+      schedulePersistenceSync(250);
+    },
+    [schedulePersistenceSync]
+  );
+
+  const handleBulkUpdateBankTransactions = useCallback(
+    (txIds: string[], patch: Partial<BankTransaction>) => {
+      if (txIds.length === 0) return;
+      const idSet = new Set(txIds);
+      const now = Date.now();
+      const nextTxs = bankTransactionsRef.current.map((t) => {
+        if (!idSet.has(t.id)) return t;
+        return {
+          ...t,
+          ...patch,
+          updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
+        };
+      });
+      bankTransactionsRef.current = nextTxs;
+      setBankTransactions(nextTxs);
+      schedulePersistenceSync(250);
+    },
+    [schedulePersistenceSync]
+  );
+
+  const handleDeleteBankStatement = useCallback(
+    (statementId: string) => {
+      pendingDeletedStatementIdsRef.current.add(statementId);
+      const removedTxIds = bankTransactionsRef.current
+        .filter((t) => t.statementId === statementId)
+        .map((t) => t.id);
+      for (const id of removedTxIds) {
+        pendingDeletedBankTxIdsRef.current.add(id);
+      }
+      const nextStmts = bankStatementsRef.current.filter((s) => s.id !== statementId);
+      const nextTxs = bankTransactionsRef.current.filter(
+        (t) => t.statementId !== statementId
+      );
+      bankStatementsRef.current = nextStmts;
+      bankTransactionsRef.current = nextTxs;
+      setBankStatements(nextStmts);
+      setBankTransactions(nextTxs);
+      void flushPersistNow();
+    },
+    [flushPersistNow]
+  );
+
   const handleNewPile = useCallback(() => {
     pipelineRunIdRef.current++;
     pendingQueuedPhotoIdsRef.current.clear();
@@ -3383,15 +3833,23 @@ export default function App() {
     pendingDeletedPhotoIdsRef.current.clear();
     pendingDeletedRowIdsRef.current.clear();
     pendingDeletedRuleKeysRef.current.clear();
+    pendingDeletedStatementIdsRef.current.clear();
+    pendingDeletedBankTxIdsRef.current.clear();
     lastSyncedDigestRef.current = computeSyncStateDigest(
       [],
       [],
-      vendorRulesRef.current
+      vendorRulesRef.current,
+      [],
+      []
     );
     photosRef.current = [];
     rowsRef.current = [];
+    bankStatementsRef.current = [];
+    bankTransactionsRef.current = [];
     setPhotos([]);
     setRows([]);
+    setBankStatements([]);
+    setBankTransactions([]);
     setTotalReceiptsFound(0);
     setRecentDiscoveries([]);
     setFailedBatches([]);
@@ -3459,6 +3917,23 @@ export default function App() {
           onAddFiles={handleAddFiles}
           onOpenWorkspaceModal={() => setIsWorkspaceModalOpen(true)}
           onNewPile={handleNewPile}
+          initialSaasTab={initialResultsTab}
+          bankStatements={bankStatements}
+          bankTransactions={bankTransactions}
+          isParsingBankStatements={isParsingBankStatements}
+          bankParseStatusText={bankParseStatusText}
+          bankParseWarnings={bankParseWarnings}
+          bankParseError={bankParseError}
+          onDismissBankNotice={() => {
+            setBankParseStatusText(null);
+            setBankParseWarnings([]);
+            setBankParseError(null);
+          }}
+          onUploadBankStatements={handleUploadBankStatements}
+          onLoadSampleBankStatement={handleLoadSampleBankStatement}
+          onUpdateBankTransaction={handleUpdateBankTransaction}
+          onBulkUpdateBankTransactions={handleBulkUpdateBankTransactions}
+          onDeleteBankStatement={handleDeleteBankStatement}
         />
       ) : (
         <LandingView
@@ -3474,7 +3949,14 @@ export default function App() {
           onTogglePrivacy={() => setPrivacyAccepted((v) => !v)}
           onStartVisualise={handleStartVisualise}
           onRetryFailedBatches={handleRetryFailedBatches}
-          onGoToDashboard={() => setScreen("results")}
+          onGoToDashboard={() => {
+            setInitialResultsTab("overview");
+            setScreen("results");
+          }}
+          onOpenBankStatements={() => {
+            setInitialResultsTab("bank_statements");
+            setScreen("results");
+          }}
         />
       )}
       {isWorkspaceModalOpen && (
