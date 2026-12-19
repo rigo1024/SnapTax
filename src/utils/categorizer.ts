@@ -782,6 +782,45 @@ export function syncCategoryFromScheduleCLine(
  * Strips noisy BBVA/Chase/Wells Fargo debit card prefixes, masked card numbers,
  * POS codes, and phone numbers so vendor names read cleanly in audit logs.
  */
+/**
+ * Deterministically determines whether a bank transaction is a debit (money OUT / deduction)
+ * or credit (money IN / deposit or refund), overriding wrong signs from single-column
+ * statements or AI extraction when the description clearly indicates a purchase/withdrawal.
+ */
+export function inferBankTxDirection(
+  rawDescription: string,
+  statedDirection: "debit" | "credit",
+  checkNumber?: string | null
+): "debit" | "credit" {
+  const desc = (rawDescription || "").replace(/\s+/g, " ").trim();
+  const dl = desc.toLowerCase();
+
+  // Checks are always debits
+  if (checkNumber || /\bcheck\s+cleared\b|\bcheck\s*#\s*\d+/i.test(dl)) {
+    return "debit";
+  }
+
+  // Explicit credits/refunds/deposits win first
+  if (
+    /\b(?:credit\s+for\s+checkcard|refund|reversal|rebate|return\s+credit|chargeback|merchandise\s+return|branch\s+deposit|mobile\s+deposit|check\s+deposit|remote\s+deposit|ach\s+(?:credit|deposit)|direct\s+deposit|wire\s+(?:credit|in|deposit)|interest\s+(?:paid|earned|credit)|dividend\s+credit|cash\s+deposit|deposit\s+ticket)\b/i.test(
+      dl
+    )
+  ) {
+    return "credit";
+  }
+
+  // Strong debit cues (PNC, BBVA, Chase, Wells Fargo, BoA, etc.)
+  if (
+    /\b(?:debit\s+card\s+purchase|recurring\s+debit(?:\s+card)?|debit\s+for\s+checkcard|checkcard\s+purchase|pos\s+purchase|pos\s+debit|atm\s+withdrawal|cash\s+withdrawal|withdrawal\b|ach\s+debit|ach\s+withdrawal|debit\s+for\b|bill\s+pay|paper\s+statement\s+fee|monthly\s+(?:maintenance|service)\s+fee|service\s+charge|overdraft\s+fee|nsf\s+fee|bank\s+fee|wire\s+(?:transfer\s+)?fee|stop\s+payment\s+fee|card\s+purchase|electronic\s+withdrawal)\b/i.test(
+      dl
+    )
+  ) {
+    return "debit";
+  }
+
+  return statedDirection;
+}
+
 export function cleanBankMerchantName(rawDescription: string): string {
   let s = (rawDescription || "").replace(/\s+/g, " ").trim();
   if (!s) return "Unknown Transaction";
@@ -792,8 +831,10 @@ export function cleanBankMerchantName(rawDescription: string): string {
   if (/^check\s+cleared/i.test(s)) return "Check Cleared";
   if (/paper\s+statement\s+fee/i.test(s)) return "Paper Statement Fee";
 
-  // Strip common card/ACH prefixes
+  // Strip common card/ACH/PNC prefixes
   s = s
+    .replace(/^\d{4}\s+(?:recurring\s+)?debit\s+card(?:\s+purchase)?\s*/i, "")
+    .replace(/^(?:recurring\s+)?debit\s+card(?:\s+purchase)?\s*/i, "")
     .replace(/^credit\s+for\s+checkcard\s+[x*\d]+\s+\d{2}\/\d{2}\/\d{2}\s*/i, "")
     .replace(/^debit\s+for\s+checkcard\s+[x*\d]+\s+\d{2}\/\d{2}\/\d{2}\s*/i, "")
     .replace(/^checkcard\s+purchase\s*-\s*/i, "")
@@ -803,12 +844,16 @@ export function cleanBankMerchantName(rawDescription: string): string {
     .replace(/\bvisa\s+\d+\s*/gi, " ")
     .replace(/\bcard\s+[x*\d]+\s*/gi, " ")
     .replace(/\bpos\s*-?\s*at\b.*$/i, "")
+    .replace(/\bpos\d{6,}\b.*$/i, "")
+    .replace(/\btransaction\s+reference\b.*$/i, "")
     .replace(/\bco\s+ref-\s*[x*\d]+/gi, "")
     .replace(/\b\d{3}-\d{3}-\d{4}\b/g, "")
-    .replace(/\b\d{10}\b/g, "")
+    .replace(/\b\d{3}-\d{1,2}$/g, "")
+    .replace(/\b\d{10,}\b/g, "")
     .replace(/\s+\d{2}\/\d{2}\/\d{2}\b/g, "")
     .replace(/\s+(?:TX|DE|FL|OK|CA|NY|IL|GA|AZ|NV|CO|WA|AL)\s*$/i, "")
-    .replace(/\s+(?:MCALLEN|MISSION|PHARR|SAN\s+JUAN|ALAMO|EDINBURG|HARLINGEN|BROWNSVILLE|AUSTIN|ROUND\s+ROCK|OLMITO|LA\s+FERIA|PROGRESO|WILMINGTON)\s*$/i, "")
+    .replace(/\s+(?:MCALLEN|MCALLE|CAPE|MISSION|PHARR|SAN\s+JUAN|ALAMO|EDINBURG|HARLINGEN|BROWNSVILLE|AUSTIN|ROUND\s+ROCK|OLMITO|LA\s+FERIA|PROGRESO|WILMINGTON)\s*$/i, "")
+    .replace(/\s+\d{3,6}$/g, "")
     .replace(/\s*#\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
@@ -817,6 +862,7 @@ export function cleanBankMerchantName(rawDescription: string): string {
   if (/^verizonwrlss/i.test(s)) return "Verizon Wireless";
   if (/^sed\*?magic\s*valley/i.test(s)) return "Magic Valley Electric Co-op";
   if (/^wal-?mart\s*super/i.test(s) || /^wm\s*supercenter/i.test(s)) return "Walmart Supercenter";
+  if (/^wal-?mart\b/i.test(s)) return "Walmart";
   if (/^sam'?s\s*club/i.test(s)) return "Sam's Club";
   if (/^usps\s*po/i.test(s)) return "USPS Post Office";
   if (/^cracker\s*barrel/i.test(s)) return "Cracker Barrel";
@@ -831,12 +877,14 @@ export function cleanBankMerchantName(rawDescription: string): string {
   if (/^wf\s*payment/i.test(s)) return "Wells Fargo Payment";
   if (/^tpg\*?traffpymt/i.test(s)) return "Hidalgo Traffic Payment (TPG)";
   if (/^tvcmcamotorc/i.test(s)) return "TVCMCA Motor Service";
+  if (/^withdrawal\s+\d+\s+volume\s+amount/i.test(s)) return "Cash / Bank Withdrawal";
 
   return s.slice(0, 72) || rawDescription.slice(0, 72);
 }
 
 export interface BankTxClassification {
   merchant: string;
+  direction: "debit" | "credit";
   kind: "expense" | "check" | "fee" | "deposit" | "refund" | "transfer" | "personal";
   category: ReceiptCategory;
   scheduleCLine: number;
@@ -846,7 +894,7 @@ export interface BankTxClassification {
 }
 
 /**
- * Classifies a raw bank statement line item into transaction type, tax category,
+ * Classifies a raw bank statement line item into direction, transaction type, tax category,
  * IRS Schedule C line (including Line 34 Dental Lab Fees), and review flags.
  */
 export function classifyBankTransaction(params: {
@@ -857,10 +905,11 @@ export function classifyBankTransaction(params: {
 }): BankTxClassification {
   const desc = (params.rawDescription || "").replace(/\s+/g, " ").trim();
   const dl = desc.toLowerCase();
+  const effectiveDirection = inferBankTxDirection(desc, params.direction, params.checkNumber);
   const merchant = cleanBankMerchantName(desc);
 
   // Credits: Deposits vs Refunds/Returns
-  if (params.direction === "credit") {
+  if (effectiveDirection === "credit") {
     const isRefund =
       /credit\s+for\s+checkcard|refund|reversal|rebate|return\s+credit|chargeback|merchandise\s+return/i.test(
         dl
@@ -868,6 +917,7 @@ export function classifyBankTransaction(params: {
     if (isRefund) {
       return {
         merchant,
+        direction: "credit",
         kind: "refund",
         category: "Other",
         scheduleCLine: 20,
@@ -878,6 +928,7 @@ export function classifyBankTransaction(params: {
     }
     return {
       merchant,
+      direction: "credit",
       kind: "deposit",
       category: "Other",
       scheduleCLine: 20,
@@ -897,14 +948,15 @@ export function classifyBankTransaction(params: {
         : 24;
     return {
       merchant: params.checkNumber ? `Check #${params.checkNumber}` : "Check Cleared (Unnumbered)",
+      direction: "debit",
       kind: "check",
       category: cat,
       scheduleCLine: line,
       includedInScheduleC: true,
       needsReview: true,
       reviewReason: params.checkNumber
-        ? `Check #${params.checkNumber} cleared — verify payee/memo from checkbook to assign exact deduction line`
-        : "Unnumbered check cleared — verify payee/memo from checkbook",
+        ? `Check #${params.checkNumber} cleared — verify payee or set a Check Amount Rule`
+        : "Unnumbered check cleared — verify payee or set a Check Amount Rule",
     };
   }
 
@@ -916,6 +968,7 @@ export function classifyBankTransaction(params: {
   ) {
     return {
       merchant,
+      direction: "debit",
       kind: "fee",
       category: "Other",
       scheduleCLine: 8, // Bank Charges
@@ -933,36 +986,39 @@ export function classifyBankTransaction(params: {
   ) {
     return {
       merchant,
+      direction: "debit",
       kind: "transfer",
       category: "Other",
       scheduleCLine: 20,
       includedInScheduleC: false,
       needsReview: true,
       reviewReason:
-        "Credit card, loan, or transfer payment — excluded by default to prevent double-counting. Review & include only deductible interest or business expenses.",
+        "Credit card, loan, or transfer payment — excluded by default to prevent double-counting. Review & include only deductible business expenses.",
     };
   }
 
-  // Likely personal / non-deductible items (gym, fitness, traffic tickets)
+  // Likely personal / non-deductible items (gym, fitness, traffic tickets, taxidermy)
   if (
-    /tru\s*fit|planet\s*fitness|gold'?s\s*gym|la\s*fitness|athletic\s*club|anytime\s*fitness|gym\b/i.test(
+    /tru\s*fit|planet\s*fitness|gold'?s\s*gym|la\s*fitness|athletic\s*club|anytime\s*fitness|gym\b|taxidermy/i.test(
       dl
     )
   ) {
     return {
       merchant,
+      direction: "debit",
       kind: "personal",
       category: "Other",
       scheduleCLine: 20,
       includedInScheduleC: false,
       needsReview: true,
-      reviewReason: "Possible personal expense (gym/fitness club) — excluded by default",
+      reviewReason: "Possible personal expense — excluded by default (click Included to deduct)",
     };
   }
 
   if (/traffpymt|traffic\s*(?:ticket|fine|court)|court\s*fine|municipal\s*court/i.test(dl)) {
     return {
       merchant,
+      direction: "debit",
       kind: "personal",
       category: "Other",
       scheduleCLine: 25,
@@ -980,6 +1036,7 @@ export function classifyBankTransaction(params: {
       : inferScheduleCLine(merchant, learnedRule.category, desc);
     return {
       merchant,
+      direction: "debit",
       kind: "expense",
       category: learnedRule.category,
       scheduleCLine: line,
@@ -993,20 +1050,20 @@ export function classifyBankTransaction(params: {
   const category = classifyReceiptCategory(merchant, desc, params.customRules);
   const scheduleCLine = inferScheduleCLine(merchant, category, desc);
 
-  // Flag vague gas/station codes or uncategorized "Other" items for a quick look
   const isVague =
-    category === "Other" &&
-    scheduleCLine === 24;
+    (category === "Other" && scheduleCLine === 24) ||
+    /\bwithdrawal\b/i.test(dl);
 
   return {
     merchant,
+    direction: "debit",
     kind: "expense",
     category,
     scheduleCLine,
     includedInScheduleC: true,
     needsReview: isVague,
     reviewReason: isVague
-      ? "Vendor not recognized — confirm category & Schedule C deduction line"
+      ? "Vendor or withdrawal unclear — confirm category & Schedule C deduction line"
       : null,
   };
 }

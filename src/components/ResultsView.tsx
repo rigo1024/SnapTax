@@ -2,7 +2,9 @@ import React, { useMemo, useRef, useState } from "react";
 import type {
   BankStatementDoc,
   BankTransaction,
+  CheckAmountRule,
   ComputedRow,
+  Contractor1099Expense,
   FailedBatchInfo,
   MerchantTileData,
   ReceiptCategory,
@@ -38,7 +40,7 @@ import type { ReadingPhase } from "./LandingView";
 import { ProofPanel } from "./ProofPanel";
 import { ReceiptPreviewModal } from "./ReceiptPreviewModal";
 import { SaaSOverview } from "./SaaSOverview";
-import { BankStatementsView } from "./BankStatementsView";
+import { BankStatementsView, type DbSyncStatus } from "./BankStatementsView";
 import { ScheduleCFormModal } from "./ScheduleCFormModal";
 import { TaxReportModal } from "./TaxReportModal";
 
@@ -128,6 +130,21 @@ interface ResultsViewProps {
   initialSaasTab?: "overview" | "receipts" | "categories" | "bank_statements" | "ai_settings";
   bankStatements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
+  dbSync?: DbSyncStatus;
+  onSignInDbSync?: () => Promise<void>;
+  onManualDbSync?: () => Promise<void>;
+  onRepairMisreadDebits?: () => void;
+  onUpsertCheckAmountRule?: (
+    rule: Omit<CheckAmountRule, "id" | "updatedAt"> & { id?: string }
+  ) => void;
+  onDeleteCheckAmountRule?: (ruleId: string) => void;
+  onApplyAllCheckRules?: () => void;
+  onUpsertContractor1099?: (
+    entry: Omit<Contractor1099Expense, "id" | "updatedAt"> & { id?: string }
+  ) => void;
+  onDeleteContractor1099?: (entryId: string) => void;
   isParsingBankStatements?: boolean;
   bankParseStatusText?: string | null;
   bankParseWarnings?: string[];
@@ -239,6 +256,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   initialSaasTab = "overview",
   bankStatements = [],
   bankTransactions = [],
+  checkAmountRules = [],
+  contractor1099Expenses = [],
+  dbSync,
+  onSignInDbSync,
+  onManualDbSync,
+  onRepairMisreadDebits,
+  onUpsertCheckAmountRule,
+  onDeleteCheckAmountRule,
+  onApplyAllCheckRules,
+  onUpsertContractor1099,
+  onDeleteContractor1099,
   isParsingBankStatements = false,
   bankParseStatusText = null,
   bankParseWarnings = [],
@@ -3211,6 +3239,17 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
               statements={bankStatements}
               transactions={bankTransactions}
               receiptRows={computedRows}
+              checkAmountRules={checkAmountRules}
+              contractor1099Expenses={contractor1099Expenses}
+              dbSync={dbSync}
+              onSignInDbSync={onSignInDbSync}
+              onManualDbSync={onManualDbSync}
+              onRepairMisreadDebits={onRepairMisreadDebits}
+              onUpsertCheckAmountRule={onUpsertCheckAmountRule}
+              onDeleteCheckAmountRule={onDeleteCheckAmountRule}
+              onApplyAllCheckRules={onApplyAllCheckRules}
+              onUpsertContractor1099={onUpsertContractor1099}
+              onDeleteContractor1099={onDeleteContractor1099}
               isParsing={isParsingBankStatements}
               parseStatusText={bankParseStatusText}
               parseWarnings={bankParseWarnings}
@@ -3416,6 +3455,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
         reconciliation={reconciliation}
         statements={bankStatements}
         bankTransactions={bankTransactions}
+        contractor1099Expenses={contractor1099Expenses}
         initialYear={selectedTaxYear}
         isOpen={isScheduleCModalOpen}
         onClose={() => setIsScheduleCModalOpen(false)}

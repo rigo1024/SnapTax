@@ -3,6 +3,7 @@ import type {
   BankStatementDoc,
   BankTransaction,
   ComputedRow,
+  Contractor1099Expense,
   ReconciliationResult,
 } from "../types";
 import {
@@ -23,6 +24,7 @@ interface ScheduleCFormModalProps {
   reconciliation: ReconciliationResult;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  contractor1099Expenses?: Contractor1099Expense[];
   initialYear?: string;
   isOpen: boolean;
   onClose: () => void;
@@ -48,7 +50,7 @@ const ALL_YEARS_DEFAULT_INCOME = Object.values(DEFAULT_1099_INCOME).reduce(
 
 interface ItemizedLineEntry {
   key: string;
-  source: "bank" | "receipt";
+  source: "bank" | "receipt" | "contractor_1099";
   label: string;
   sublabel: string;
   amount: number;
@@ -59,6 +61,7 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
   reconciliation,
   statements = [],
   bankTransactions = [],
+  contractor1099Expenses = [],
   initialYear = "all",
   isOpen,
   onClose,
@@ -67,7 +70,7 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
 }) => {
   const hasBankData = bankTransactions.length > 0;
   const [dataSource, setDataSource] = useState<ScheduleCDataSource>(
-    hasBankData ? "bank" : "receipts"
+    hasBankData || contractor1099Expenses.length > 0 ? "bank" : "receipts"
   );
   const [selectedYear, setSelectedYear] = useState<string>(initialYear || "all");
   const [expandedLine, setExpandedLine] = useState<number | null>(null);
@@ -115,11 +118,14 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
     for (const t of bankTransactions) {
       if (/^\d{4}$/.test(t.year)) yrs.add(t.year);
     }
+    for (const c of contractor1099Expenses) {
+      if (/^\d{4}$/.test(c.year)) yrs.add(c.year);
+    }
     for (const r of computedRows) {
       if (r.date && /^\d{4}/.test(r.date)) yrs.add(r.date.slice(0, 4));
     }
     return ["all", ...Array.from(yrs).sort((a, b) => b.localeCompare(a))];
-  }, [statements, bankTransactions, computedRows]);
+  }, [statements, bankTransactions, contractor1099Expenses, computedRows]);
 
   const matchedReceiptIdsFromBank = useMemo(() => {
     const ids = new Set<string>();
@@ -134,6 +140,12 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
       selectedYear === "all" ? true : t.year === selectedYear
     );
   }, [bankTransactions, selectedYear]);
+
+  const yearContractors = useMemo(() => {
+    return contractor1099Expenses.filter((c) =>
+      selectedYear === "all" ? true : c.year === selectedYear
+    );
+  }, [contractor1099Expenses, selectedYear]);
 
   const yearRows = useMemo(() => {
     return computedRows.filter((r) => {
@@ -172,69 +184,91 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
     };
   }, [yearBankTxs]);
 
-  // Aggregate expenses into Schedule C Lines 6 through 34 (including Dental Lab Fees)
-  const { lineTotals, lineEntries, includedBankExpenseCount, includedReceiptCount } =
-    useMemo(() => {
-      const totals: Record<number, number> = {};
-      const entriesByLine: Record<number, ItemizedLineEntry[]> = {};
-      SCHEDULE_C_SECTIONS.forEach((item) => {
-        totals[item.line] = 0;
-        entriesByLine[item.line] = [];
-      });
+  // Aggregate expenses into Schedule C Lines 6 through 34 (including Dental Lab Fees & 1099 Contractors)
+  const {
+    lineTotals,
+    lineEntries,
+    includedBankExpenseCount,
+    includedContractorCount,
+    includedReceiptCount,
+  } = useMemo(() => {
+    const totals: Record<number, number> = {};
+    const entriesByLine: Record<number, ItemizedLineEntry[]> = {};
+    SCHEDULE_C_SECTIONS.forEach((item) => {
+      totals[item.line] = 0;
+      entriesByLine[item.line] = [];
+    });
 
-      let bankCount = 0;
-      let receiptCount = 0;
+    let bankCount = 0;
+    let contractorCount = 0;
+    let receiptCount = 0;
 
-      if (dataSource === "bank" || dataSource === "combined") {
-        for (const tx of yearBankTxs) {
-          if (!tx.includedInScheduleC || tx.direction !== "debit") continue;
-          const line = tx.scheduleCLine || 24;
-          totals[line] = (totals[line] || 0) + tx.amount;
-          if (!entriesByLine[line]) entriesByLine[line] = [];
-          entriesByLine[line].push({
-            key: `b_${tx.id}`,
-            source: "bank",
-            label: `${tx.date || "—"} · ${tx.checkNumber ? `Chk #${tx.checkNumber} · ` : ""}${tx.merchant}`,
-            sublabel: `${tx.statementFileName} p.${tx.pageNumber}${tx.note ? ` · ${tx.note}` : ""}`,
-            amount: tx.amount,
-          });
-          bankCount += 1;
-        }
+    if (dataSource === "bank" || dataSource === "combined") {
+      for (const tx of yearBankTxs) {
+        if (!tx.includedInScheduleC || tx.direction !== "debit") continue;
+        const line = tx.scheduleCLine || 24;
+        totals[line] = (totals[line] || 0) + tx.amount;
+        if (!entriesByLine[line]) entriesByLine[line] = [];
+        entriesByLine[line].push({
+          key: `b_${tx.id}`,
+          source: "bank",
+          label: `${tx.date || "—"} · ${tx.checkNumber ? `Chk #${tx.checkNumber} · ` : ""}${tx.merchant}`,
+          sublabel: `${tx.statementFileName} p.${tx.pageNumber}${tx.note ? ` · ${tx.note}` : ""}`,
+          amount: tx.amount,
+        });
+        bankCount += 1;
       }
 
-      if (dataSource === "receipts" || dataSource === "combined") {
-        for (const r of yearRows) {
-          const amt =
-            r.converted_main_total !== null
-              ? r.converted_main_total
-              : r.code_calculated_total;
-          const line = resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category);
-          totals[line] = (totals[line] || 0) + amt;
-          if (!entriesByLine[line]) entriesByLine[line] = [];
-          entriesByLine[line].push({
-            key: `r_${r.id}`,
-            source: "receipt",
-            label: `#${r.row} · ${r.merchant || "Unnamed"} (${formatDisplayDate(r.date)})`,
-            sublabel: "Receipt scan",
-            amount: amt,
-          });
-          receiptCount += 1;
-        }
+      for (const c of yearContractors) {
+        if (!c.includedInScheduleC || c.amount <= 0) continue;
+        const line = c.scheduleCLine || 10;
+        totals[line] = (totals[line] || 0) + c.amount;
+        if (!entriesByLine[line]) entriesByLine[line] = [];
+        entriesByLine[line].push({
+          key: `c1099_${c.id}`,
+          source: "contractor_1099",
+          label: `${c.year} · ${c.contractorName} (1099)`,
+          sublabel: `${c.roleOrService || "1099 Contractor"}${c.tinLast4 ? ` · TIN ••••${c.tinLast4}` : ""}${c.notes ? ` · ${c.notes}` : ""}`,
+          amount: c.amount,
+        });
+        contractorCount += 1;
       }
+    }
 
-      // Round each line to cents
-      for (const k of Object.keys(totals)) {
-        const numK = Number(k);
-        totals[numK] = Math.round(totals[numK] * 100) / 100;
+    if (dataSource === "receipts" || dataSource === "combined") {
+      for (const r of yearRows) {
+        const amt =
+          r.converted_main_total !== null
+            ? r.converted_main_total
+            : r.code_calculated_total;
+        const line = resolveScheduleCLine(r.schedule_c_line, r.merchant, r.category);
+        totals[line] = (totals[line] || 0) + amt;
+        if (!entriesByLine[line]) entriesByLine[line] = [];
+        entriesByLine[line].push({
+          key: `r_${r.id}`,
+          source: "receipt",
+          label: `#${r.row} · ${r.merchant || "Unnamed"} (${formatDisplayDate(r.date)})`,
+          sublabel: "Receipt scan",
+          amount: amt,
+        });
+        receiptCount += 1;
       }
+    }
 
-      return {
-        lineTotals: totals,
-        lineEntries: entriesByLine,
-        includedBankExpenseCount: bankCount,
-        includedReceiptCount: receiptCount,
-      };
-    }, [dataSource, yearBankTxs, yearRows]);
+    // Round each line to cents
+    for (const k of Object.keys(totals)) {
+      const numK = Number(k);
+      totals[numK] = Math.round(totals[numK] * 100) / 100;
+    }
+
+    return {
+      lineTotals: totals,
+      lineEntries: entriesByLine,
+      includedBankExpenseCount: bankCount,
+      includedContractorCount: contractorCount,
+      includedReceiptCount: receiptCount,
+    };
+  }, [dataSource, yearBankTxs, yearContractors, yearRows]);
 
   const totalExpenses = useMemo(() => {
     return Math.round(Object.values(lineTotals).reduce((a, b) => a + b, 0) * 100) / 100;
@@ -275,6 +309,7 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
       statements: statements.filter((s) =>
         selectedYear === "all" ? true : s.statementYear === selectedYear
       ),
+      contractor1099Expenses: yearContractors,
       yearLabel: label,
     });
     triggerCsvDownload(csv, `snaptax-schedule-c-audit-${label}.csv`);
@@ -387,9 +422,9 @@ export const ScheduleCFormModal: React.FC<ScheduleCFormModalProps> = ({
 
   const sourceSummaryLabel =
     dataSource === "bank"
-      ? `${includedBankExpenseCount} bank statement deductions`
+      ? `${includedBankExpenseCount} bank deductions${includedContractorCount > 0 ? ` + ${includedContractorCount} 1099` : ""}`
       : dataSource === "combined"
-        ? `${includedBankExpenseCount} bank deductions + ${includedReceiptCount} unmatched receipts`
+        ? `${includedBankExpenseCount} bank${includedContractorCount > 0 ? ` + ${includedContractorCount} 1099` : ""} + ${includedReceiptCount} unmatched receipts`
         : `${includedReceiptCount} scanned receipts`;
 
   return (

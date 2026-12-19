@@ -2,6 +2,8 @@ import React, { useMemo, useRef, useState } from "react";
 import type {
   BankStatementDoc,
   BankTransaction,
+  CheckAmountRule,
+  Contractor1099Expense,
   ReceiptCategory,
   ReceiptRow,
 } from "../types";
@@ -15,13 +17,23 @@ import {
   computeBankSummary,
   formatMonthKeyLabel,
   formatUsd,
+  getRecurringCheckAmounts,
+  isLikelyMisreadDebit,
+  toAmountCents,
   triggerCsvDownload,
 } from "../utils/bankStatementUtils";
 
-export type BankViewMode = "master" | "monthly" | "categories" | "statements";
+export type BankViewMode =
+  | "master"
+  | "monthly"
+  | "categories"
+  | "check_rules"
+  | "contractors"
+  | "statements";
+
 export type BankFilterMode =
-  | "all"
   | "deductions"
+  | "all"
   | "needs_review"
   | "checks"
   | "deposits"
@@ -29,10 +41,30 @@ export type BankFilterMode =
   | "excluded"
   | "matched";
 
+export interface DbSyncStatus {
+  userEmail: string | null;
+  status: "idle" | "syncing" | "synced" | "error";
+  message: string | null;
+  lastSyncedAt: number | null;
+}
+
 interface BankStatementsViewProps {
   statements: BankStatementDoc[];
   transactions: BankTransaction[];
   receiptRows: ReceiptRow[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
+  dbSync?: DbSyncStatus;
+  onSignInDbSync?: () => Promise<void>;
+  onManualDbSync?: () => Promise<void>;
+  onRepairMisreadDebits?: () => void;
+  onUpsertCheckAmountRule?: (rule: Omit<CheckAmountRule, "id" | "updatedAt"> & { id?: string }) => void;
+  onDeleteCheckAmountRule?: (ruleId: string) => void;
+  onApplyAllCheckRules?: () => void;
+  onUpsertContractor1099?: (
+    entry: Omit<Contractor1099Expense, "id" | "updatedAt"> & { id?: string }
+  ) => void;
+  onDeleteContractor1099?: (entryId: string) => void;
   isParsing: boolean;
   parseStatusText: string | null;
   parseWarnings: string[];
@@ -79,6 +111,17 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   statements,
   transactions,
   receiptRows,
+  checkAmountRules = [],
+  contractor1099Expenses = [],
+  dbSync,
+  onSignInDbSync,
+  onManualDbSync,
+  onRepairMisreadDebits,
+  onUpsertCheckAmountRule,
+  onDeleteCheckAmountRule,
+  onApplyAllCheckRules,
+  onUpsertContractor1099,
+  onDeleteContractor1099,
   isParsing,
   parseStatusText,
   parseWarnings,
@@ -95,17 +138,42 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   const [isDragging, setIsDragging] = useState(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
   const [viewMode, setViewMode] = useState<BankViewMode>("master");
-  const [filterMode, setFilterMode] = useState<BankFilterMode>("all");
+  // Default to Deductions Only so credits/deposits don't mix into deductions unless requested
+  const [filterMode, setFilterMode] = useState<BankFilterMode>("deductions");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
   const [expandedCategoryLines, setExpandedCategoryLines] = useState<Record<number, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkCategory, setBulkCategory] = useState<ReceiptCategory | "">("");
   const [bulkLine, setBulkLine] = useState<string>("");
-  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = useState<string>("");
-  const [showRawDescId, setShowRawDescId] = useState<string | null>(null);
   const [confirmDeleteStmtId, setConfirmDeleteStmtId] = useState<string | null>(null);
+  const [activeTxId, setActiveTxId] = useState<string | null>(null);
+  const [detailNoteDraft, setDetailNoteDraft] = useState<string>("");
+  const [detailMerchantDraft, setDetailMerchantDraft] = useState<string>("");
+
+  // Check Amount Rule form state
+  const [ruleEditingId, setRuleEditingId] = useState<string | null>(null);
+  const [ruleAmountInput, setRuleAmountInput] = useState<string>("");
+  const [ruleLabelInput, setRuleLabelInput] = useState<string>("");
+  const [ruleCategoryInput, setRuleCategoryInput] = useState<ReceiptCategory>("Office & Utilities");
+  const [ruleLineInput, setRuleLineInput] = useState<number>(21);
+  const [ruleMatchType, setRuleMatchType] = useState<"check_only" | "any_debit">("check_only");
+  const [ruleIncluded, setRuleIncluded] = useState<boolean>(true);
+  const [ruleFormMsg, setRuleFormMsg] = useState<string | null>(null);
+
+  // 1099 Contractor form state
+  const defaultYearStr = String(new Date().getFullYear());
+  const [cEditingId, setCEditingId] = useState<string | null>(null);
+  const [cYear, setCYear] = useState<string>(defaultYearStr);
+  const [cName, setCName] = useState<string>("");
+  const [cRole, setCRole] = useState<string>("");
+  const [cTinLast4, setCTinLast4] = useState<string>("");
+  const [cAmount, setCAmount] = useState<string>("");
+  const [cLine, setCLine] = useState<number>(10);
+  const [cIncluded, setCIncluded] = useState<boolean>(true);
+  const [cVerified, setCVerified] = useState<boolean>(true);
+  const [cNotes, setCNotes] = useState<string>("");
+  const [cFormMsg, setCFormMsg] = useState<string | null>(null);
 
   const availableYears = useMemo(() => {
     const yrs = new Set<string>();
@@ -115,8 +183,11 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     for (const t of transactions) {
       if (t.year && t.year !== "Unknown") yrs.add(t.year);
     }
+    for (const c of contractor1099Expenses) {
+      if (c.year && /^\d{4}$/.test(c.year)) yrs.add(c.year);
+    }
     return Array.from(yrs).sort((a, b) => b.localeCompare(a));
-  }, [statements, transactions]);
+  }, [statements, transactions, contractor1099Expenses]);
 
   const effectiveYear =
     selectedYear !== "all" && availableYears.includes(selectedYear)
@@ -135,9 +206,25 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     );
   }, [statements, effectiveYear]);
 
+  const yearContractors = useMemo(() => {
+    return contractor1099Expenses
+      .filter((c) => (effectiveYear === "all" ? true : c.year === effectiveYear))
+      .sort((a, b) => b.year.localeCompare(a.year) || a.contractorName.localeCompare(b.contractorName));
+  }, [contractor1099Expenses, effectiveYear]);
+
   const summary = useMemo(
-    () => computeBankSummary(yearTransactions, effectiveYear === "all" ? "All Years" : effectiveYear),
-    [yearTransactions, effectiveYear]
+    () =>
+      computeBankSummary(
+        yearTransactions,
+        effectiveYear === "all" ? "All Years" : effectiveYear,
+        yearContractors
+      ),
+    [yearTransactions, effectiveYear, yearContractors]
+  );
+
+  const recurringChecks = useMemo(
+    () => getRecurringCheckAmounts(transactions, checkAmountRules),
+    [transactions, checkAmountRules]
   );
 
   const reconciledCount = useMemo(
@@ -149,6 +236,38 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     return new Map(receiptRows.map((r) => [r.id, r]));
   }, [receiptRows]);
 
+  const activeTx = useMemo(
+    () => (activeTxId ? transactions.find((t) => t.id === activeTxId) || null : null),
+    [activeTxId, transactions]
+  );
+
+  const openDetailForTx = (tx: BankTransaction) => {
+    setActiveTxId(tx.id);
+    setDetailMerchantDraft(tx.merchant);
+    setDetailNoteDraft(tx.note || "");
+  };
+
+  const prefillCheckRuleFromTx = (tx: BankTransaction) => {
+    const cents = toAmountCents(tx.amount);
+    const existing = checkAmountRules.find((r) => r.amountCents === cents);
+    setRuleEditingId(existing?.id || null);
+    setRuleAmountInput((cents / 100).toFixed(2));
+    setRuleLabelInput(
+      existing?.label ||
+        (tx.merchant && !/^Check\s+#/i.test(tx.merchant) && !/^Check Cleared/i.test(tx.merchant)
+          ? tx.merchant
+          : "Office Rent")
+    );
+    setRuleCategoryInput(existing?.category || (tx.category !== "Other" ? tx.category : "Office & Utilities"));
+    setRuleLineInput(existing?.scheduleCLine || (tx.scheduleCLine !== 24 ? tx.scheduleCLine : 21));
+    setRuleMatchType(
+      existing?.matchType || (tx.kind === "check" || tx.checkNumber ? "check_only" : "any_debit")
+    );
+    setRuleIncluded(existing?.includedInScheduleC ?? true);
+    setRuleFormMsg(null);
+    setViewMode("check_rules");
+  };
+
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return yearTransactions
@@ -159,7 +278,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           case "needs_review":
             return tx.needsReview && !tx.verified;
           case "checks":
-            return tx.kind === "check";
+            return tx.kind === "check" || Boolean(tx.checkNumber);
           case "deposits":
             return tx.kind === "deposit";
           case "refunds":
@@ -213,10 +332,10 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
   const filterCounts = useMemo(() => {
     return {
-      all: yearTransactions.length,
       deductions: yearTransactions.filter((t) => t.includedInScheduleC && t.direction === "debit").length,
+      all: yearTransactions.length,
       needs_review: yearTransactions.filter((t) => t.needsReview && !t.verified).length,
-      checks: yearTransactions.filter((t) => t.kind === "check").length,
+      checks: yearTransactions.filter((t) => t.kind === "check" || Boolean(t.checkNumber)).length,
       deposits: yearTransactions.filter((t) => t.kind === "deposit").length,
       refunds: yearTransactions.filter((t) => t.kind === "refund").length,
       excluded: yearTransactions.filter((t) => !t.includedInScheduleC || t.kind === "transfer" || t.kind === "personal").length,
@@ -266,6 +385,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     const csv = buildBankAuditCsv({
       transactions: rows,
       statements: yearStatements.length > 0 ? yearStatements : statements,
+      contractor1099Expenses: monthKeyOverride ? [] : yearContractors,
       yearLabel: label,
     });
     triggerCsvDownload(csv, `snaptax-audit-log-${label}.csv`);
@@ -283,11 +403,75 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     }
   };
 
+  const handleSaveCheckRule = (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedAmt = Number.parseFloat(ruleAmountInput.replace(/[$,\s]/g, ""));
+    if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
+      setRuleFormMsg("Enter a valid USD amount greater than $0.00.");
+      return;
+    }
+    const label = ruleLabelInput.trim();
+    if (!label) {
+      setRuleFormMsg("Enter a payee or label (e.g. Office Rent).");
+      return;
+    }
+    const amountCents = Math.round(parsedAmt * 100);
+    onUpsertCheckAmountRule?.({
+      id: ruleEditingId || undefined,
+      amountCents,
+      label,
+      category: ruleCategoryInput,
+      scheduleCLine: ruleLineInput,
+      includedInScheduleC: ruleIncluded,
+      matchType: ruleMatchType,
+    });
+    setRuleFormMsg(`Saved rule: $${(amountCents / 100).toFixed(2)} → ${label} (Line ${ruleLineInput}). Applied across statements.`);
+    setRuleEditingId(null);
+    setRuleAmountInput("");
+    setRuleLabelInput("");
+  };
+
+  const handleSaveContractor = (e: React.FormEvent) => {
+    e.preventDefault();
+    const yr = /^\d{4}$/.test(cYear.trim()) ? cYear.trim() : defaultYearStr;
+    const name = cName.trim();
+    if (!name) {
+      setCFormMsg("Enter the contractor or employee name.");
+      return;
+    }
+    const amt = Number.parseFloat(cAmount.replace(/[$,\s]/g, ""));
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setCFormMsg("Enter a valid annual payment amount greater than $0.00.");
+      return;
+    }
+    onUpsertContractor1099?.({
+      id: cEditingId || undefined,
+      year: yr,
+      contractorName: name,
+      roleOrService: cRole.trim(),
+      tinLast4: cTinLast4.replace(/\D/g, "").slice(-4),
+      amount: Math.round(amt * 100) / 100,
+      scheduleCLine: cLine,
+      includedInScheduleC: cIncluded,
+      verified: cVerified,
+      notes: cNotes.trim(),
+    });
+    setCFormMsg(
+      `Saved ${name} (${formatUsd(amt)}) for ${yr} under Schedule C Line ${cLine}.`
+    );
+    setCEditingId(null);
+    setCName("");
+    setCRole("");
+    setCTinLast4("");
+    setCAmount("");
+    setCNotes("");
+  };
+
   const renderTransactionRows = (items: BankTransaction[]) => {
     if (items.length === 0) {
       return (
         <tr>
-          <td colSpan={9} className="px-4 py-10 text-center text-[13.5px] text-slate-500">
+          <td colSpan={8} className="px-4 py-10 text-center text-[13.5px] text-slate-500">
             No bank transactions match the current filter.
           </td>
         </tr>
@@ -296,20 +480,31 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
     return items.map((tx) => {
       const isSelected = selectedIds.has(tx.id);
+      const isActive = activeTxId === tx.id;
+      const misread = isLikelyMisreadDebit(tx);
       const matchedReceipt = tx.matchedReceiptRowId
         ? receiptById.get(tx.matchedReceiptRowId)
         : undefined;
-      const showRaw = showRawDescId === tx.id;
-      const isEditingNote = editingNoteId === tx.id;
+      const isCheck = tx.kind === "check" || Boolean(tx.checkNumber);
 
       return (
         <tr
           key={tx.id}
-          className={`border-b border-slate-100 hover:bg-[#F2F7FF]/60 transition text-[12.5px] ${
-            !tx.includedInScheduleC ? "bg-slate-50/70 text-slate-500" : "bg-white text-slate-800"
+          onClick={() => openDetailForTx(tx)}
+          className={`border-b border-slate-100 cursor-pointer transition text-[12.5px] ${
+            isActive
+              ? "bg-[#E5F0FF] ring-1 ring-inset ring-[#006EFF]/35 text-slate-900"
+              : misread
+                ? "bg-amber-50/70 hover:bg-amber-50 text-slate-900"
+                : !tx.includedInScheduleC
+                  ? "bg-slate-50/70 hover:bg-[#F2F7FF]/60 text-slate-500"
+                  : "bg-white hover:bg-[#F2F7FF]/60 text-slate-800"
           }`}
         >
-          <td className="px-3 py-2.5 align-top w-9">
+          <td
+            className="px-3 py-2.5 align-top w-9"
+            onClick={(e) => e.stopPropagation()}
+          >
             <input
               type="checkbox"
               checked={isSelected}
@@ -326,31 +521,26 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             )}
           </td>
 
-          <td className="px-2.5 py-2.5 align-top min-w-[240px] max-w-[340px]">
+          <td className="px-2.5 py-2.5 align-top min-w-[210px] max-w-[300px]">
             <div className="flex items-start justify-between gap-2">
-              <div className="font-medium text-slate-900 leading-snug">
+              <div className="font-medium text-slate-900 leading-snug truncate">
                 {tx.merchant}
               </div>
-              <span className="text-[11px] text-slate-400 shrink-0 whitespace-nowrap">
-                {kindDisplayLabel(tx.kind)}
+              <span
+                className={`text-[10.5px] shrink-0 whitespace-nowrap ${
+                  misread ? "text-amber-700 font-semibold" : "text-slate-400"
+                }`}
+              >
+                {misread ? "Fix sign?" : kindDisplayLabel(tx.kind)}
               </span>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowRawDescId(showRaw ? null : tx.id)}
-              className="text-left text-[11px] text-slate-500 hover:text-[#006EFF] mt-0.5 block w-full cursor-pointer"
-              title="Toggle full raw bank description for audit reference"
-            >
-              {showRaw
-                ? tx.rawDescription
-                : tx.rawDescription.length > 68
-                  ? `${tx.rawDescription.slice(0, 68)}…`
-                  : tx.rawDescription}
-            </button>
+            <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+              {tx.rawDescription}
+            </div>
 
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400">
-              <span className="truncate max-w-[180px]" title={tx.statementFileName}>
+              <span className="truncate max-w-[160px]" title={tx.statementFileName}>
                 {tx.statementFileName} · p.{tx.pageNumber}
               </span>
               {matchedReceipt && (
@@ -358,67 +548,32 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   · Receipt #{matchedReceipt.row}
                 </span>
               )}
-              {tx.needsReview && !tx.verified && tx.reviewReason && (
-                <span className="text-amber-700">· {tx.reviewReason}</span>
+              {tx.note && (
+                <span className="text-[#006EFF] font-medium truncate max-w-[160px]">
+                  · {tx.note}
+                </span>
+              )}
+              {isCheck && onUpsertCheckAmountRule && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    prefillCheckRuleFromTx(tx);
+                  }}
+                  className="text-[#006EFF] hover:underline font-medium cursor-pointer"
+                >
+                  · Match all {formatUsd(tx.amount)}
+                </button>
               )}
             </div>
-
-            {/* Inline audit note / checkbook memo */}
-            {isEditingNote ? (
-              <div className="mt-1.5 flex items-center gap-1.5">
-                <input
-                  type="text"
-                  value={noteDraft}
-                  onChange={(e) => setNoteDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      onUpdateTransaction(tx.id, { note: noteDraft.trim() });
-                      setEditingNoteId(null);
-                    } else if (e.key === "Escape") {
-                      setEditingNoteId(null);
-                    }
-                  }}
-                  placeholder="Check payee / audit memo..."
-                  autoFocus
-                  className="flex-1 bg-white border border-[#006EFF]/40 rounded px-2 py-0.5 text-[11.5px] text-slate-800 outline-none"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateTransaction(tx.id, { note: noteDraft.trim() });
-                    setEditingNoteId(null);
-                  }}
-                  className="text-[11px] font-medium text-[#006EFF] cursor-pointer px-1"
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setEditingNoteId(null)}
-                  className="text-[11px] text-slate-400 cursor-pointer"
-                >
-                  Cancel
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setNoteDraft(tx.note || "");
-                  setEditingNoteId(tx.id);
-                }}
-                className={`mt-1 text-[11px] cursor-pointer block ${
-                  tx.note ? "text-[#006EFF] font-medium" : "text-slate-400 hover:text-[#006EFF]"
-                }`}
-              >
-                {tx.note ? `Memo: ${tx.note}` : "+ Add audit note / check payee"}
-              </button>
-            )}
           </td>
 
-          <td className="px-2 py-2.5 align-top">
+          <td
+            className="px-2 py-2.5 align-top"
+            onClick={(e) => e.stopPropagation()}
+          >
             {tx.kind === "deposit" || tx.kind === "refund" ? (
-              <span className="text-[12px] text-slate-500">
+              <span className="text-[12px] text-slate-500 whitespace-nowrap">
                 {tx.kind === "deposit" ? "Part I · Income" : "Part I · Returns"}
               </span>
             ) : (
@@ -431,7 +586,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     { learnVendorRule: tx.kind === "expense" }
                   )
                 }
-                className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-700 outline-none focus:border-[#006EFF] w-[124px]"
+                className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-700 outline-none focus:border-[#006EFF] w-[122px]"
               >
                 {ALL_RECEIPT_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
@@ -442,7 +597,10 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             )}
           </td>
 
-          <td className="px-2 py-2.5 align-top">
+          <td
+            className="px-2 py-2.5 align-top"
+            onClick={(e) => e.stopPropagation()}
+          >
             {tx.kind === "deposit" ? (
               <span className="text-[12px] font-medium text-emerald-700 whitespace-nowrap">
                 Line 1 · Gross Receipts
@@ -466,7 +624,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     { learnVendorRule: tx.kind === "expense" }
                   );
                 }}
-                className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-700 outline-none focus:border-[#006EFF] max-w-[180px]"
+                className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-700 outline-none focus:border-[#006EFF] max-w-[168px]"
               >
                 {SCHEDULE_C_SECTIONS.map((sec) => (
                   <option key={sec.line} value={sec.line}>
@@ -480,7 +638,9 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           <td
             className={`px-2.5 py-2.5 align-top text-right whitespace-nowrap font-mono tabular-nums font-medium ${
               tx.direction === "credit"
-                ? "text-emerald-700"
+                ? misread
+                  ? "text-amber-700"
+                  : "text-emerald-700"
                 : !tx.includedInScheduleC
                   ? "line-through text-slate-400"
                   : "text-slate-900"
@@ -490,7 +650,10 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             {formatUsd(tx.amount)}
           </td>
 
-          <td className="px-2 py-2.5 align-top text-center whitespace-nowrap">
+          <td
+            className="px-2 py-2.5 align-top text-center whitespace-nowrap"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               onClick={() =>
@@ -498,22 +661,20 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   includedInScheduleC: !tx.includedInScheduleC,
                 })
               }
-              className={`text-[11.5px] font-medium px-2 py-0.5 rounded border cursor-pointer transition ${
+              className={`text-[11px] font-medium px-2 py-0.5 rounded border cursor-pointer transition ${
                 tx.includedInScheduleC
                   ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                   : "border-slate-200 bg-white text-slate-500 hover:border-slate-300"
               }`}
-              title={
-                tx.includedInScheduleC
-                  ? "Included in Schedule C totals — click to exclude"
-                  : "Excluded from Schedule C totals — click to include"
-              }
             >
               {tx.includedInScheduleC ? "Included" : "Excluded"}
             </button>
           </td>
 
-          <td className="px-2 py-2.5 align-top text-center whitespace-nowrap">
+          <td
+            className="px-2 py-2.5 align-top text-center whitespace-nowrap"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               onClick={() =>
@@ -522,7 +683,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   needsReview: !tx.verified ? false : tx.needsReview,
                 })
               }
-              className={`text-[11.5px] font-medium px-2 py-0.5 rounded border cursor-pointer transition ${
+              className={`text-[11px] font-medium px-2 py-0.5 rounded border cursor-pointer transition ${
                 tx.verified
                   ? "border-[#006EFF]/30 bg-[#E5F0FF] text-[#006EFF]"
                   : "border-slate-200 bg-white text-slate-600 hover:border-[#006EFF]/40 hover:text-[#006EFF]"
@@ -531,13 +692,328 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
               {tx.verified ? "Verified" : "Verify"}
             </button>
           </td>
-
-          <td className="px-2.5 py-2.5 align-top text-right whitespace-nowrap font-mono tabular-nums text-[11.5px] text-slate-400">
-            {tx.runningBalance !== null ? formatUsd(tx.runningBalance) : "—"}
-          </td>
         </tr>
       );
     });
+  };
+
+  const renderDetailPanel = () => {
+    if (!activeTx) return null;
+    const isCheck = activeTx.kind === "check" || Boolean(activeTx.checkNumber);
+    const misread = isLikelyMisreadDebit(activeTx);
+    const matchedReceipt = activeTx.matchedReceiptRowId
+      ? receiptById.get(activeTx.matchedReceiptRowId)
+      : undefined;
+    const stmt = statements.find((s) => s.id === activeTx.statementId);
+    const amountCents = toAmountCents(activeTx.amount);
+    const matchingRule = checkAmountRules.find((r) => r.amountCents === amountCents);
+    const sameAmountCount = transactions.filter(
+      (t) =>
+        t.direction === "debit" &&
+        toAmountCents(t.amount) === amountCents &&
+        (isCheck ? t.kind === "check" || Boolean(t.checkNumber) : true)
+    ).length;
+
+    return (
+      <aside className="w-full xl:w-[360px] shrink-0 border-t xl:border-t-0 xl:border-l border-slate-200 bg-[#F8FBFF] p-4 flex flex-col gap-4">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="text-[11px] font-mono uppercase tracking-wider text-[#006EFF]">
+              Line Item Inspector
+              {activeTx.checkNumber ? ` · Check #${activeTx.checkNumber}` : ""}
+            </div>
+            <h3 className="text-[16px] font-semibold text-slate-900 m-0 mt-0.5 leading-snug break-words">
+              {activeTx.merchant}
+            </h3>
+            <div className="text-[12px] text-slate-500 mt-0.5 tabular-nums">
+              {activeTx.date || "No date"} · {activeTx.statementFileName} (p.{activeTx.pageNumber})
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTxId(null)}
+            className="text-slate-400 hover:text-slate-700 text-[20px] leading-none px-1 cursor-pointer"
+            aria-label="Close detail panel"
+          >
+            ×
+          </button>
+        </div>
+
+        {/* Amount & Direction Override */}
+        <div className="bg-white border border-slate-200 rounded-[10px] p-3 space-y-2.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="text-[11.5px] font-medium text-slate-500">Amount</span>
+            <span
+              className={`text-[22px] font-semibold font-mono tabular-nums ${
+                activeTx.direction === "credit" ? "text-emerald-700" : "text-slate-900"
+              }`}
+            >
+              {activeTx.direction === "credit" ? "+" : "-"}
+              {formatUsd(activeTx.amount)}
+            </span>
+          </div>
+          {misread && (
+            <div className="text-[11.5px] bg-amber-50 border border-amber-200 text-amber-900 rounded px-2.5 py-1.5">
+              This description looks like a debit/purchase, not a deposit. Switch direction to Deduction below.
+            </div>
+          )}
+          <div className="grid grid-cols-2 gap-1.5 text-[12px]">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTransaction(activeTx.id, {
+                  direction: "debit",
+                  kind:
+                    activeTx.kind === "deposit" || activeTx.kind === "refund"
+                      ? activeTx.checkNumber
+                        ? "check"
+                        : "expense"
+                      : activeTx.kind,
+                  includedInScheduleC: true,
+                  needsReview: false,
+                  reviewReason: null,
+                })
+              }
+              className={`py-1.5 px-2 rounded border font-medium cursor-pointer transition ${
+                activeTx.direction === "debit"
+                  ? "bg-[#006EFF] border-[#006EFF] text-white"
+                  : "bg-white border-slate-200 text-slate-600 hover:border-[#006EFF]/50"
+              }`}
+            >
+              Deduction / Debit (-)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTransaction(activeTx.id, {
+                  direction: "credit",
+                  kind: "deposit",
+                  needsReview: false,
+                  reviewReason: null,
+                })
+              }
+              className={`py-1.5 px-2 rounded border font-medium cursor-pointer transition ${
+                activeTx.direction === "credit"
+                  ? "bg-emerald-600 border-emerald-600 text-white"
+                  : "bg-white border-slate-200 text-slate-600 hover:border-emerald-400"
+              }`}
+            >
+              Deposit / Credit (+)
+            </button>
+          </div>
+        </div>
+
+        {/* Raw Bank Statement Audit Source */}
+        <div className="bg-white border border-slate-200 rounded-[10px] p-3 space-y-1.5 text-[12px]">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Raw Bank Statement Text
+          </div>
+          <div className="font-mono text-[11.5px] text-slate-800 break-words leading-relaxed bg-slate-50 rounded p-2 border border-slate-100">
+            {activeTx.rawDescription}
+          </div>
+          <div className="flex flex-wrap justify-between gap-2 pt-1 text-[11px] text-slate-500">
+            <span>{stmt ? `${stmt.bankName} (••${stmt.accountNumberLast4 || "—"})` : activeTx.statementFileName}</span>
+            <span>
+              Balance:{" "}
+              {activeTx.runningBalance !== null ? formatUsd(activeTx.runningBalance) : "—"}
+            </span>
+          </div>
+          {matchedReceipt && (
+            <div className="text-[11.5px] text-emerald-700 font-medium pt-1">
+              Matched to Receipt #{matchedReceipt.row} ({matchedReceipt.merchant || "Unnamed"})
+            </div>
+          )}
+        </div>
+
+        {/* Editable Classification Fields */}
+        <div className="bg-white border border-slate-200 rounded-[10px] p-3 space-y-3 text-[12.5px]">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+              Payee / Merchant Name
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={detailMerchantDraft}
+                onChange={(e) => setDetailMerchantDraft(e.target.value)}
+                className="flex-1 bg-white border border-slate-200 rounded px-2 py-1 text-[12.5px] text-slate-900 outline-none focus:border-[#006EFF]"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  const trimmed = detailMerchantDraft.trim();
+                  if (trimmed) onUpdateTransaction(activeTx.id, { merchant: trimmed });
+                }}
+                className="px-2.5 py-1 bg-[#F2F7FF] text-[#006EFF] border border-[#006EFF]/25 rounded font-medium cursor-pointer"
+              >
+                Save
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                Entry Type
+              </label>
+              <select
+                value={activeTx.kind}
+                onChange={(e) => {
+                  const nextKind = e.target.value as BankTransaction["kind"];
+                  onUpdateTransaction(activeTx.id, {
+                    kind: nextKind,
+                    direction:
+                      nextKind === "deposit" || nextKind === "refund" ? "credit" : "debit",
+                    includedInScheduleC:
+                      nextKind === "transfer" || nextKind === "personal"
+                        ? false
+                        : activeTx.includedInScheduleC,
+                  });
+                }}
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+              >
+                <option value="expense">Expense</option>
+                <option value="check">Check</option>
+                <option value="fee">Bank Fee</option>
+                <option value="transfer">Transfer (Exclude)</option>
+                <option value="personal">Personal (Exclude)</option>
+                <option value="deposit">Deposit (Income)</option>
+                <option value="refund">Refund (Line 2)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                Category
+              </label>
+              <select
+                value={activeTx.category}
+                onChange={(e) =>
+                  onUpdateTransaction(
+                    activeTx.id,
+                    { category: e.target.value as ReceiptCategory },
+                    { learnVendorRule: activeTx.kind === "expense" }
+                  )
+                }
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+              >
+                {ALL_RECEIPT_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+              IRS Schedule C Line
+            </label>
+            <select
+              value={activeTx.scheduleCLine}
+              onChange={(e) => {
+                const newLine = Number(e.target.value);
+                const sec = getScheduleCSectionInfo(newLine);
+                onUpdateTransaction(
+                  activeTx.id,
+                  { scheduleCLine: newLine, category: sec.defaultCategory },
+                  { learnVendorRule: activeTx.kind === "expense" }
+                );
+              }}
+              className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+            >
+              {SCHEDULE_C_SECTIONS.map((sec) => (
+                <option key={sec.line} value={sec.line}>
+                  {sec.line}. {sec.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-medium text-slate-500 mb-1">
+              Audit Note / Checkbook Memo
+            </label>
+            <textarea
+              rows={2}
+              value={detailNoteDraft}
+              onChange={(e) => setDetailNoteDraft(e.target.value)}
+              placeholder="e.g. Monthly office rent paid to landlord"
+              className="w-full bg-white border border-slate-200 rounded px-2 py-1.5 text-[12px] text-slate-800 outline-none focus:border-[#006EFF] resize-none"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTransaction(activeTx.id, { note: detailNoteDraft.trim() })
+              }
+              className="mt-1.5 w-full py-1.5 bg-[#006EFF] hover:bg-[#0057CC] text-white rounded text-[12px] font-medium cursor-pointer"
+            >
+              Save Audit Note
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTransaction(activeTx.id, {
+                  includedInScheduleC: !activeTx.includedInScheduleC,
+                })
+              }
+              className={`py-1.5 rounded border text-[12px] font-medium cursor-pointer ${
+                activeTx.includedInScheduleC
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-slate-200 bg-white text-slate-600"
+              }`}
+            >
+              {activeTx.includedInScheduleC ? "Included" : "Excluded"}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                onUpdateTransaction(activeTx.id, {
+                  verified: !activeTx.verified,
+                  needsReview: !activeTx.verified ? false : activeTx.needsReview,
+                })
+              }
+              className={`py-1.5 rounded border text-[12px] font-medium cursor-pointer ${
+                activeTx.verified
+                  ? "border-[#006EFF]/30 bg-[#E5F0FF] text-[#006EFF]"
+                  : "border-slate-200 bg-white text-slate-700"
+              }`}
+            >
+              {activeTx.verified ? "Verified ✓" : "Mark Verified"}
+            </button>
+          </div>
+        </div>
+
+        {/* Shortcut to auto-identify recurring exact check/debit amount */}
+        {activeTx.direction === "debit" && onUpsertCheckAmountRule && (
+          <div className="bg-[#E5F0FF]/60 border border-[#006EFF]/20 rounded-[10px] p-3 space-y-2 text-[12px]">
+            <div className="font-semibold text-[#006EFF]">
+              {matchingRule
+                ? `Active Rule: ${matchingRule.label} (Line ${matchingRule.scheduleCLine})`
+                : `Recurring Amount Rule (${formatUsd(activeTx.amount)})`}
+            </div>
+            <div className="text-slate-600 text-[11.5px]">
+              {sameAmountCount > 1
+                ? `${sameAmountCount} ${isCheck ? "checks" : "debits"} match this exact dollar amount across your statements.`
+                : `Auto-identify future ${isCheck ? "checks" : "debits"} for exactly ${formatUsd(activeTx.amount)}.`}
+            </div>
+            <button
+              type="button"
+              onClick={() => prefillCheckRuleFromTx(activeTx)}
+              className="w-full py-1.5 bg-white hover:bg-[#F2F7FF] border border-[#006EFF]/35 text-[#006EFF] rounded font-medium cursor-pointer"
+            >
+              {matchingRule
+                ? `Edit ${formatUsd(activeTx.amount)} Rule`
+                : `Auto-identify all ${formatUsd(activeTx.amount)} ${isCheck ? "checks" : "debits"} →`}
+            </button>
+          </div>
+        )}
+      </aside>
+    );
   };
 
   return (
@@ -570,14 +1046,14 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
       />
 
       {/* Header bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div>
           <h2 className="text-[22px] font-semibold tracking-tight text-slate-900 m-0">
             Bank Statements &amp; Audit Log
           </h2>
           <p className="text-[13.5px] text-slate-500 m-0 mt-0.5">
             {primaryBusinessName ? `${primaryBusinessName} · ` : ""}
-            Upload business bank statement PDFs to extract every line item, sort deductions into Schedule C, and maintain a year-by-year audit log.
+            Deductions-first audit log with recurring check amount rules, 1099 contractors, Schedule C rollup, and database sync.
           </p>
         </div>
 
@@ -597,7 +1073,38 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             </select>
           )}
 
-          {yearTransactions.length > 0 && (
+          {/* Compact Firestore Database Sync Control */}
+          {dbSync && (
+            dbSync.userEmail ? (
+              <button
+                type="button"
+                onClick={() => void onManualDbSync?.()}
+                disabled={dbSync.status === "syncing"}
+                className={`whitespace-nowrap shrink-0 border rounded-[8px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer transition ${
+                  dbSync.status === "error"
+                    ? "bg-red-50 border-red-200 text-red-700"
+                    : "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                }`}
+                title={dbSync.message || `Synced as ${dbSync.userEmail}`}
+              >
+                {dbSync.status === "syncing"
+                  ? "Syncing DB…"
+                  : dbSync.status === "error"
+                    ? "DB Sync Error (Retry)"
+                    : `DB Synced · ${dbSync.userEmail.split("@")[0]}`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void onSignInDbSync?.()}
+                className="whitespace-nowrap shrink-0 bg-white border border-slate-200 hover:border-[#006EFF]/40 text-slate-700 hover:text-[#006EFF] rounded-[8px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer transition"
+              >
+                Sign in to Sync DB
+              </button>
+            )
+          )}
+
+          {(yearTransactions.length > 0 || yearContractors.length > 0) && (
             <button
               type="button"
               onClick={() => handleExportAuditCsv()}
@@ -625,6 +1132,22 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Auto-fix banner for misread debit/POS rows shown as +$ deposits */}
+      {summary.misreadDebitsCount > 0 && onRepairMisreadDebits && (
+        <div className="rounded-[10px] border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[13px] text-amber-950">
+          <div>
+            <strong>{summary.misreadDebitsCount} debit/withdrawal row(s)</strong> appear misread as deposits (+$). Click to convert them back to deductions automatically.
+          </div>
+          <button
+            type="button"
+            onClick={onRepairMisreadDebits}
+            className="bg-amber-600 hover:bg-amber-700 text-white rounded-[7px] px-3.5 py-1.5 text-[12.5px] font-medium cursor-pointer shrink-0"
+          >
+            Fix {summary.misreadDebitsCount} Misread Debits →
+          </button>
+        </div>
+      )}
 
       {/* Notices / errors */}
       {(parseStatusText || parseError || parseWarnings.length > 0) && (
@@ -659,7 +1182,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
       )}
 
       {/* Empty state / Dropzone */}
-      {statements.length === 0 ? (
+      {statements.length === 0 && contractor1099Expenses.length === 0 ? (
         <div
           className={`rounded-[14px] border-2 border-dashed p-10 text-center transition ${
             isDragging
@@ -671,7 +1194,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             Drop business bank statement PDFs here
           </h3>
           <p className="text-[13.5px] text-slate-500 max-w-xl mx-auto mt-2 mb-5">
-            Upload monthly checking or credit card statements (digital PDFs parse locally with exact balance reconciliation; scanned PDFs fall back to AI reading). Every line item is sorted by tax year, month, and Schedule C deduction line — even without receipts.
+            Upload monthly checking or credit card statements (digital PDFs parse locally with exact balance reconciliation; scanned PDFs fall back to AI reading). You can also enter 1099 contractor deductions or check amount rules anytime.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3">
             <button
@@ -691,11 +1214,17 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             >
               Load Jan 2021 BBVA Statement
             </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("contractors")}
+              className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-[8px] px-4 py-2.5 text-[13.5px] font-medium cursor-pointer transition"
+            >
+              Add 1099 Contractors
+            </button>
           </div>
         </div>
       ) : (
         <>
-          {/* Compact drag strip */}
           {isDragging && (
             <div className="rounded-[10px] border-2 border-dashed border-[#006EFF] bg-[#E5F0FF]/60 py-4 text-center text-[13.5px] font-medium text-[#006EFF]">
               Release PDF files to import into Bank Statements
@@ -706,6 +1235,30 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
             <div className="bg-white border border-slate-200 rounded-[10px] p-3.5">
               <div className="text-[11.5px] text-slate-500 font-medium">
+                Total Deductions
+              </div>
+              <div className="text-[18px] font-semibold tabular-nums text-slate-900 mt-1">
+                {formatUsd(summary.totalDeductionsWith1099)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                {summary.deductibleExpensesCount} bank + {summary.contractor1099Count} 1099
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-[10px] p-3.5">
+              <div className="text-[11.5px] text-slate-500 font-medium">
+                1099 Contractors
+              </div>
+              <div className="text-[18px] font-semibold tabular-nums text-[#006EFF] mt-1">
+                {formatUsd(summary.contractor1099Total)}
+              </div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                {summary.contractor1099Count} {summary.contractor1099Count === 1 ? "entry" : "entries"} (Line 10/29)
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-[10px] p-3.5">
+              <div className="text-[11.5px] text-slate-500 font-medium">
                 Deposits (Line 1)
               </div>
               <div className="text-[18px] font-semibold tabular-nums text-emerald-700 mt-1">
@@ -713,30 +1266,6 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
                 {summary.depositsCount} {summary.depositsCount === 1 ? "credit" : "credits"}
-              </div>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-[10px] p-3.5">
-              <div className="text-[11.5px] text-slate-500 font-medium">
-                Refunds (Line 2)
-              </div>
-              <div className="text-[18px] font-semibold tabular-nums text-sky-700 mt-1">
-                {formatUsd(summary.refundsTotal)}
-              </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                {summary.refundsCount} {summary.refundsCount === 1 ? "refund" : "refunds"}
-              </div>
-            </div>
-
-            <div className="bg-white border border-slate-200 rounded-[10px] p-3.5">
-              <div className="text-[11.5px] text-slate-500 font-medium">
-                Deductible Expenses
-              </div>
-              <div className="text-[18px] font-semibold tabular-nums text-slate-900 mt-1">
-                {formatUsd(summary.deductibleExpensesTotal)}
-              </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                {summary.deductibleExpensesCount} included items
               </div>
             </div>
 
@@ -764,7 +1293,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 {summary.needsReviewCount}
               </div>
               <div className="text-[11px] text-slate-400 mt-0.5">
-                {summary.checksCount} checks · {summary.excludedCount} excluded
+                {summary.checksCount} checks · {checkAmountRules.length} rules
               </div>
             </div>
 
@@ -790,6 +1319,8 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     { id: "master", label: "Master Year Log" },
                     { id: "monthly", label: "Monthly Log" },
                     { id: "categories", label: "By Deduction Category" },
+                    { id: "check_rules", label: `Check Rules (${checkAmountRules.length})` },
+                    { id: "contractors", label: `1099 Contractors (${yearContractors.length})` },
                     { id: "statements", label: `Statements (${yearStatements.length})` },
                   ] as Array<{ id: BankViewMode; label: string }>
                 ).map((tab) => (
@@ -808,13 +1339,13 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 ))}
               </div>
 
-              {viewMode !== "statements" && (
+              {(viewMode === "master" || viewMode === "monthly" || viewMode === "categories") && (
                 <input
                   type="search"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search merchant, check #, raw text, memo…"
-                  className="bg-slate-50 border border-slate-200 rounded-[8px] px-3 py-1.5 text-[13px] text-slate-800 outline-none focus:bg-white focus:border-[#006EFF] w-full xl:w-72"
+                  className="bg-slate-50 border border-slate-200 rounded-[8px] px-3 py-1.5 text-[13px] text-slate-800 outline-none focus:bg-white focus:border-[#006EFF] w-full xl:w-64"
                 />
               )}
             </div>
@@ -825,14 +1356,14 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
                     [
-                      { id: "all", label: `All (${filterCounts.all})` },
-                      { id: "deductions", label: `Deductions (${filterCounts.deductions})` },
-                      { id: "needs_review", label: `Needs Review (${filterCounts.needs_review})` },
+                      { id: "deductions", label: `Deductions Only (${filterCounts.deductions})` },
                       { id: "checks", label: `Checks (${filterCounts.checks})` },
+                      { id: "needs_review", label: `Needs Review (${filterCounts.needs_review})` },
                       { id: "deposits", label: `Deposits (${filterCounts.deposits})` },
                       { id: "refunds", label: `Refunds (${filterCounts.refunds})` },
                       { id: "excluded", label: `Transfers / Personal (${filterCounts.excluded})` },
                       { id: "matched", label: `Matched Receipt (${filterCounts.matched})` },
+                      { id: "all", label: `All (${filterCounts.all})` },
                     ] as Array<{ id: BankFilterMode; label: string }>
                   ).map((f) => (
                     <button
@@ -849,6 +1380,9 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     </button>
                   ))}
                 </div>
+                <span className="text-[11.5px] text-slate-400">
+                  Click any row to inspect &amp; edit details
+                </span>
               </div>
             )}
 
@@ -875,13 +1409,29 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   type="button"
                   onClick={() => {
                     onBulkUpdateTransactions(Array.from(selectedIds), {
+                      direction: "debit",
+                      kind: "expense",
+                      includedInScheduleC: true,
+                      needsReview: false,
+                      reviewReason: null,
+                    });
+                    setSelectedIds(new Set());
+                  }}
+                  className="bg-white border border-amber-300 text-amber-800 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-amber-50"
+                >
+                  Mark as Deduction (-)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBulkUpdateTransactions(Array.from(selectedIds), {
                       includedInScheduleC: true,
                     });
                     setSelectedIds(new Set());
                   }}
                   className="bg-white border border-emerald-300 text-emerald-700 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-emerald-50"
                 >
-                  Include in Schedule C
+                  Include
                 </button>
                 <button
                   type="button"
@@ -932,129 +1482,121 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   onClick={() => setSelectedIds(new Set())}
                   className="text-slate-600 hover:text-slate-900 ml-auto cursor-pointer"
                 >
-                  Clear selection
+                  Clear
                 </button>
               </div>
             )}
 
-            {/* VIEW 1: Master Year Log */}
-            {viewMode === "master" && (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50/90 text-[11.5px] font-semibold uppercase tracking-wider text-slate-500">
-                      <th className="px-3 py-2.5 w-9">
-                        <input
-                          type="checkbox"
-                          checked={
-                            filteredTransactions.length > 0 &&
-                            filteredTransactions.every((t) => selectedIds.has(t.id))
-                          }
-                          onChange={toggleSelectAllFiltered}
-                          className="rounded border-slate-300 text-[#006EFF] cursor-pointer"
-                          aria-label="Select all matching transactions"
-                        />
-                      </th>
-                      <th className="px-2.5 py-2.5 whitespace-nowrap">Date / Check</th>
-                      <th className="px-2.5 py-2.5">Vendor, Raw Bank Text &amp; Source</th>
-                      <th className="px-2 py-2.5">Category</th>
-                      <th className="px-2 py-2.5">Schedule C Line</th>
-                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Amount</th>
-                      <th className="px-2 py-2.5 text-center whitespace-nowrap">Schedule C</th>
-                      <th className="px-2 py-2.5 text-center whitespace-nowrap">Audit</th>
-                      <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Balance</th>
-                    </tr>
-                  </thead>
-                  <tbody>{renderTransactionRows(filteredTransactions)}</tbody>
-                </table>
-              </div>
-            )}
-
-            {/* VIEW 2: Monthly Log */}
-            {viewMode === "monthly" && (
-              <div className="divide-y divide-slate-200">
-                {monthlyGroups.length === 0 ? (
-                  <div className="px-4 py-10 text-center text-[13.5px] text-slate-500">
-                    No monthly transactions match the current filter.
-                  </div>
-                ) : (
-                  monthlyGroups.map((group) => {
-                    const isOpen = expandedMonths[group.monthKey] ?? true;
-                    return (
-                      <div key={group.monthKey}>
-                        <div className="px-4 py-3 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedMonths((prev) => ({
-                                ...prev,
-                                [group.monthKey]: !isOpen,
-                              }))
-                            }
-                            className="flex items-center gap-2.5 text-left cursor-pointer"
-                          >
-                            <span className="text-[12px] text-slate-400 w-4 inline-block">
-                              {isOpen ? "▾" : "▸"}
-                            </span>
-                            <span className="text-[14.5px] font-semibold text-slate-900">
-                              {group.label}
-                            </span>
-                            <span className="text-[12px] text-slate-500">
-                              {group.items.length} items
-                            </span>
-                          </button>
-
-                          <div className="flex flex-wrap items-center gap-4 text-[12.5px] tabular-nums">
-                            <span className="text-emerald-700 font-medium">
-                              Deposits: {formatUsd(group.summary.depositsTotal)}
-                            </span>
-                            {group.summary.refundsTotal > 0 && (
-                              <span className="text-sky-700 font-medium">
-                                Refunds: {formatUsd(group.summary.refundsTotal)}
-                              </span>
-                            )}
-                            <span className="text-slate-800 font-medium">
-                              Deductions: {formatUsd(group.summary.deductibleExpensesTotal)}
-                            </span>
-                            <span
-                              className={`font-semibold ${
-                                group.summary.netCashFlow >= 0
-                                  ? "text-[#006EFF]"
-                                  : "text-red-700"
-                              }`}
-                            >
-                              Net: {formatUsd(group.summary.netCashFlow)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => handleExportAuditCsv(group.monthKey)}
-                              className="text-[12px] text-[#006EFF] hover:underline cursor-pointer"
-                            >
-                              CSV
-                            </button>
-                          </div>
+            {/* Split View Body for Master / Monthly */}
+            {(viewMode === "master" || viewMode === "monthly") && (
+              <div className="flex flex-col xl:flex-row">
+                <div className="flex-1 min-w-0">
+                  {viewMode === "master" ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-left">
+                        <thead>
+                          <tr className="border-b border-slate-200 bg-slate-50/90 text-[11.5px] font-semibold uppercase tracking-wider text-slate-500">
+                            <th className="px-3 py-2.5 w-9">
+                              <input
+                                type="checkbox"
+                                checked={
+                                  filteredTransactions.length > 0 &&
+                                  filteredTransactions.every((t) => selectedIds.has(t.id))
+                                }
+                                onChange={toggleSelectAllFiltered}
+                                className="rounded border-slate-300 text-[#006EFF] cursor-pointer"
+                                aria-label="Select all matching transactions"
+                              />
+                            </th>
+                            <th className="px-2.5 py-2.5 whitespace-nowrap">Date / Check</th>
+                            <th className="px-2.5 py-2.5">Vendor, Raw Bank Text &amp; Source</th>
+                            <th className="px-2 py-2.5">Category</th>
+                            <th className="px-2 py-2.5">Schedule C Line</th>
+                            <th className="px-2.5 py-2.5 text-right whitespace-nowrap">Amount</th>
+                            <th className="px-2 py-2.5 text-center whitespace-nowrap">Schedule C</th>
+                            <th className="px-2 py-2.5 text-center whitespace-nowrap">Audit</th>
+                          </tr>
+                        </thead>
+                        <tbody>{renderTransactionRows(filteredTransactions)}</tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-200">
+                      {monthlyGroups.length === 0 ? (
+                        <div className="px-4 py-10 text-center text-[13.5px] text-slate-500">
+                          No monthly transactions match the current filter.
                         </div>
+                      ) : (
+                        monthlyGroups.map((group) => {
+                          const isOpen = expandedMonths[group.monthKey] ?? true;
+                          return (
+                            <div key={group.monthKey}>
+                              <div className="px-4 py-3 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedMonths((prev) => ({
+                                      ...prev,
+                                      [group.monthKey]: !isOpen,
+                                    }))
+                                  }
+                                  className="flex items-center gap-2.5 text-left cursor-pointer"
+                                >
+                                  <span className="text-[12px] text-slate-400 w-4 inline-block">
+                                    {isOpen ? "▾" : "▸"}
+                                  </span>
+                                  <span className="text-[14.5px] font-semibold text-slate-900">
+                                    {group.label}
+                                  </span>
+                                  <span className="text-[12px] text-slate-500">
+                                    {group.items.length} items
+                                  </span>
+                                </button>
 
-                        {isOpen && (
-                          <div className="overflow-x-auto border-t border-slate-200">
-                            <table className="w-full border-collapse text-left">
-                              <tbody>{renderTransactionRows(group.items)}</tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
+                                <div className="flex flex-wrap items-center gap-4 text-[12.5px] tabular-nums">
+                                  <span className="text-slate-800 font-medium">
+                                    Deductions: {formatUsd(group.summary.deductibleExpensesTotal)}
+                                  </span>
+                                  {group.summary.depositsTotal > 0 && (
+                                    <span className="text-emerald-700 font-medium">
+                                      Deposits: {formatUsd(group.summary.depositsTotal)}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportAuditCsv(group.monthKey)}
+                                    className="text-[12px] text-[#006EFF] hover:underline cursor-pointer"
+                                  >
+                                    CSV
+                                  </button>
+                                </div>
+                              </div>
+
+                              {isOpen && (
+                                <div className="overflow-x-auto border-t border-slate-200">
+                                  <table className="w-full border-collapse text-left">
+                                    <tbody>{renderTransactionRows(group.items)}</tbody>
+                                  </table>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {renderDetailPanel()}
               </div>
             )}
 
-            {/* VIEW 3: By Deduction Category (Schedule C Lines) */}
+            {/* VIEW 3: By Deduction Category (Schedule C Lines including 1099 Contractors) */}
             {viewMode === "categories" && (
               <div className="divide-y divide-slate-200">
                 {summary.scheduleCLineTotals.length === 0 ? (
                   <div className="px-4 py-10 text-center text-[13.5px] text-slate-500">
-                    No deductible expenses included yet for this year.
+                    No deductible expenses or 1099 entries included yet for this year.
                   </div>
                 ) : (
                   summary.scheduleCLineTotals
@@ -1062,8 +1604,8 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     .sort((a, b) => b.total - a.total)
                     .map((entry) => {
                       const pct =
-                        summary.deductibleExpensesTotal > 0
-                          ? (entry.total / summary.deductibleExpensesTotal) * 100
+                        summary.totalDeductionsWith1099 > 0
+                          ? (entry.total / summary.totalDeductionsWith1099) * 100
                           : 0;
                       const isExpanded = Boolean(expandedCategoryLines[entry.line]);
                       return (
@@ -1112,9 +1654,29 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
                           {isExpanded && (
                             <div className="overflow-x-auto border-t border-slate-100 bg-slate-50/40">
-                              <table className="w-full border-collapse text-left">
-                                <tbody>{renderTransactionRows(entry.transactions)}</tbody>
-                              </table>
+                              {entry.contractors.length > 0 && (
+                                <div className="px-5 py-2.5 bg-[#F2F7FF]/60 border-b border-[#006EFF]/10 space-y-1 text-[12.5px]">
+                                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[#006EFF]">
+                                    1099 Contractor Entries
+                                  </div>
+                                  {entry.contractors.map((c) => (
+                                    <div key={c.id} className="flex items-center justify-between gap-2">
+                                      <span>
+                                        <strong>{c.contractorName}</strong>
+                                        {c.roleOrService ? ` · ${c.roleOrService}` : ""} ({c.year})
+                                      </span>
+                                      <span className="font-mono font-medium tabular-nums text-slate-900">
+                                        {formatUsd(c.amount)}
+                                      </span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                              {entry.transactions.length > 0 && (
+                                <table className="w-full border-collapse text-left">
+                                  <tbody>{renderTransactionRows(entry.transactions)}</tbody>
+                                </table>
+                              )}
                             </div>
                           )}
                         </div>
@@ -1124,7 +1686,563 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
               </div>
             )}
 
-            {/* VIEW 4: Uploaded Statements & Reconciliation */}
+            {/* VIEW 4: Check Amount Auto-Identify Rules */}
+            {viewMode === "check_rules" && (
+              <div className="p-5 space-y-6">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-[16px] font-semibold text-slate-900 m-0">
+                      Check Amount Auto-Identify Rules
+                    </h3>
+                    <p className="text-[13px] text-slate-500 m-0 mt-0.5">
+                      Assign recurring checks (or debits) by exact USD amount — for example, set <strong>$850.00</strong> to <strong>Office Rent · Line 21</strong> so every $850.00 check auto-identifies across all statements and future uploads.
+                    </p>
+                  </div>
+                  {checkAmountRules.length > 0 && onApplyAllCheckRules && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onApplyAllCheckRules();
+                        setRuleFormMsg("Applied all check amount rules across your bank transactions.");
+                      }}
+                      className="bg-[#F2F7FF] hover:bg-[#E5F0FF] border border-[#006EFF]/30 text-[#006EFF] rounded-[8px] px-3 py-1.5 text-[12.5px] font-medium cursor-pointer shrink-0"
+                    >
+                      Apply All Rules Now
+                    </button>
+                  )}
+                </div>
+
+                <form
+                  onSubmit={handleSaveCheckRule}
+                  className="bg-[#F8FBFF] border border-[#006EFF]/20 rounded-[10px] p-4 grid grid-cols-1 md:grid-cols-6 gap-3 items-end"
+                >
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Exact Amount ($)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      placeholder="850.00"
+                      value={ruleAmountInput}
+                      onChange={(e) => setRuleAmountInput(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Payee / Label
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Office Rent, Landlord, Dental Lab"
+                      value={ruleLabelInput}
+                      onChange={(e) => setRuleLabelInput(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Category
+                    </label>
+                    <select
+                      value={ruleCategoryInput}
+                      onChange={(e) => setRuleCategoryInput(e.target.value as ReceiptCategory)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                    >
+                      {ALL_RECEIPT_CATEGORIES.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {cat}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Schedule C Line
+                    </label>
+                    <select
+                      value={ruleLineInput}
+                      onChange={(e) => setRuleLineInput(Number(e.target.value))}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                    >
+                      {SCHEDULE_C_SECTIONS.map((s) => (
+                        <option key={s.line} value={s.line}>
+                          {s.line}. {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <button
+                      type="submit"
+                      className="w-full bg-[#006EFF] hover:bg-[#0057CC] text-white rounded-[7px] px-3 py-1.5 text-[13px] font-medium cursor-pointer"
+                    >
+                      {ruleEditingId ? "Update Rule" : "Save & Apply"}
+                    </button>
+                  </div>
+
+                  <div className="md:col-span-6 flex flex-wrap items-center gap-4 text-[12px] text-slate-600 pt-1">
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="ruleMatchType"
+                        checked={ruleMatchType === "check_only"}
+                        onChange={() => setRuleMatchType("check_only")}
+                      />
+                      Match checks only
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="ruleMatchType"
+                        checked={ruleMatchType === "any_debit"}
+                        onChange={() => setRuleMatchType("any_debit")}
+                      />
+                      Match any debit of this exact amount
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ruleIncluded}
+                        onChange={(e) => setRuleIncluded(e.target.checked)}
+                      />
+                      Include in Schedule C deductions
+                    </label>
+                    {ruleEditingId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRuleEditingId(null);
+                          setRuleAmountInput("");
+                          setRuleLabelInput("");
+                        }}
+                        className="text-slate-500 hover:underline cursor-pointer ml-auto"
+                      >
+                        Cancel edit
+                      </button>
+                    )}
+                  </div>
+                </form>
+
+                {ruleFormMsg && (
+                  <div className="text-[12.5px] bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-[8px] px-3 py-2">
+                    {ruleFormMsg}
+                  </div>
+                )}
+
+                {/* Saved Rules Table */}
+                {checkAmountRules.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-500">
+                      Saved Auto-Identify Rules ({checkAmountRules.length})
+                    </div>
+                    <div className="overflow-x-auto border border-slate-200 rounded-[10px]">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                            <th className="px-3.5 py-2">Amount</th>
+                            <th className="px-3.5 py-2">Payee / Label</th>
+                            <th className="px-3.5 py-2">Category</th>
+                            <th className="px-3.5 py-2">Schedule C Line</th>
+                            <th className="px-3.5 py-2">Matches</th>
+                            <th className="px-3.5 py-2 text-right">Actions</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {checkAmountRules.map((rule) => {
+                            const sec = getScheduleCSectionInfo(rule.scheduleCLine);
+                            return (
+                              <tr key={rule.id} className="hover:bg-[#F2F7FF]/50">
+                                <td className="px-3.5 py-2.5 font-mono font-semibold tabular-nums text-slate-900">
+                                  {formatUsd(rule.amountCents / 100)}
+                                </td>
+                                <td className="px-3.5 py-2.5 font-medium text-slate-900">
+                                  {rule.label}
+                                </td>
+                                <td className="px-3.5 py-2.5 text-slate-600">{rule.category}</td>
+                                <td className="px-3.5 py-2.5 text-slate-700">
+                                  {sec.line}. {sec.name}
+                                </td>
+                                <td className="px-3.5 py-2.5 text-[12px] text-slate-500">
+                                  {rule.matchType === "check_only" ? "Checks only" : "Any debit"}
+                                </td>
+                                <td className="px-3.5 py-2.5 text-right whitespace-nowrap space-x-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRuleEditingId(rule.id);
+                                      setRuleAmountInput((rule.amountCents / 100).toFixed(2));
+                                      setRuleLabelInput(rule.label);
+                                      setRuleCategoryInput(rule.category);
+                                      setRuleLineInput(rule.scheduleCLine);
+                                      setRuleMatchType(rule.matchType);
+                                      setRuleIncluded(rule.includedInScheduleC);
+                                    }}
+                                    className="text-[12px] text-[#006EFF] hover:underline cursor-pointer"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteCheckAmountRule?.(rule.id)}
+                                    className="text-[12px] text-red-600 hover:underline cursor-pointer"
+                                  >
+                                    Delete
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Detected Recurring Check Amounts from Uploaded Statements */}
+                <div className="space-y-2">
+                  <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-500">
+                    Check Amounts Detected in Your Statements ({recurringChecks.length})
+                  </div>
+                  {recurringChecks.length === 0 ? (
+                    <div className="border border-slate-200 rounded-[10px] p-6 text-center text-[13px] text-slate-500">
+                      Upload bank statements containing cleared checks to see recurring check amounts here.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto border border-slate-200 rounded-[10px]">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                            <th className="px-3.5 py-2">Amount</th>
+                            <th className="px-3.5 py-2">Count</th>
+                            <th className="px-3.5 py-2">Sample Checks</th>
+                            <th className="px-3.5 py-2">Current Label / Rule</th>
+                            <th className="px-3.5 py-2 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {recurringChecks.map((grp) => (
+                            <tr key={grp.amountCents} className="hover:bg-[#F2F7FF]/50">
+                              <td className="px-3.5 py-2.5 font-mono font-semibold tabular-nums text-slate-900">
+                                {formatUsd(grp.amount)}
+                              </td>
+                              <td className="px-3.5 py-2.5 tabular-nums text-slate-700">
+                                {grp.count}×
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono text-[12px] text-slate-500">
+                                {grp.sampleCheckNumbers.length > 0
+                                  ? grp.sampleCheckNumbers.join(", ")
+                                  : "Unnumbered"}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[12.5px]">
+                                {grp.existingRule ? (
+                                  <span className="text-emerald-700 font-medium">
+                                    Rule: {grp.existingRule.label} (Line {grp.existingRule.scheduleCLine})
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">
+                                    {grp.currentLabels.join(", ") || "Check Cleared"}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRuleEditingId(grp.existingRule?.id || null);
+                                    setRuleAmountInput((grp.amountCents / 100).toFixed(2));
+                                    setRuleLabelInput(grp.existingRule?.label || "Office Rent");
+                                    setRuleCategoryInput(
+                                      grp.existingRule?.category || "Office & Utilities"
+                                    );
+                                    setRuleLineInput(grp.existingRule?.scheduleCLine || 21);
+                                    setRuleMatchType(grp.existingRule?.matchType || "check_only");
+                                    setRuleIncluded(grp.existingRule?.includedInScheduleC ?? true);
+                                    setRuleFormMsg(null);
+                                  }}
+                                  className="text-[12px] font-medium text-[#006EFF] hover:underline cursor-pointer"
+                                >
+                                  {grp.existingRule ? "Edit Rule" : "Set Auto-Label"}
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* VIEW 5: 1099 Contractors & Non-Employee Deductions */}
+            {viewMode === "contractors" && (
+              <div className="p-5 space-y-6">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-[16px] font-semibold text-slate-900 m-0">
+                      1099 Contractors &amp; Employees ({effectiveYear === "all" ? "All Years" : `Tax Year ${effectiveYear}`})
+                    </h3>
+                    <p className="text-[13px] text-slate-500 m-0 mt-0.5">
+                      Add annual totals paid to 1099 contractors or employees. Included entries automatically count as deductions on <strong>Schedule C Line 10 (Contract Labor)</strong> or <strong>Line 29 (Wages)</strong>. Store only the last 4 digits of a TIN/SSN.
+                    </p>
+                  </div>
+                  <div className="text-right tabular-nums">
+                    <div className="text-[11px] uppercase tracking-wider text-slate-500">
+                      Total 1099 Deductions
+                    </div>
+                    <div className="text-[20px] font-semibold text-[#006EFF]">
+                      {formatUsd(summary.contractor1099Total)}
+                    </div>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleSaveContractor}
+                  className="bg-[#F8FBFF] border border-[#006EFF]/20 rounded-[10px] p-4 grid grid-cols-1 md:grid-cols-6 gap-3 items-end"
+                >
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Tax Year
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={4}
+                      placeholder="2021"
+                      value={cYear}
+                      onChange={(e) => setCYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Contractor / Employee Name
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. Maria Lopez"
+                      value={cName}
+                      onChange={(e) => setCName(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Role / Service
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Dental Assistant"
+                      value={cRole}
+                      onChange={(e) => setCRole(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      TIN Last 4
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={4}
+                      placeholder="1234"
+                      value={cTinLast4}
+                      onChange={(e) => setCTinLast4(e.target.value.replace(/\D/g, "").slice(0, 4))}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Annual Amount ($)
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0.01"
+                      placeholder="12000.00"
+                      value={cAmount}
+                      onChange={(e) => setCAmount(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Schedule C Line
+                    </label>
+                    <select
+                      value={cLine}
+                      onChange={(e) => setCLine(Number(e.target.value))}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                    >
+                      <option value={10}>10. Contract Labor (1099-NEC)</option>
+                      <option value={29}>29. Wages (Employees)</option>
+                      <option value={14}>14. Legal &amp; Professional Fees</option>
+                      <option value={7}>7. Accounting</option>
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-2">
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      Notes
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Optional memo or check reference"
+                      value={cNotes}
+                      onChange={(e) => setCNotes(e.target.value)}
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-3 text-[12px] text-slate-600 pb-1.5">
+                    <label className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cIncluded}
+                        onChange={(e) => setCIncluded(e.target.checked)}
+                      />
+                      Deduct
+                    </label>
+                    <label className="flex items-center gap-1 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cVerified}
+                        onChange={(e) => setCVerified(e.target.checked)}
+                      />
+                      Verified
+                    </label>
+                  </div>
+
+                  <div>
+                    <button
+                      type="submit"
+                      className="w-full bg-[#006EFF] hover:bg-[#0057CC] text-white rounded-[7px] px-3 py-1.5 text-[13px] font-medium cursor-pointer"
+                    >
+                      {cEditingId ? "Update 1099" : "+ Add 1099 Entry"}
+                    </button>
+                  </div>
+                </form>
+
+                {cFormMsg && (
+                  <div className="text-[12.5px] bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-[8px] px-3 py-2">
+                    {cFormMsg}
+                  </div>
+                )}
+
+                {yearContractors.length === 0 ? (
+                  <div className="border border-slate-200 rounded-[10px] p-6 text-center text-[13px] text-slate-500">
+                    No 1099 contractor or employee entries added yet for this year.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-slate-200 rounded-[10px]">
+                    <table className="w-full text-left border-collapse text-[13px]">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                          <th className="px-3.5 py-2">Year</th>
+                          <th className="px-3.5 py-2">Contractor / Service</th>
+                          <th className="px-3.5 py-2">TIN</th>
+                          <th className="px-3.5 py-2">Schedule C Line</th>
+                          <th className="px-3.5 py-2 text-right">Amount</th>
+                          <th className="px-3.5 py-2 text-center">Status</th>
+                          <th className="px-3.5 py-2 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {yearContractors.map((c) => {
+                          const sec = getScheduleCSectionInfo(c.scheduleCLine);
+                          return (
+                            <tr key={c.id} className="hover:bg-[#F2F7FF]/50">
+                              <td className="px-3.5 py-2.5 font-mono text-[12px] text-slate-700">
+                                {c.year}
+                              </td>
+                              <td className="px-3.5 py-2.5">
+                                <div className="font-medium text-slate-900">{c.contractorName}</div>
+                                <div className="text-[11.5px] text-slate-500">
+                                  {c.roleOrService || "1099 Contractor"}
+                                  {c.notes ? ` · ${c.notes}` : ""}
+                                </div>
+                                {c.amount >= 600 && (
+                                  <div className="text-[11px] text-amber-700 font-medium mt-0.5">
+                                    $600+ paid — Form 1099-NEC filing reminder
+                                  </div>
+                                )}
+                              </td>
+                              <td className="px-3.5 py-2.5 font-mono text-[12px] text-slate-500">
+                                {c.tinLast4 ? `••••${c.tinLast4}` : "—"}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-[12.5px] text-slate-700">
+                                {sec.line}. {sec.name}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right font-mono font-semibold tabular-nums text-slate-900">
+                                {formatUsd(c.amount)}
+                              </td>
+                              <td className="px-3.5 py-2.5 text-center whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onUpsertContractor1099?.({
+                                      id: c.id,
+                                      year: c.year,
+                                      contractorName: c.contractorName,
+                                      roleOrService: c.roleOrService,
+                                      tinLast4: c.tinLast4,
+                                      amount: c.amount,
+                                      scheduleCLine: c.scheduleCLine,
+                                      includedInScheduleC: !c.includedInScheduleC,
+                                      verified: c.verified,
+                                      notes: c.notes,
+                                    })
+                                  }
+                                  className={`text-[11px] font-medium px-2 py-0.5 rounded border cursor-pointer ${
+                                    c.includedInScheduleC
+                                      ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                                      : "border-slate-200 bg-white text-slate-500"
+                                  }`}
+                                >
+                                  {c.includedInScheduleC ? "Included" : "Excluded"}
+                                </button>
+                              </td>
+                              <td className="px-3.5 py-2.5 text-right whitespace-nowrap space-x-3">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setCEditingId(c.id);
+                                    setCYear(c.year);
+                                    setCName(c.contractorName);
+                                    setCRole(c.roleOrService);
+                                    setCTinLast4(c.tinLast4);
+                                    setCAmount(c.amount.toFixed(2));
+                                    setCLine(c.scheduleCLine);
+                                    setCIncluded(c.includedInScheduleC);
+                                    setCVerified(c.verified);
+                                    setCNotes(c.notes);
+                                  }}
+                                  className="text-[12px] text-[#006EFF] hover:underline cursor-pointer"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteContractor1099?.(c.id)}
+                                  className="text-[12px] text-red-600 hover:underline cursor-pointer"
+                                >
+                                  Delete
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* VIEW 6: Uploaded Statements & Reconciliation */}
             {viewMode === "statements" && (
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-[13px]">

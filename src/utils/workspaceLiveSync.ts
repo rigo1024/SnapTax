@@ -186,6 +186,26 @@ export const googleSignIn = async (options?: {
   }
 };
 
+export const getFirebaseApp = () => app;
+export const getFirebaseAuth = () => auth;
+
+export const subscribeFirebaseUser = (cb: (user: User | null) => void) => {
+  return onAuthStateChanged(auth, cb);
+};
+
+// Lightweight Google Sign-In strictly for Firestore database sync (no Drive/Gmail scopes required)
+export const signInSimpleGoogle = async (): Promise<User> => {
+  try {
+    isSigningIn = true;
+    const basicProvider = new GoogleAuthProvider();
+    basicProvider.setCustomParameters({ prompt: "select_account" });
+    const result = await signInWithPopup(auth, basicProvider);
+    return result.user;
+  } finally {
+    isSigningIn = false;
+  }
+};
+
 export const getAccessToken = async (): Promise<string | null> => {
   return cachedAccessToken;
 };

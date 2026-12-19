@@ -30,7 +30,10 @@ import {
   type MergeStateInput,
 } from "./src/server/persistentStore.ts";
 import { parseBankStatementPdfLocally } from "./src/server/bankStatementParser.ts";
-import { classifyBankTransaction } from "./src/utils/categorizer.ts";
+import {
+  classifyBankTransaction,
+  inferBankTxDirection,
+} from "./src/utils/categorizer.ts";
 import crypto from "crypto";
 
 function stripHttpOptions(val: any): any {
@@ -1314,7 +1317,7 @@ async function startServer() {
 
           const hasText = localResult.rawText.trim().length > 120;
           const promptText =
-            "Extract every single transaction line item from this business bank statement PDF (do NOT include duplicate rows from 'Summary of Checks' or 'How to Balance Your Account'). Return dates as YYYY-MM-DD, direction as 'debit' for withdrawals/checks/fees or 'credit' for deposits/refunds, positive USD amounts, and activity summary totals.";
+            "Extract every single transaction line item from this business bank statement PDF (do NOT include duplicate rows from 'Summary of Checks', 'Daily Balance Summary', or 'How to Balance Your Account'). Return dates as YYYY-MM-DD and positive USD amounts. IMPORTANT for direction: set 'debit' for ALL money going OUT — including Debit Card Purchase, Recurring Debit Card, POS Purchase, Checkcard Purchase, Check Cleared, Withdrawal, ATM Withdrawal, ACH Debit, Bill Pay, and bank fees — even when printed without a minus sign! Set 'credit' ONLY for money coming IN (Branch Deposit, Mobile Deposit, ACH Credit/Deposit, Direct Deposit, Interest Paid, Refunds, Credit for Checkcard). Also include activity summary totals.";
 
           const interaction = await ai.interactions.create({
             model: "gemini-helium",
@@ -1377,24 +1380,26 @@ async function startServer() {
             const aiTxs = parsed.transactions
               .filter((t) => typeof t.amount === "number" && t.amount > 0 && t.rawDescription)
               .map((t) => {
-                const dir: "debit" | "credit" = t.direction === "credit" ? "credit" : "debit";
-                const amt = Math.round(Math.abs(t.amount!) * 100) / 100;
-                if (dir === "credit") {
-                  depTotal += amt;
-                  depCount += 1;
-                } else {
-                  wdTotal += amt;
-                  wdCount += 1;
-                }
-                const d = typeof t.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.date) ? t.date.slice(0, 10) : null;
+                const rawDir: "debit" | "credit" = t.direction === "credit" ? "credit" : "debit";
                 const checkNum = t.checkNumber && t.checkNumber.trim() ? t.checkNumber.trim() : null;
+                const dir = inferBankTxDirection(t.rawDescription!, rawDir, checkNum);
+                const amt = Math.round(Math.abs(t.amount!) * 100) / 100;
+                const d = typeof t.date === "string" && /^\d{4}-\d{2}-\d{2}/.test(t.date) ? t.date.slice(0, 10) : null;
                 const classified = classifyBankTransaction({
                   rawDescription: t.rawDescription!,
                   direction: dir,
                   checkNumber: checkNum,
                   customRules: vendorRules,
                 });
-                const baseKey = `${stmtId}|${d || ""}|${checkNum || ""}|${dir}|${amt.toFixed(2)}|${t.rawDescription!.slice(0, 48)}`;
+                const finalDir = classified.direction;
+                if (finalDir === "credit") {
+                  depTotal += amt;
+                  depCount += 1;
+                } else {
+                  wdTotal += amt;
+                  wdCount += 1;
+                }
+                const baseKey = `${stmtId}|${d || ""}|${checkNum || ""}|${finalDir}|${amt.toFixed(2)}|${t.rawDescription!.slice(0, 48)}`;
                 const occ = (seenOcc.get(baseKey) ?? 0) + 1;
                 seenOcc.set(baseKey, occ);
                 const txId = `btx_${crypto.createHash("sha256").update(`${baseKey}|#${occ}`).digest("hex").slice(0, 18)}`;
@@ -1411,7 +1416,7 @@ async function startServer() {
                   rawDescription: t.rawDescription!.trim(),
                   merchant: classified.merchant,
                   amount: amt,
-                  direction: dir,
+                  direction: finalDir,
                   kind: classified.kind,
                   category: classified.category,
                   scheduleCLine: classified.scheduleCLine,

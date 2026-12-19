@@ -4,6 +4,8 @@ import path from "path";
 import type {
   BankStatementDoc,
   BankTransaction,
+  CheckAmountRule,
+  Contractor1099Expense,
   PersistedPhotoMeta,
   PersistedSessionState,
   ReceiptRow,
@@ -26,11 +28,15 @@ export interface MergeStateInput {
   vendorRules?: VendorCategoryRuleMap;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
   removePhotoIds?: string[];
   removeRowIds?: string[];
   removeRuleKeys?: string[];
   removeStatementIds?: string[];
   removeBankTxIds?: string[];
+  removeCheckAmountRuleIds?: string[];
+  removeContractor1099Ids?: string[];
 }
 
 const MAX_DELETED_HISTORY = 800;
@@ -82,10 +88,14 @@ function emptyState(version = 0): PersistedSessionState {
     vendorRules: {},
     statements: [],
     bankTransactions: [],
+    checkAmountRules: [],
+    contractor1099Expenses: [],
     deletedPhotoIds: [],
     deletedRowIds: [],
     deletedStatementIds: [],
     deletedBankTxIds: [],
+    deletedCheckAmountRuleIds: [],
+    deletedContractor1099Ids: [],
   };
 }
 
@@ -125,6 +135,12 @@ export function readStoredState(): PersistedSessionState {
       bankTransactions: Array.isArray(parsed.bankTransactions)
         ? parsed.bankTransactions
         : [],
+      checkAmountRules: Array.isArray(parsed.checkAmountRules)
+        ? parsed.checkAmountRules
+        : [],
+      contractor1099Expenses: Array.isArray(parsed.contractor1099Expenses)
+        ? parsed.contractor1099Expenses
+        : [],
       deletedPhotoIds: Array.isArray(parsed.deletedPhotoIds)
         ? parsed.deletedPhotoIds
         : [],
@@ -136,6 +152,12 @@ export function readStoredState(): PersistedSessionState {
         : [],
       deletedBankTxIds: Array.isArray(parsed.deletedBankTxIds)
         ? parsed.deletedBankTxIds
+        : [],
+      deletedCheckAmountRuleIds: Array.isArray(parsed.deletedCheckAmountRuleIds)
+        ? parsed.deletedCheckAmountRuleIds
+        : [],
+      deletedContractor1099Ids: Array.isArray(parsed.deletedContractor1099Ids)
+        ? parsed.deletedContractor1099Ids
         : [],
     };
   } catch {
@@ -423,6 +445,74 @@ export async function mergeAndSaveState(
       return a.pageNumber - b.pageNumber;
     });
 
+    const deletedCheckRuleSet = new Set<string>(existing.deletedCheckAmountRuleIds || []);
+    if (Array.isArray(input.removeCheckAmountRuleIds)) {
+      for (const id of input.removeCheckAmountRuleIds) {
+        if (isValidEntityId(id)) deletedCheckRuleSet.add(id);
+      }
+    }
+    for (const rule of input.checkAmountRules || []) {
+      if (isValidEntityId(rule?.id) && !input.removeCheckAmountRuleIds?.includes(rule.id)) {
+        deletedCheckRuleSet.delete(rule.id);
+      }
+    }
+    const checkRuleMap = new Map<string, CheckAmountRule>();
+    for (const r of existing.checkAmountRules || []) {
+      if (isValidEntityId(r?.id) && !deletedCheckRuleSet.has(r.id)) {
+        checkRuleMap.set(r.id, r);
+      }
+    }
+    if (Array.isArray(input.checkAmountRules)) {
+      for (const incRule of input.checkAmountRules) {
+        if (!isValidEntityId(incRule?.id) || deletedCheckRuleSet.has(incRule.id)) continue;
+        const prev = checkRuleMap.get(incRule.id);
+        if (!prev || (incRule.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          checkRuleMap.set(incRule.id, {
+            ...prev,
+            ...incRule,
+            updatedAt: Math.max(prev?.updatedAt ?? 0, incRule.updatedAt ?? Date.now()),
+          });
+        }
+      }
+    }
+    const mergedCheckAmountRules = Array.from(checkRuleMap.values()).sort(
+      (a, b) => a.amountCents - b.amountCents
+    );
+
+    const deletedContractorSet = new Set<string>(existing.deletedContractor1099Ids || []);
+    if (Array.isArray(input.removeContractor1099Ids)) {
+      for (const id of input.removeContractor1099Ids) {
+        if (isValidEntityId(id)) deletedContractorSet.add(id);
+      }
+    }
+    for (const c of input.contractor1099Expenses || []) {
+      if (isValidEntityId(c?.id) && !input.removeContractor1099Ids?.includes(c.id)) {
+        deletedContractorSet.delete(c.id);
+      }
+    }
+    const contractorMap = new Map<string, Contractor1099Expense>();
+    for (const c of existing.contractor1099Expenses || []) {
+      if (isValidEntityId(c?.id) && !deletedContractorSet.has(c.id)) {
+        contractorMap.set(c.id, c);
+      }
+    }
+    if (Array.isArray(input.contractor1099Expenses)) {
+      for (const incC of input.contractor1099Expenses) {
+        if (!isValidEntityId(incC?.id) || deletedContractorSet.has(incC.id)) continue;
+        const prev = contractorMap.get(incC.id);
+        if (!prev || (incC.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          contractorMap.set(incC.id, {
+            ...prev,
+            ...incC,
+            updatedAt: Math.max(prev?.updatedAt ?? 0, incC.updatedAt ?? Date.now()),
+          });
+        }
+      }
+    }
+    const mergedContractors = Array.from(contractorMap.values()).sort(
+      (a, b) => b.year.localeCompare(a.year) || a.contractorName.localeCompare(b.contractorName)
+    );
+
     const nextState: PersistedSessionState = {
       version: existing.version + 1,
       updatedAt: Date.now(),
@@ -431,10 +521,14 @@ export async function mergeAndSaveState(
       vendorRules: mergedVendorRules,
       statements: mergedStatements,
       bankTransactions: mergedBankTransactions,
+      checkAmountRules: mergedCheckAmountRules,
+      contractor1099Expenses: mergedContractors,
       deletedPhotoIds: Array.from(deletedPhotoSet).slice(-MAX_DELETED_HISTORY),
       deletedRowIds: Array.from(deletedRowSet).slice(-MAX_DELETED_HISTORY),
       deletedStatementIds: Array.from(deletedStatementSet).slice(-MAX_DELETED_HISTORY),
       deletedBankTxIds: Array.from(deletedBankTxSet).slice(-MAX_DELETED_HISTORY),
+      deletedCheckAmountRuleIds: Array.from(deletedCheckRuleSet).slice(-MAX_DELETED_HISTORY),
+      deletedContractor1099Ids: Array.from(deletedContractorSet).slice(-MAX_DELETED_HISTORY),
     };
 
     atomicWriteJson(getStateFilePath(), nextState);
@@ -516,6 +610,8 @@ export async function clearAllStoredState(): Promise<PersistedSessionState> {
       vendorRules: existing.vendorRules || {},
       statements: [],
       bankTransactions: [],
+      checkAmountRules: existing.checkAmountRules || [],
+      contractor1099Expenses: existing.contractor1099Expenses || [],
       deletedPhotoIds: existing.photos.map((p) => p.id).slice(-MAX_DELETED_HISTORY),
       deletedRowIds: existing.rows.map((r) => r.id).slice(-MAX_DELETED_HISTORY),
       deletedStatementIds: (existing.statements || [])
@@ -524,6 +620,8 @@ export async function clearAllStoredState(): Promise<PersistedSessionState> {
       deletedBankTxIds: (existing.bankTransactions || [])
         .map((t) => t.id)
         .slice(-MAX_DELETED_HISTORY),
+      deletedCheckAmountRuleIds: existing.deletedCheckAmountRuleIds || [],
+      deletedContractor1099Ids: existing.deletedContractor1099Ids || [],
     };
     atomicWriteJson(getStateFilePath(), cleared);
 

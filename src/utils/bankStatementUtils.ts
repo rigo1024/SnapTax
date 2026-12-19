@@ -1,5 +1,18 @@
-import type { BankStatementDoc, BankTransaction, ReceiptCategory, ReceiptRow } from "../types";
-import { getScheduleCSectionInfo, SCHEDULE_C_SECTIONS } from "./categorizer";
+import type {
+  BankStatementDoc,
+  BankTransaction,
+  CheckAmountRule,
+  Contractor1099Expense,
+  ReceiptCategory,
+  ReceiptRow,
+} from "../types";
+import {
+  classifyBankTransaction,
+  getScheduleCSectionInfo,
+  inferBankTxDirection,
+  SCHEDULE_C_SECTIONS,
+  type VendorCategoryRuleMap,
+} from "./categorizer";
 
 const MONTH_NAMES = [
   "January",
@@ -33,6 +46,10 @@ export function formatUsd(amount: number): string {
   });
 }
 
+export function toAmountCents(amount: number): number {
+  return Math.round(Math.abs(amount) * 100);
+}
+
 export function isBankTxDeductibleExpense(tx: BankTransaction): boolean {
   return (
     tx.includedInScheduleC &&
@@ -40,6 +57,231 @@ export function isBankTxDeductibleExpense(tx: BankTransaction): boolean {
     tx.kind !== "deposit" &&
     tx.kind !== "refund"
   );
+}
+
+export function isLikelyMisreadDebit(tx: BankTransaction): boolean {
+  if (tx.direction !== "credit") return false;
+  return inferBankTxDirection(tx.rawDescription, tx.direction, tx.checkNumber) === "debit";
+}
+
+export function countMiscategorizedDebits(transactions: BankTransaction[]): number {
+  let count = 0;
+  for (const tx of transactions) {
+    if (isLikelyMisreadDebit(tx)) count += 1;
+  }
+  return count;
+}
+
+export function applyCheckAmountRuleToTx(
+  tx: BankTransaction,
+  rule: CheckAmountRule
+): BankTransaction {
+  if (tx.direction !== "debit") return tx;
+  if (toAmountCents(tx.amount) !== rule.amountCents) return tx;
+  const isCheck = tx.kind === "check" || Boolean(tx.checkNumber) || /\bcheck\s+cleared\b/i.test(tx.rawDescription);
+  if (rule.matchType === "check_only" && !isCheck) return tx;
+
+  const merchantLabel = isCheck && tx.checkNumber
+    ? `${rule.label} (Check #${tx.checkNumber})`
+    : rule.label;
+
+  return {
+    ...tx,
+    merchant: merchantLabel,
+    category: rule.category,
+    scheduleCLine: rule.scheduleCLine,
+    includedInScheduleC: rule.includedInScheduleC,
+    needsReview: false,
+    reviewReason: null,
+    note: tx.note?.trim()
+      ? tx.note
+      : `Auto-identified via $${(rule.amountCents / 100).toFixed(2)} rule (${rule.label})`,
+    updatedAt: Date.now(),
+  };
+}
+
+export function applyCheckAmountRules(
+  transactions: BankTransaction[],
+  rules: CheckAmountRule[]
+): { transactions: BankTransaction[]; changedCount: number } {
+  if (!rules || rules.length === 0) {
+    return { transactions, changedCount: 0 };
+  }
+  const byAmount = new Map<number, CheckAmountRule>();
+  for (const r of rules) {
+    if (r && Number.isFinite(r.amountCents) && r.amountCents > 0) {
+      byAmount.set(r.amountCents, r);
+    }
+  }
+
+  let changedCount = 0;
+  const next = transactions.map((tx) => {
+    if (tx.direction !== "debit") return tx;
+    const rule = byAmount.get(toAmountCents(tx.amount));
+    if (!rule) return tx;
+    const updated = applyCheckAmountRuleToTx(tx, rule);
+    const changed =
+      updated.merchant !== tx.merchant ||
+      updated.category !== tx.category ||
+      updated.scheduleCLine !== tx.scheduleCLine ||
+      updated.includedInScheduleC !== tx.includedInScheduleC ||
+      updated.needsReview !== tx.needsReview ||
+      updated.reviewReason !== tx.reviewReason;
+    if (changed) {
+      changedCount += 1;
+      return updated;
+    }
+    return tx;
+  });
+
+  return { transactions: next, changedCount };
+}
+
+/**
+ * Automatically repairs any previously saved bank transactions that were misclassified
+ * as deposits/credits (`+$`) despite containing clear debit/withdrawal/POS descriptions,
+ * and reapplies any user-defined check amount rules.
+ */
+export function repairMiscategorizedBankTransactions(
+  transactions: BankTransaction[],
+  checkAmountRules: CheckAmountRule[] = [],
+  customRules?: VendorCategoryRuleMap
+): {
+  transactions: BankTransaction[];
+  repairedCount: number;
+  ruleAppliedCount: number;
+  changedIds: Set<string>;
+} {
+  let repairedCount = 0;
+  const changedIds = new Set<string>();
+  const now = Date.now();
+
+  const fixed = transactions.map((tx) => {
+    const inferredDir = inferBankTxDirection(
+      tx.rawDescription,
+      tx.direction,
+      tx.checkNumber
+    );
+    if (inferredDir === "debit" && tx.direction === "credit") {
+      repairedCount += 1;
+      changedIds.add(tx.id);
+      const classified = classifyBankTransaction({
+        rawDescription: tx.rawDescription,
+        direction: "debit",
+        checkNumber: tx.checkNumber,
+        customRules,
+      });
+      return {
+        ...tx,
+        direction: "debit" as const,
+        merchant: classified.merchant,
+        kind: classified.kind,
+        category: classified.category,
+        scheduleCLine: classified.scheduleCLine,
+        includedInScheduleC: classified.includedInScheduleC,
+        needsReview: classified.needsReview,
+        reviewReason: classified.reviewReason,
+        updatedAt: Math.max(now, (tx.updatedAt || 0) + 1),
+      };
+    }
+    return tx;
+  });
+
+  let ruleAppliedCount = 0;
+  const byAmount = new Map<number, CheckAmountRule>();
+  for (const r of checkAmountRules) {
+    if (r && Number.isFinite(r.amountCents) && r.amountCents > 0) {
+      byAmount.set(r.amountCents, r);
+    }
+  }
+
+  const finalTxs =
+    byAmount.size === 0
+      ? fixed
+      : fixed.map((tx) => {
+          if (tx.direction !== "debit") return tx;
+          const rule = byAmount.get(toAmountCents(tx.amount));
+          if (!rule) return tx;
+          const updated = applyCheckAmountRuleToTx(tx, rule);
+          const changed =
+            updated.merchant !== tx.merchant ||
+            updated.category !== tx.category ||
+            updated.scheduleCLine !== tx.scheduleCLine ||
+            updated.includedInScheduleC !== tx.includedInScheduleC ||
+            updated.needsReview !== tx.needsReview;
+          if (changed) {
+            ruleAppliedCount += 1;
+            changedIds.add(tx.id);
+            return {
+              ...updated,
+              updatedAt: Math.max(now, (tx.updatedAt || 0) + 1),
+            };
+          }
+          return tx;
+        });
+
+  return {
+    transactions: finalTxs,
+    repairedCount,
+    ruleAppliedCount,
+    changedIds,
+  };
+}
+
+export interface RecurringCheckAmountGroup {
+  amountCents: number;
+  amount: number;
+  count: number;
+  sampleCheckNumbers: string[];
+  currentLabels: string[];
+  existingRule?: CheckAmountRule;
+}
+
+export function getRecurringCheckAmounts(
+  transactions: BankTransaction[],
+  rules: CheckAmountRule[] = []
+): RecurringCheckAmountGroup[] {
+  const ruleByCents = new Map(rules.map((r) => [r.amountCents, r]));
+  const groups = new Map<
+    number,
+    { count: number; checks: Set<string>; labels: Set<string> }
+  >();
+
+  for (const tx of transactions) {
+    const isCheck =
+      tx.direction === "debit" &&
+      (tx.kind === "check" ||
+        Boolean(tx.checkNumber) ||
+        /\bcheck\s+cleared\b/i.test(tx.rawDescription));
+    if (!isCheck) continue;
+
+    const cents = toAmountCents(tx.amount);
+    if (cents <= 0) continue;
+
+    let entry = groups.get(cents);
+    if (!entry) {
+      entry = { count: 0, checks: new Set(), labels: new Set() };
+      groups.set(cents, entry);
+    }
+    entry.count += 1;
+    if (tx.checkNumber && entry.checks.size < 6) {
+      entry.checks.add(`#${tx.checkNumber}`);
+    }
+    if (tx.merchant && entry.labels.size < 3) {
+      entry.labels.add(tx.merchant);
+    }
+  }
+
+  return Array.from(groups.entries())
+    .map(([amountCents, data]) => ({
+      amountCents,
+      amount: amountCents / 100,
+      count: data.count,
+      sampleCheckNumbers: Array.from(data.checks),
+      currentLabels: Array.from(data.labels),
+      existingRule: ruleByCents.get(amountCents),
+    }))
+    .sort((a, b) => b.count - a.count || b.amountCents - a.amountCents);
 }
 
 export interface BankYearSummary {
@@ -50,6 +292,9 @@ export interface BankYearSummary {
   refundsCount: number;
   deductibleExpensesTotal: number;
   deductibleExpensesCount: number;
+  contractor1099Total: number;
+  contractor1099Count: number;
+  totalDeductionsWith1099: number;
   excludedTotal: number;
   excludedCount: number;
   checksCount: number;
@@ -57,6 +302,7 @@ export interface BankYearSummary {
   needsReviewCount: number;
   verifiedCount: number;
   matchedReceiptsCount: number;
+  misreadDebitsCount: number;
   netCashFlow: number;
   categoryTotals: Record<ReceiptCategory, number>;
   scheduleCLineTotals: Array<{
@@ -65,16 +311,23 @@ export interface BankYearSummary {
     total: number;
     count: number;
     transactions: BankTransaction[];
+    contractors: Contractor1099Expense[];
   }>;
 }
 
-export function computeBankSummary(transactions: BankTransaction[], yearLabel = "All"): BankYearSummary {
+export function computeBankSummary(
+  transactions: BankTransaction[],
+  yearLabel = "All",
+  contractor1099Expenses: Contractor1099Expense[] = []
+): BankYearSummary {
   let depositsTotal = 0;
   let depositsCount = 0;
   let refundsTotal = 0;
   let refundsCount = 0;
   let deductibleExpensesTotal = 0;
   let deductibleExpensesCount = 0;
+  let contractor1099Total = 0;
+  let contractor1099Count = 0;
   let excludedTotal = 0;
   let excludedCount = 0;
   let checksCount = 0;
@@ -82,6 +335,7 @@ export function computeBankSummary(transactions: BankTransaction[], yearLabel = 
   let needsReviewCount = 0;
   let verifiedCount = 0;
   let matchedReceiptsCount = 0;
+  let misreadDebitsCount = 0;
 
   const categoryTotals: Record<ReceiptCategory, number> = {
     Meals: 0,
@@ -93,12 +347,20 @@ export function computeBankSummary(transactions: BankTransaction[], yearLabel = 
     Other: 0,
   };
 
-  const lineMap = new Map<number, { total: number; transactions: BankTransaction[] }>();
+  const lineMap = new Map<
+    number,
+    {
+      total: number;
+      transactions: BankTransaction[];
+      contractors: Contractor1099Expense[];
+    }
+  >();
   for (const s of SCHEDULE_C_SECTIONS) {
-    lineMap.set(s.line, { total: 0, transactions: [] });
+    lineMap.set(s.line, { total: 0, transactions: [], contractors: [] });
   }
 
   for (const tx of transactions) {
+    if (isLikelyMisreadDebit(tx)) misreadDebitsCount += 1;
     if (tx.needsReview && !tx.verified) needsReviewCount += 1;
     if (tx.verified) verifiedCount += 1;
     if (tx.matchedReceiptRowId) matchedReceiptsCount += 1;
@@ -134,21 +396,43 @@ export function computeBankSummary(transactions: BankTransaction[], yearLabel = 
     deductibleExpensesCount += 1;
     categoryTotals[tx.category] = (categoryTotals[tx.category] || 0) + tx.amount;
 
-    const bucket = lineMap.get(tx.scheduleCLine) || { total: 0, transactions: [] };
+    const bucket = lineMap.get(tx.scheduleCLine) || {
+      total: 0,
+      transactions: [],
+      contractors: [],
+    };
     bucket.total += tx.amount;
     bucket.transactions.push(tx);
     lineMap.set(tx.scheduleCLine, bucket);
   }
 
+  for (const c of contractor1099Expenses) {
+    if (!c.includedInScheduleC || c.amount <= 0) continue;
+    contractor1099Total += c.amount;
+    contractor1099Count += 1;
+    categoryTotals.Other = (categoryTotals.Other || 0) + c.amount;
+    const line = c.scheduleCLine || 10;
+    const bucket = lineMap.get(line) || {
+      total: 0,
+      transactions: [],
+      contractors: [],
+    };
+    bucket.total += c.amount;
+    bucket.contractors.push(c);
+    lineMap.set(line, bucket);
+  }
+
   const round = (n: number) => Math.round(n * 100) / 100;
+  const totalDeductionsWith1099 = round(deductibleExpensesTotal + contractor1099Total);
   const scheduleCLineTotals = SCHEDULE_C_SECTIONS.map((s) => {
     const b = lineMap.get(s.line);
     return {
       line: s.line,
       label: s.name,
       total: round(b?.total || 0),
-      count: b?.transactions.length || 0,
+      count: (b?.transactions.length || 0) + (b?.contractors.length || 0),
       transactions: b?.transactions || [],
+      contractors: b?.contractors || [],
     };
   }).filter((item) => item.count > 0);
 
@@ -160,6 +444,9 @@ export function computeBankSummary(transactions: BankTransaction[], yearLabel = 
     refundsCount,
     deductibleExpensesTotal: round(deductibleExpensesTotal),
     deductibleExpensesCount,
+    contractor1099Total: round(contractor1099Total),
+    contractor1099Count,
+    totalDeductionsWith1099,
     excludedTotal: round(excludedTotal),
     excludedCount,
     checksCount,
@@ -167,7 +454,8 @@ export function computeBankSummary(transactions: BankTransaction[], yearLabel = 
     needsReviewCount,
     verifiedCount,
     matchedReceiptsCount,
-    netCashFlow: round(depositsTotal - refundsTotal - deductibleExpensesTotal),
+    misreadDebitsCount,
+    netCashFlow: round(depositsTotal - refundsTotal - totalDeductionsWith1099),
     categoryTotals: {
       Meals: round(categoryTotals.Meals),
       "Fuel & Auto": round(categoryTotals["Fuel & Auto"]),
@@ -260,6 +548,7 @@ function csvCell(val: string | number | boolean | null | undefined): string {
 export function buildBankAuditCsv(params: {
   transactions: BankTransaction[];
   statements: BankStatementDoc[];
+  contractor1099Expenses?: Contractor1099Expense[];
   yearLabel: string;
 }): string {
   const stmtMap = new Map(params.statements.map((s) => [s.id, s]));
@@ -350,7 +639,36 @@ export function buildBankAuditCsv(params: {
       .join(",");
   });
 
-  return [headers.map(csvCell).join(","), ...rows].join("\n");
+  const contractorRows = (params.contractor1099Expenses || []).map((c) => {
+    const lineInfo = getScheduleCSectionInfo(c.scheduleCLine || 10);
+    return [
+      c.year,
+      `${c.year}-12`,
+      `${c.year}-12-31`,
+      "",
+      "1099-NEC",
+      c.contractorName,
+      `${c.roleOrService || "1099 Contractor"}${c.tinLast4 ? ` (TIN ****${c.tinLast4})` : ""}`,
+      "debit",
+      -Math.abs(c.amount),
+      c.includedInScheduleC ? "Yes" : "No",
+      "Other",
+      c.includedInScheduleC ? `Line ${c.scheduleCLine || 10}` : "Excluded",
+      c.includedInScheduleC ? lineInfo.name : "Excluded 1099",
+      c.verified ? "Verified" : "Manual Entry",
+      "N/A",
+      "",
+      "1099 Entry",
+      c.tinLast4 || "",
+      "1099 Contractors Log",
+      "",
+      c.notes || (c.amount >= 600 ? "Form 1099-NEC required ($600+)" : ""),
+    ]
+      .map(csvCell)
+      .join(",");
+  });
+
+  return [headers.map(csvCell).join(","), ...rows, ...contractorRows].join("\n");
 }
 
 export function triggerCsvDownload(csv: string, filename: string): void {

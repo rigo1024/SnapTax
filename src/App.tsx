@@ -7,6 +7,8 @@ import type {
   AuditHistoryEntry,
   BankStatementDoc,
   BankTransaction,
+  CheckAmountRule,
+  Contractor1099Expense,
   FailedBatchInfo,
   PersistedSessionState,
   RawReceiptFromModel,
@@ -15,7 +17,19 @@ import type {
   UploadedPhoto,
   WorkspaceSourceMeta,
 } from "./types";
-import { matchBankTransactionsToReceipts } from "./utils/bankStatementUtils";
+import {
+  applyCheckAmountRules,
+  matchBankTransactionsToReceipts,
+  repairMiscategorizedBankTransactions,
+} from "./utils/bankStatementUtils";
+import {
+  deleteFirestoreDoc,
+  deleteStatementCascadeInFirestore,
+  loadBankDataFromFirestore,
+  syncBankDataToFirestore,
+  testFirestoreConnection,
+} from "./utils/firestoreBankStore";
+import type { DbSyncStatus } from "./components/BankStatementsView";
 import {
   buildServerPhotoUrl,
   clearLocalSessionStorage,
@@ -77,6 +91,8 @@ import {
   type IngestedWorkspaceFile,
   getSavedWorkspaceSession,
   initAuth,
+  signInSimpleGoogle,
+  subscribeFirebaseUser,
 } from "./utils/workspaceLiveSync";
 
 const MAX_PARALLEL_BATCHES = 3;
@@ -143,7 +159,9 @@ function computeSyncStateDigest(
   rows: ReceiptRow[],
   vendorRules: VendorCategoryRuleMap,
   statements: BankStatementDoc[] = [],
-  bankTransactions: BankTransaction[] = []
+  bankTransactions: BankTransaction[] = [],
+  checkAmountRules: CheckAmountRule[] = [],
+  contractor1099Expenses: Contractor1099Expense[] = []
 ): string {
   const photoSig = photos
     .map(
@@ -170,10 +188,16 @@ function computeSyncStateDigest(
   const btxSig = bankTransactions
     .map(
       (t) =>
-        `${t.id}|${t.category}|${t.scheduleCLine}|${t.includedInScheduleC}|${t.verified}|${t.needsReview}|${t.note}|${t.matchedReceiptRowId ?? ""}|${t.updatedAt ?? 0}`
+        `${t.id}|${t.direction}|${t.kind}|${t.merchant}|${t.category}|${t.scheduleCLine}|${t.includedInScheduleC}|${t.verified}|${t.needsReview}|${t.note}|${t.matchedReceiptRowId ?? ""}|${t.updatedAt ?? 0}`
     )
     .join(";");
-  return `${photoSig}#${rowSig}#${ruleSig}#${stmtSig}#${btxSig}`;
+  const chkRuleSig = checkAmountRules
+    .map((r) => `${r.id}|${r.amountCents}|${r.label}|${r.scheduleCLine}|${r.updatedAt ?? 0}`)
+    .join(";");
+  const c1099Sig = contractor1099Expenses
+    .map((c) => `${c.id}|${c.year}|${c.amount}|${c.scheduleCLine}|${c.includedInScheduleC}|${c.updatedAt ?? 0}`)
+    .join(";");
+  return `${photoSig}#${rowSig}#${ruleSig}#${stmtSig}#${btxSig}#${chkRuleSig}#${c1099Sig}`;
 }
 
 export interface LearnedVendorNotice {
@@ -344,6 +368,15 @@ export default function App() {
   >("overview");
   const [bankStatements, setBankStatements] = useState<BankStatementDoc[]>([]);
   const [bankTransactions, setBankTransactions] = useState<BankTransaction[]>([]);
+  const [checkAmountRules, setCheckAmountRules] = useState<CheckAmountRule[]>([]);
+  const [contractor1099Expenses, setContractor1099Expenses] = useState<Contractor1099Expense[]>([]);
+  const [dbSync, setDbSync] = useState<DbSyncStatus>({
+    userEmail: null,
+    status: "idle",
+    message: null,
+    lastSyncedAt: null,
+  });
+  const firebaseUidRef = useRef<string | null>(null);
   const [isParsingBankStatements, setIsParsingBankStatements] = useState(false);
   const [bankParseStatusText, setBankParseStatusText] = useState<string | null>(null);
   const [bankParseWarnings, setBankParseWarnings] = useState<string[]>([]);
@@ -400,6 +433,16 @@ export default function App() {
     bankTransactionsRef.current = bankTransactions;
   }, [bankTransactions]);
 
+  const checkAmountRulesRef = useRef<CheckAmountRule[]>([]);
+  useEffect(() => {
+    checkAmountRulesRef.current = checkAmountRules;
+  }, [checkAmountRules]);
+
+  const contractor1099Ref = useRef<Contractor1099Expense[]>([]);
+  useEffect(() => {
+    contractor1099Ref.current = contractor1099Expenses;
+  }, [contractor1099Expenses]);
+
   const readingPhaseRef = useRef<ReadingPhase>(readingPhase);
   useEffect(() => {
     readingPhaseRef.current = readingPhase;
@@ -422,6 +465,8 @@ export default function App() {
   const pendingDeletedRuleKeysRef = useRef<Set<string>>(new Set());
   const pendingDeletedStatementIdsRef = useRef<Set<string>>(new Set());
   const pendingDeletedBankTxIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedCheckRuleIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedContractorIdsRef = useRef<Set<string>>(new Set());
   const syncTimeoutRef = useRef<number | null>(null);
   const isSyncingRef = useRef<boolean>(false);
   const queuedSyncAfterFinishRef = useRef<boolean>(false);
@@ -711,7 +756,47 @@ export default function App() {
         (b.statementStart || "").localeCompare(a.statementStart || "")
       );
 
-      // Merge bank transactions by ID
+      // Merge check amount rules by ID
+      const deletedCheckRuleSet = new Set<string>([
+        ...(remoteState.deletedCheckAmountRuleIds || []),
+        ...Array.from(pendingDeletedCheckRuleIdsRef.current),
+      ]);
+      const checkRuleMap = new Map<string, CheckAmountRule>();
+      for (const r of remoteState.checkAmountRules || []) {
+        if (r?.id && !deletedCheckRuleSet.has(r.id)) checkRuleMap.set(r.id, r);
+      }
+      for (const r of checkAmountRulesRef.current) {
+        if (!r?.id || deletedCheckRuleSet.has(r.id)) continue;
+        const prev = checkRuleMap.get(r.id);
+        if (!prev || (r.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          checkRuleMap.set(r.id, r);
+        }
+      }
+      const mergedCheckRules = Array.from(checkRuleMap.values()).sort(
+        (a, b) => a.amountCents - b.amountCents
+      );
+
+      // Merge 1099 contractor entries by ID
+      const deletedContractorSet = new Set<string>([
+        ...(remoteState.deletedContractor1099Ids || []),
+        ...Array.from(pendingDeletedContractorIdsRef.current),
+      ]);
+      const contractorMap = new Map<string, Contractor1099Expense>();
+      for (const c of remoteState.contractor1099Expenses || []) {
+        if (c?.id && !deletedContractorSet.has(c.id)) contractorMap.set(c.id, c);
+      }
+      for (const c of contractor1099Ref.current) {
+        if (!c?.id || deletedContractorSet.has(c.id)) continue;
+        const prev = contractorMap.get(c.id);
+        if (!prev || (c.updatedAt ?? 0) >= (prev.updatedAt ?? 0)) {
+          contractorMap.set(c.id, c);
+        }
+      }
+      const mergedContractors = Array.from(contractorMap.values()).sort(
+        (a, b) => b.year.localeCompare(a.year) || a.contractorName.localeCompare(b.contractorName)
+      );
+
+      // Merge bank transactions by ID, automatically repairing any misread PNC/single-column debits
       const btxMap = new Map<string, BankTransaction>();
       for (const t of remoteState.bankTransactions || []) {
         if (t?.id && !deletedBankTxSet.has(t.id) && !deletedStatementSet.has(t.statementId)) {
@@ -725,8 +810,13 @@ export default function App() {
           btxMap.set(t.id, t);
         }
       }
-      const mergedBankTxs = matchBankTransactionsToReceipts(
+      const repaired = repairMiscategorizedBankTransactions(
         Array.from(btxMap.values()),
+        mergedCheckRules,
+        mergedRules
+      );
+      const mergedBankTxs = matchBankTransactionsToReceipts(
+        repaired.transactions,
         verifiedRows
       ).transactions.sort((a, b) => {
         const da = a.date || "9999-99-99";
@@ -735,13 +825,15 @@ export default function App() {
         return a.pageNumber - b.pageNumber;
       });
 
-      if (options?.isRemoteSource) {
+      if (options?.isRemoteSource && repaired.repairedCount === 0 && repaired.ruleAppliedCount === 0) {
         lastSyncedDigestRef.current = computeSyncStateDigest(
           indexedPhotos,
           verifiedRows,
           mergedRules,
           mergedStatements,
-          mergedBankTxs
+          mergedBankTxs,
+          mergedCheckRules,
+          mergedContractors
         );
       }
       vendorRulesRef.current = mergedRules;
@@ -749,11 +841,15 @@ export default function App() {
       rowsRef.current = verifiedRows;
       bankStatementsRef.current = mergedStatements;
       bankTransactionsRef.current = mergedBankTxs;
+      checkAmountRulesRef.current = mergedCheckRules;
+      contractor1099Ref.current = mergedContractors;
       setVendorRules(mergedRules);
       setPhotos(indexedPhotos);
       setRows(verifiedRows);
       setBankStatements(mergedStatements);
       setBankTransactions(mergedBankTxs);
+      setCheckAmountRules(mergedCheckRules);
+      setContractor1099Expenses(mergedContractors);
       setTotalReceiptsFound(verifiedRows.length);
 
       const recent = verifiedRows
@@ -773,10 +869,14 @@ export default function App() {
         vendorRules: mergedRules,
         statements: mergedStatements,
         bankTransactions: mergedBankTxs,
+        checkAmountRules: mergedCheckRules,
+        contractor1099Expenses: mergedContractors,
         deletedPhotoIds: Array.from(deletedPhotoSet),
         deletedRowIds: Array.from(deletedRowSet),
         deletedStatementIds: Array.from(deletedStatementSet),
         deletedBankTxIds: Array.from(deletedBankTxSet),
+        deletedCheckAmountRuleIds: Array.from(deletedCheckRuleSet),
+        deletedContractor1099Ids: Array.from(deletedContractorSet),
       });
     },
     []
@@ -805,12 +905,16 @@ export default function App() {
         const currentRules = vendorRulesRef.current;
         const currentStatements = bankStatementsRef.current;
         const currentBankTxs = bankTransactionsRef.current;
+        const currentCheckRules = checkAmountRulesRef.current;
+        const currentContractors = contractor1099Ref.current;
         const syncedDigest = computeSyncStateDigest(
           currentPhotos,
           currentRows,
           currentRules,
           currentStatements,
-          currentBankTxs
+          currentBankTxs,
+          currentCheckRules,
+          currentContractors
         );
 
         await saveLocalSessionSnapshot({
@@ -820,10 +924,14 @@ export default function App() {
           vendorRules: currentRules,
           statements: currentStatements,
           bankTransactions: currentBankTxs,
+          checkAmountRules: currentCheckRules,
+          contractor1099Expenses: currentContractors,
           deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
           deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
           deletedStatementIds: Array.from(pendingDeletedStatementIdsRef.current),
           deletedBankTxIds: Array.from(pendingDeletedBankTxIdsRef.current),
+          deletedCheckAmountRuleIds: Array.from(pendingDeletedCheckRuleIdsRef.current),
+          deletedContractor1099Ids: Array.from(pendingDeletedContractorIdsRef.current),
         });
 
         const removePhotoIds = Array.from(pendingDeletedPhotoIdsRef.current);
@@ -831,6 +939,8 @@ export default function App() {
         const removeRuleKeys = Array.from(pendingDeletedRuleKeysRef.current);
         const removeStatementIds = Array.from(pendingDeletedStatementIdsRef.current);
         const removeBankTxIds = Array.from(pendingDeletedBankTxIdsRef.current);
+        const removeCheckAmountRuleIds = Array.from(pendingDeletedCheckRuleIdsRef.current);
+        const removeContractor1099Ids = Array.from(pendingDeletedContractorIdsRef.current);
 
         // Push fast state metadata & rows in parallel with pending photo binary uploads
         const photosToUpload = currentPhotos.filter(
@@ -858,32 +968,30 @@ export default function App() {
             vendorRules: currentRules,
             statements: currentStatements,
             bankTransactions: currentBankTxs,
+            checkAmountRules: currentCheckRules,
+            contractor1099Expenses: currentContractors,
             removePhotoIds: removePhotoIds.length > 0 ? removePhotoIds : undefined,
             removeRowIds: removeRowIds.length > 0 ? removeRowIds : undefined,
             removeRuleKeys: removeRuleKeys.length > 0 ? removeRuleKeys : undefined,
             removeStatementIds: removeStatementIds.length > 0 ? removeStatementIds : undefined,
             removeBankTxIds: removeBankTxIds.length > 0 ? removeBankTxIds : undefined,
+            removeCheckAmountRuleIds:
+              removeCheckAmountRuleIds.length > 0 ? removeCheckAmountRuleIds : undefined,
+            removeContractor1099Ids:
+              removeContractor1099Ids.length > 0 ? removeContractor1099Ids : undefined,
           }),
           uploadBlobsTask,
         ]);
 
         if (serverResult) {
           persistedOk = true;
-          for (const id of removePhotoIds) {
-            pendingDeletedPhotoIdsRef.current.delete(id);
-          }
-          for (const id of removeRowIds) {
-            pendingDeletedRowIdsRef.current.delete(id);
-          }
-          for (const k of removeRuleKeys) {
-            pendingDeletedRuleKeysRef.current.delete(k);
-          }
-          for (const id of removeStatementIds) {
-            pendingDeletedStatementIdsRef.current.delete(id);
-          }
-          for (const id of removeBankTxIds) {
-            pendingDeletedBankTxIdsRef.current.delete(id);
-          }
+          for (const id of removePhotoIds) pendingDeletedPhotoIdsRef.current.delete(id);
+          for (const id of removeRowIds) pendingDeletedRowIdsRef.current.delete(id);
+          for (const k of removeRuleKeys) pendingDeletedRuleKeysRef.current.delete(k);
+          for (const id of removeStatementIds) pendingDeletedStatementIdsRef.current.delete(id);
+          for (const id of removeBankTxIds) pendingDeletedBankTxIdsRef.current.delete(id);
+          for (const id of removeCheckAmountRuleIds) pendingDeletedCheckRuleIdsRef.current.delete(id);
+          for (const id of removeContractor1099Ids) pendingDeletedContractorIdsRef.current.delete(id);
 
           serverVersionRef.current = serverResult.version;
 
@@ -892,7 +1000,9 @@ export default function App() {
             rowsRef.current,
             vendorRulesRef.current,
             bankStatementsRef.current,
-            bankTransactionsRef.current
+            bankTransactionsRef.current,
+            checkAmountRulesRef.current,
+            contractor1099Ref.current
           );
           if (nowDigest !== syncedDigest) {
             queuedSyncAfterFinishRef.current = true;
@@ -900,7 +1010,6 @@ export default function App() {
             lastSyncedDigestRef.current = syncedDigest;
           }
 
-          // Only merge if the server actually holds receipts/photos/statements added externally that we don't have locally
           const localPhotoIds = new Set(photosRef.current.map((p) => p.id));
           const localRowIds = new Set(rowsRef.current.map((r) => r.id));
           const localStmtIds = new Set(bankStatementsRef.current.map((s) => s.id));
@@ -945,10 +1054,14 @@ export default function App() {
               vendorRules: vendorRulesRef.current,
               statements: bankStatementsRef.current,
               bankTransactions: bankTransactionsRef.current,
+              checkAmountRules: checkAmountRulesRef.current,
+              contractor1099Expenses: contractor1099Ref.current,
               deletedPhotoIds: serverResult.deletedPhotoIds,
               deletedRowIds: serverResult.deletedRowIds,
               deletedStatementIds: serverResult.deletedStatementIds,
               deletedBankTxIds: serverResult.deletedBankTxIds,
+              deletedCheckAmountRuleIds: serverResult.deletedCheckAmountRuleIds,
+              deletedContractor1099Ids: serverResult.deletedContractor1099Ids,
             });
           }
         }
@@ -1021,10 +1134,14 @@ export default function App() {
               vendorRules: localSnap.vendorRules,
               statements: localSnap.statements || [],
               bankTransactions: localSnap.bankTransactions || [],
+              checkAmountRules: localSnap.checkAmountRules || [],
+              contractor1099Expenses: localSnap.contractor1099Expenses || [],
               deletedPhotoIds: localSnap.deletedPhotoIds,
               deletedRowIds: localSnap.deletedRowIds,
               deletedStatementIds: localSnap.deletedStatementIds || [],
               deletedBankTxIds: localSnap.deletedBankTxIds || [],
+              deletedCheckAmountRuleIds: localSnap.deletedCheckAmountRuleIds || [],
+              deletedContractor1099Ids: localSnap.deletedContractor1099Ids || [],
             },
             { isRemoteSource: false, localPhotoLookup }
           );
@@ -1097,11 +1214,22 @@ export default function App() {
       rows,
       vendorRules,
       bankStatements,
-      bankTransactions
+      bankTransactions,
+      checkAmountRules,
+      contractor1099Expenses
     );
     if (digest === lastSyncedDigestRef.current) return;
     schedulePersistenceSync(350);
-  }, [photos, rows, vendorRules, bankStatements, bankTransactions, schedulePersistenceSync]);
+  }, [
+    photos,
+    rows,
+    vendorRules,
+    bankStatements,
+    bankTransactions,
+    checkAmountRules,
+    contractor1099Expenses,
+    schedulePersistenceSync,
+  ]);
 
   // Poll shared server store periodically & on window focus so uploads from other browsers/logins appear automatically
   useEffect(() => {
@@ -3590,8 +3718,13 @@ export default function App() {
         };
       });
 
-      const allTxs = matchBankTransactionsToReceipts(
+      const repaired = repairMiscategorizedBankTransactions(
         [...existingKeptTxs, ...mergedNewTxs],
+        checkAmountRulesRef.current,
+        vendorRulesRef.current
+      );
+      const allTxs = matchBankTransactionsToReceipts(
+        repaired.transactions,
         rowsRef.current
       ).transactions.sort((a, b) => {
         const da = a.date || "9999-99-99";
@@ -3609,6 +3742,30 @@ export default function App() {
       setBankStatements(nextStmts);
       setBankTransactions(allTxs);
       void flushPersistNow();
+
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        setDbSync((prev) => ({ ...prev, status: "syncing", message: "Saving to Firestore…" }));
+        void syncBankDataToFirestore(uid, {
+          statements: results.map((r) => ({ ...r.statement, updatedAt: now })),
+          bankTransactions: allTxs.filter((t) => replacedStmtIds.has(t.statementId)),
+        })
+          .then((count) => {
+            setDbSync((prev) => ({
+              ...prev,
+              status: "synced",
+              message: `Synced ${count} records to Firestore`,
+              lastSyncedAt: Date.now(),
+            }));
+          })
+          .catch((err) => {
+            setDbSync((prev) => ({
+              ...prev,
+              status: "error",
+              message: err instanceof Error ? err.message : "Firestore sync failed",
+            }));
+          });
+      }
     },
     [flushPersistNow]
   );
@@ -3770,6 +3927,12 @@ export default function App() {
       bankTransactionsRef.current = nextTxs;
       setBankTransactions(nextTxs);
       schedulePersistenceSync(250);
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void syncBankDataToFirestore(uid, {
+          bankTransactions: nextTxs.filter((t) => t.id === txId || (shouldLearn && vendorKey && normalizeVendorKey(t.merchant) === vendorKey)),
+        }).catch(() => {});
+      }
     },
     [schedulePersistenceSync]
   );
@@ -3790,6 +3953,12 @@ export default function App() {
       bankTransactionsRef.current = nextTxs;
       setBankTransactions(nextTxs);
       schedulePersistenceSync(250);
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void syncBankDataToFirestore(uid, {
+          bankTransactions: nextTxs.filter((t) => idSet.has(t.id)),
+        }).catch(() => {});
+      }
     },
     [schedulePersistenceSync]
   );
@@ -3812,9 +3981,263 @@ export default function App() {
       setBankStatements(nextStmts);
       setBankTransactions(nextTxs);
       void flushPersistNow();
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void deleteStatementCascadeInFirestore(uid, statementId, removedTxIds).catch(() => {});
+      }
     },
     [flushPersistNow]
   );
+
+  const handleRepairMisreadDebits = useCallback(() => {
+    const res = repairMiscategorizedBankTransactions(
+      bankTransactionsRef.current,
+      checkAmountRulesRef.current,
+      vendorRulesRef.current
+    );
+    if (res.changedIds.size === 0) return;
+    bankTransactionsRef.current = res.transactions;
+    setBankTransactions(res.transactions);
+    setBankParseStatusText(
+      `Fixed ${res.repairedCount} misread debit/withdrawal row(s)${res.ruleAppliedCount > 0 ? ` and applied ${res.ruleAppliedCount} check amount rule(s)` : ""}.`
+    );
+    setBankParseError(null);
+    void flushPersistNow();
+    const uid = firebaseUidRef.current;
+    if (uid) {
+      const changed = res.transactions.filter((t) => res.changedIds.has(t.id));
+      void syncBankDataToFirestore(uid, { bankTransactions: changed }).catch(() => {});
+    }
+  }, [flushPersistNow]);
+
+  const handleUpsertCheckAmountRule = useCallback(
+    (ruleInput: Omit<CheckAmountRule, "id" | "updatedAt"> & { id?: string }) => {
+      const now = Date.now();
+      const id =
+        ruleInput.id ||
+        `chkrule_${ruleInput.amountCents}_${ruleInput.matchType}`;
+      pendingDeletedCheckRuleIdsRef.current.delete(id);
+      const savedRule: CheckAmountRule = {
+        ...ruleInput,
+        id,
+        updatedAt: now,
+      };
+      const nextRules = [
+        ...checkAmountRulesRef.current.filter(
+          (r) => r.id !== id && !(r.amountCents === savedRule.amountCents && r.matchType === savedRule.matchType)
+        ),
+        savedRule,
+      ].sort((a, b) => a.amountCents - b.amountCents);
+      checkAmountRulesRef.current = nextRules;
+      setCheckAmountRules(nextRules);
+
+      const applied = applyCheckAmountRules(bankTransactionsRef.current, nextRules);
+      bankTransactionsRef.current = applied.transactions;
+      setBankTransactions(applied.transactions);
+      void flushPersistNow();
+
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void syncBankDataToFirestore(uid, {
+          checkAmountRules: [savedRule],
+          bankTransactions: applied.changedCount > 0 ? applied.transactions : undefined,
+        }).catch(() => {});
+      }
+    },
+    [flushPersistNow]
+  );
+
+  const handleDeleteCheckAmountRule = useCallback(
+    (ruleId: string) => {
+      pendingDeletedCheckRuleIdsRef.current.add(ruleId);
+      const nextRules = checkAmountRulesRef.current.filter((r) => r.id !== ruleId);
+      checkAmountRulesRef.current = nextRules;
+      setCheckAmountRules(nextRules);
+      void flushPersistNow();
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void deleteFirestoreDoc(uid, "checkAmountRules", ruleId).catch(() => {});
+      }
+    },
+    [flushPersistNow]
+  );
+
+  const handleApplyAllCheckRules = useCallback(() => {
+    const applied = applyCheckAmountRules(
+      bankTransactionsRef.current,
+      checkAmountRulesRef.current
+    );
+    if (applied.changedCount === 0) return;
+    bankTransactionsRef.current = applied.transactions;
+    setBankTransactions(applied.transactions);
+    void flushPersistNow();
+    const uid = firebaseUidRef.current;
+    if (uid) {
+      void syncBankDataToFirestore(uid, {
+        bankTransactions: applied.transactions,
+      }).catch(() => {});
+    }
+  }, [flushPersistNow]);
+
+  const handleUpsertContractor1099 = useCallback(
+    (entryInput: Omit<Contractor1099Expense, "id" | "updatedAt"> & { id?: string }) => {
+      const now = Date.now();
+      const id =
+        entryInput.id ||
+        `c1099_${entryInput.year}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      pendingDeletedContractorIdsRef.current.delete(id);
+      const saved: Contractor1099Expense = {
+        ...entryInput,
+        id,
+        updatedAt: now,
+      };
+      const next = [
+        ...contractor1099Ref.current.filter((c) => c.id !== id),
+        saved,
+      ].sort((a, b) => b.year.localeCompare(a.year) || a.contractorName.localeCompare(b.contractorName));
+      contractor1099Ref.current = next;
+      setContractor1099Expenses(next);
+      void flushPersistNow();
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void syncBankDataToFirestore(uid, {
+          contractor1099Expenses: [saved],
+        }).catch(() => {});
+      }
+    },
+    [flushPersistNow]
+  );
+
+  const handleDeleteContractor1099 = useCallback(
+    (entryId: string) => {
+      pendingDeletedContractorIdsRef.current.add(entryId);
+      const next = contractor1099Ref.current.filter((c) => c.id !== entryId);
+      contractor1099Ref.current = next;
+      setContractor1099Expenses(next);
+      void flushPersistNow();
+      const uid = firebaseUidRef.current;
+      if (uid) {
+        void deleteFirestoreDoc(uid, "contractor1099Expenses", entryId).catch(() => {});
+      }
+    },
+    [flushPersistNow]
+  );
+
+  const handleManualDbSync = useCallback(async () => {
+    const uid = firebaseUidRef.current;
+    if (!uid) return;
+    setDbSync((prev) => ({ ...prev, status: "syncing", message: "Syncing to Firestore…" }));
+    try {
+      const written = await syncBankDataToFirestore(uid, {
+        statements: bankStatementsRef.current,
+        bankTransactions: bankTransactionsRef.current,
+        checkAmountRules: checkAmountRulesRef.current,
+        contractor1099Expenses: contractor1099Ref.current,
+      });
+      setDbSync((prev) => ({
+        ...prev,
+        status: "synced",
+        message: `Synced ${written} record(s) to Firestore`,
+        lastSyncedAt: Date.now(),
+      }));
+    } catch (err) {
+      setDbSync((prev) => ({
+        ...prev,
+        status: "error",
+        message: err instanceof Error ? err.message : "Failed to sync to Firestore",
+      }));
+    }
+  }, []);
+
+  const handleSignInDbSync = useCallback(async () => {
+    try {
+      setDbSync((prev) => ({ ...prev, status: "syncing", message: "Signing in…" }));
+      await signInSimpleGoogle();
+    } catch (err) {
+      setDbSync((prev) => ({
+        ...prev,
+        status: "error",
+        message: err instanceof Error ? err.message : "Sign-in cancelled or failed",
+      }));
+    }
+  }, []);
+
+  // Subscribe to Firebase Auth & hydrate bank data from Firestore on sign-in
+  useEffect(() => {
+    const unsub = subscribeFirebaseUser((user) => {
+      if (!user) {
+        firebaseUidRef.current = null;
+        setDbSync({ userEmail: null, status: "idle", message: null, lastSyncedAt: null });
+        return;
+      }
+      firebaseUidRef.current = user.uid;
+      setDbSync({
+        userEmail: user.email || "Google User",
+        status: "syncing",
+        message: "Loading from Firestore…",
+        lastSyncedAt: null,
+      });
+      void (async () => {
+        try {
+          await testFirestoreConnection();
+          const remote = await loadBankDataFromFirestore(user.uid);
+          applyMergedSessionToState(
+            {
+              version: serverVersionRef.current,
+              updatedAt: Date.now(),
+              photos: photosRef.current.map(photoToPersistedMeta),
+              rows: rowsRef.current,
+              vendorRules: vendorRulesRef.current,
+              statements: remote.statements,
+              bankTransactions: remote.bankTransactions,
+              checkAmountRules: remote.checkAmountRules,
+              contractor1099Expenses: remote.contractor1099Expenses,
+              deletedPhotoIds: Array.from(pendingDeletedPhotoIdsRef.current),
+              deletedRowIds: Array.from(pendingDeletedRowIdsRef.current),
+              deletedStatementIds: Array.from(pendingDeletedStatementIdsRef.current),
+              deletedBankTxIds: Array.from(pendingDeletedBankTxIdsRef.current),
+              deletedCheckAmountRuleIds: Array.from(pendingDeletedCheckRuleIdsRef.current),
+              deletedContractor1099Ids: Array.from(pendingDeletedContractorIdsRef.current),
+            },
+            { isRemoteSource: false }
+          );
+
+          // Push any local-only records up to Firestore
+          const remoteStmtIds = new Set(remote.statements.map((s) => s.id));
+          const remoteTxIds = new Set(remote.bankTransactions.map((t) => t.id));
+          const remoteRuleIds = new Set(remote.checkAmountRules.map((r) => r.id));
+          const remoteC1099Ids = new Set(remote.contractor1099Expenses.map((c) => c.id));
+          const pushStmts = bankStatementsRef.current.filter((s) => !remoteStmtIds.has(s.id));
+          const pushTxs = bankTransactionsRef.current.filter((t) => !remoteTxIds.has(t.id));
+          const pushRules = checkAmountRulesRef.current.filter((r) => !remoteRuleIds.has(r.id));
+          const pushC1099 = contractor1099Ref.current.filter((c) => !remoteC1099Ids.has(c.id));
+          if (pushStmts.length || pushTxs.length || pushRules.length || pushC1099.length) {
+            await syncBankDataToFirestore(user.uid, {
+              statements: pushStmts,
+              bankTransactions: pushTxs,
+              checkAmountRules: pushRules,
+              contractor1099Expenses: pushC1099,
+            });
+          }
+
+          setDbSync({
+            userEmail: user.email || "Google User",
+            status: "synced",
+            message: `Loaded ${remote.bankTransactions.length} bank item(s) & ${remote.contractor1099Expenses.length} 1099 entry(s)`,
+            lastSyncedAt: Date.now(),
+          });
+        } catch (err) {
+          setDbSync({
+            userEmail: user.email || "Google User",
+            status: "error",
+            message: err instanceof Error ? err.message : "Firestore sync failed",
+            lastSyncedAt: null,
+          });
+        }
+      })();
+    });
+    return () => unsub();
+  }, [applyMergedSessionToState]);
 
   const handleNewPile = useCallback(() => {
     pipelineRunIdRef.current++;
@@ -3920,6 +4343,17 @@ export default function App() {
           initialSaasTab={initialResultsTab}
           bankStatements={bankStatements}
           bankTransactions={bankTransactions}
+          checkAmountRules={checkAmountRules}
+          contractor1099Expenses={contractor1099Expenses}
+          dbSync={dbSync}
+          onSignInDbSync={handleSignInDbSync}
+          onManualDbSync={handleManualDbSync}
+          onRepairMisreadDebits={handleRepairMisreadDebits}
+          onUpsertCheckAmountRule={handleUpsertCheckAmountRule}
+          onDeleteCheckAmountRule={handleDeleteCheckAmountRule}
+          onApplyAllCheckRules={handleApplyAllCheckRules}
+          onUpsertContractor1099={handleUpsertContractor1099}
+          onDeleteContractor1099={handleDeleteContractor1099}
           isParsingBankStatements={isParsingBankStatements}
           bankParseStatusText={bankParseStatusText}
           bankParseWarnings={bankParseWarnings}

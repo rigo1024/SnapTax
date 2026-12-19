@@ -1,0 +1,292 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isEmailVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is number);
+    }
+
+    function isValidCategory(val) {
+      return val in [
+        'Meals',
+        'Fuel & Auto',
+        'Travel',
+        'Lodging',
+        'Supplies & Tools',
+        'Office & Utilities',
+        'Other'
+      ];
+    }
+
+    function isValidScheduleCLine(val) {
+      return val is int && val >= 6 && val <= 34;
+    }
+
+    function isValidBankStatement(data, userId) {
+      return data.keys().hasOnly([
+        'id', 'ownerId', 'fileName', 'bankName', 'accountName',
+        'accountNumberLast4', 'businessName', 'statementStart', 'statementEnd',
+        'statementYear', 'statementMonth', 'beginningBalance', 'endingBalance',
+        'summaryDepositsTotal', 'summaryDepositsCount',
+        'summaryWithdrawalsTotal', 'summaryWithdrawalsCount',
+        'extractedDepositsTotal', 'extractedDepositsCount',
+        'extractedWithdrawalsTotal', 'extractedWithdrawalsCount',
+        'reconciles', 'reconcileDelta', 'pageCount', 'txCount',
+        'parseMethod', 'uploadedAt', 'updatedAt',
+        'firestoreCreatedAt', 'firestoreUpdatedAt'
+      ])
+      && data.ownerId == userId
+      && isBoundedString(data.id, 128) && data.id.size() > 0
+      && isBoundedString(data.fileName, 260)
+      && isBoundedString(data.bankName, 120)
+      && isBoundedString(data.accountName, 120)
+      && isBoundedString(data.accountNumberLast4, 16)
+      && isBoundedString(data.businessName, 160)
+      && isOptionalBoundedString(data, 'statementStart', 20)
+      && isOptionalBoundedString(data, 'statementEnd', 20)
+      && isBoundedString(data.statementYear, 16)
+      && isBoundedString(data.statementMonth, 16)
+      && isOptionalNumber(data, 'beginningBalance')
+      && isOptionalNumber(data, 'endingBalance')
+      && isOptionalNumber(data, 'summaryDepositsTotal')
+      && isOptionalNumber(data, 'summaryDepositsCount')
+      && isOptionalNumber(data, 'summaryWithdrawalsTotal')
+      && isOptionalNumber(data, 'summaryWithdrawalsCount')
+      && data.extractedDepositsTotal is number
+      && data.extractedDepositsCount is number
+      && data.extractedWithdrawalsTotal is number
+      && data.extractedWithdrawalsCount is number
+      && data.reconciles is bool
+      && data.reconcileDelta is number && data.reconcileDelta >= 0
+      && data.pageCount is number && data.pageCount >= 0
+      && data.txCount is number && data.txCount >= 0
+      && data.parseMethod in ['local_pdf', 'ai_fallback']
+      && data.uploadedAt is number
+      && data.updatedAt is number
+      && data.firestoreUpdatedAt == request.time;
+    }
+
+    function isValidBankTransaction(data, userId) {
+      return data.keys().hasOnly([
+        'id', 'ownerId', 'statementId', 'statementFileName', 'pageNumber',
+        'date', 'monthKey', 'year', 'checkNumber', 'rawDescription',
+        'merchant', 'amount', 'direction', 'kind', 'category',
+        'scheduleCLine', 'runningBalance', 'includedInScheduleC',
+        'verified', 'needsReview', 'reviewReason', 'matchedReceiptRowId',
+        'note', 'updatedAt', 'firestoreCreatedAt', 'firestoreUpdatedAt'
+      ])
+      && data.ownerId == userId
+      && isBoundedString(data.id, 128) && data.id.size() > 0
+      && isBoundedString(data.statementId, 128) && data.statementId.size() > 0
+      && isBoundedString(data.statementFileName, 260)
+      && data.pageNumber is number && data.pageNumber >= 0 && data.pageNumber <= 2000
+      && isOptionalBoundedString(data, 'date', 20)
+      && isBoundedString(data.monthKey, 16)
+      && isBoundedString(data.year, 16)
+      && isOptionalBoundedString(data, 'checkNumber', 32)
+      && isBoundedString(data.rawDescription, 1200)
+      && isBoundedString(data.merchant, 200)
+      && data.amount is number && data.amount >= 0 && data.amount < 100000000
+      && data.direction in ['debit', 'credit']
+      && data.kind in ['expense', 'check', 'fee', 'deposit', 'refund', 'transfer', 'personal']
+      && isValidCategory(data.category)
+      && isValidScheduleCLine(data.scheduleCLine)
+      && isOptionalNumber(data, 'runningBalance')
+      && data.includedInScheduleC is bool
+      && data.verified is bool
+      && data.needsReview is bool
+      && isOptionalBoundedString(data, 'reviewReason', 400)
+      && isOptionalBoundedString(data, 'matchedReceiptRowId', 200)
+      && isBoundedString(data.note, 1000)
+      && data.updatedAt is number
+      && data.firestoreUpdatedAt == request.time;
+    }
+
+    function isValidCheckAmountRule(data, userId) {
+      return data.keys().hasOnly([
+        'id', 'ownerId', 'amountCents', 'label', 'category',
+        'scheduleCLine', 'includedInScheduleC', 'matchType', 'updatedAt',
+        'firestoreCreatedAt', 'firestoreUpdatedAt'
+      ])
+      && data.ownerId == userId
+      && isBoundedString(data.id, 128) && data.id.size() > 0
+      && data.amountCents is int && data.amountCents > 0 && data.amountCents < 10000000000
+      && isBoundedString(data.label, 160) && data.label.size() >= 1
+      && isValidCategory(data.category)
+      && isValidScheduleCLine(data.scheduleCLine)
+      && data.includedInScheduleC is bool
+      && data.matchType in ['check_only', 'any_debit']
+      && data.updatedAt is number
+      && data.firestoreUpdatedAt == request.time;
+    }
+
+    function isValidContractor1099(data, userId) {
+      return data.keys().hasOnly([
+        'id', 'ownerId', 'year', 'contractorName', 'roleOrService',
+        'tinLast4', 'amount', 'scheduleCLine', 'includedInScheduleC',
+        'verified', 'notes', 'updatedAt',
+        'firestoreCreatedAt', 'firestoreUpdatedAt'
+      ])
+      && data.ownerId == userId
+      && isBoundedString(data.id, 128) && data.id.size() > 0
+      && isBoundedString(data.year, 8) && data.year.matches('^[0-9]{4}$')
+      && isBoundedString(data.contractorName, 160) && data.contractorName.size() >= 1
+      && isBoundedString(data.roleOrService, 200)
+      && isBoundedString(data.tinLast4, 4)
+      && data.amount is number && data.amount >= 0 && data.amount < 100000000
+      && isValidScheduleCLine(data.scheduleCLine)
+      && data.includedInScheduleC is bool
+      && data.verified is bool
+      && isBoundedString(data.notes, 1000)
+      && data.updatedAt is number
+      && data.firestoreUpdatedAt == request.time;
+    }
+
+    // Owner-private subcollections
+    match /users/{userId} {
+      match /bankStatements/{statementId} {
+        allow get: if isOwner(userId) && isValidId(statementId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(statementId)
+          && request.resource.data.id == statementId
+          && request.resource.data.firestoreCreatedAt == request.time
+          && isValidBankStatement(request.resource.data, userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(statementId)
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.firestoreCreatedAt == resource.data.firestoreCreatedAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'fileName', 'bankName', 'accountName', 'accountNumberLast4',
+            'businessName', 'statementStart', 'statementEnd', 'statementYear',
+            'statementMonth', 'beginningBalance', 'endingBalance',
+            'summaryDepositsTotal', 'summaryDepositsCount',
+            'summaryWithdrawalsTotal', 'summaryWithdrawalsCount',
+            'extractedDepositsTotal', 'extractedDepositsCount',
+            'extractedWithdrawalsTotal', 'extractedWithdrawalsCount',
+            'reconciles', 'reconcileDelta', 'pageCount', 'txCount',
+            'parseMethod', 'uploadedAt', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          && isValidBankStatement(request.resource.data, userId);
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(statementId)
+          && resource.data.ownerId == request.auth.uid;
+      }
+
+      match /bankTransactions/{txId} {
+        allow get: if isOwner(userId) && isValidId(txId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(txId)
+          && request.resource.data.id == txId
+          && request.resource.data.firestoreCreatedAt == request.time
+          && isValidBankTransaction(request.resource.data, userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(txId)
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.firestoreCreatedAt == resource.data.firestoreCreatedAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'statementId', 'statementFileName', 'pageNumber', 'date', 'monthKey',
+            'year', 'checkNumber', 'rawDescription', 'merchant', 'amount',
+            'direction', 'kind', 'category', 'scheduleCLine', 'runningBalance',
+            'includedInScheduleC', 'verified', 'needsReview', 'reviewReason',
+            'matchedReceiptRowId', 'note', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          && isValidBankTransaction(request.resource.data, userId);
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(txId)
+          && resource.data.ownerId == request.auth.uid;
+      }
+
+      match /checkAmountRules/{ruleId} {
+        allow get: if isOwner(userId) && isValidId(ruleId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(ruleId)
+          && request.resource.data.id == ruleId
+          && request.resource.data.firestoreCreatedAt == request.time
+          && isValidCheckAmountRule(request.resource.data, userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(ruleId)
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.firestoreCreatedAt == resource.data.firestoreCreatedAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'amountCents', 'label', 'category', 'scheduleCLine',
+            'includedInScheduleC', 'matchType', 'updatedAt', 'firestoreUpdatedAt'
+          ])
+          && isValidCheckAmountRule(request.resource.data, userId);
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(ruleId)
+          && resource.data.ownerId == request.auth.uid;
+      }
+
+      match /contractor1099Expenses/{entryId} {
+        allow get: if isOwner(userId) && isValidId(entryId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(entryId)
+          && request.resource.data.id == entryId
+          && request.resource.data.firestoreCreatedAt == request.time
+          && isValidContractor1099(request.resource.data, userId);
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(entryId)
+          && resource.data.ownerId == request.auth.uid
+          && request.resource.data.ownerId == resource.data.ownerId
+          && request.resource.data.id == resource.data.id
+          && request.resource.data.firestoreCreatedAt == resource.data.firestoreCreatedAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'year', 'contractorName', 'roleOrService', 'tinLast4', 'amount',
+            'scheduleCLine', 'includedInScheduleC', 'verified', 'notes',
+            'updatedAt', 'firestoreUpdatedAt'
+          ])
+          && isValidContractor1099(request.resource.data, userId);
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(entryId)
+          && resource.data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

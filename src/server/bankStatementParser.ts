@@ -2,6 +2,7 @@ import crypto from "crypto";
 import type { BankStatementDoc, BankTransaction } from "../types.ts";
 import {
   classifyBankTransaction,
+  inferBankTxDirection,
   type VendorCategoryRuleMap,
 } from "../utils/categorizer.ts";
 
@@ -557,13 +558,20 @@ export async function parseBankStatementPdfLocally(
         continue;
       }
 
-      // Section hint tracking for single-column bank PDFs
-      if (/^deposits?\s+and\s+(?:other\s+)?(?:additions?|credits?)/i.test(lower)) {
+      // Section hint tracking for single-column bank PDFs (BBVA, PNC, Chase, Wells Fargo, etc.)
+      if (
+        /^deposits?\s+and\s+(?:other\s+)?(?:additions?|credits?)/i.test(lower) ||
+        /^additions?\s+and\s+deposits?/i.test(lower)
+      ) {
         flushTx();
         sectionDirectionHint = "credit";
         continue;
       }
-      if (/^withdrawals?\s+and\s+(?:other\s+)?(?:debits?|subtractions?)/i.test(lower)) {
+      if (
+        /^(?:banking\/)?(?:debit\s+card\s+)?withdrawals?\s+and\s+(?:other\s+)?(?:debits?|subtractions?|purchases?)/i.test(lower) ||
+        /^checks?\s+and\s+(?:substitute\s+checks?|other\s+debits?)/i.test(lower) ||
+        /^other\s+(?:withdrawals?|debits?)/i.test(lower)
+      ) {
         flushTx();
         sectionDirectionHint = "debit";
         continue;
@@ -761,7 +769,21 @@ export async function parseBankStatementPdfLocally(
 
     if (!direction || amount <= 0) continue;
 
-    if (direction === "credit") {
+    const descForInference =
+      rawDescription || (raw.checkNumber ? `CHECK #${raw.checkNumber}` : "Bank Transaction");
+    // Override wrong sign from single-column statements when description clearly indicates a debit/purchase or credit/deposit
+    direction = inferBankTxDirection(descForInference, direction, raw.checkNumber);
+
+    const resolvedDate = resolveTxDate(raw.dateToken, meta.statementStart, meta.statementEnd);
+    const classification = classifyBankTransaction({
+      rawDescription: descForInference,
+      direction,
+      checkNumber: raw.checkNumber,
+      customRules,
+    });
+    const finalDirection = classification.direction;
+
+    if (finalDirection === "credit") {
       extractedDepositsCount += 1;
       extractedDepositsTotal += amount;
     } else {
@@ -769,15 +791,7 @@ export async function parseBankStatementPdfLocally(
       extractedWithdrawalsTotal += amount;
     }
 
-    const resolvedDate = resolveTxDate(raw.dateToken, meta.statementStart, meta.statementEnd);
-    const classification = classifyBankTransaction({
-      rawDescription: rawDescription || (raw.checkNumber ? `CHECK #${raw.checkNumber}` : "Bank Transaction"),
-      direction,
-      checkNumber: raw.checkNumber,
-      customRules,
-    });
-
-    const baseKey = `${meta.statementId}|${resolvedDate.date}|${raw.checkNumber || ""}|${direction}|${amount.toFixed(2)}|${rawDescription.slice(0, 48)}`;
+    const baseKey = `${meta.statementId}|${resolvedDate.date}|${raw.checkNumber || ""}|${finalDirection}|${amount.toFixed(2)}|${rawDescription.slice(0, 48)}`;
     const occ = (seenOccurrence.get(baseKey) ?? 0) + 1;
     seenOccurrence.set(baseKey, occ);
     const txId = `btx_${crypto
@@ -798,7 +812,7 @@ export async function parseBankStatementPdfLocally(
       rawDescription: rawDescription || (raw.checkNumber ? `CHECK CLEARED #${raw.checkNumber}` : "Bank Transaction"),
       merchant: classification.merchant,
       amount,
-      direction,
+      direction: finalDirection,
       kind: classification.kind,
       category: classification.category,
       scheduleCLine: classification.scheduleCLine,

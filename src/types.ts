@@ -333,6 +333,31 @@ export interface BankTransaction {
   updatedAt: number;
 }
 
+export interface CheckAmountRule {
+  id: string;
+  amountCents: number; // Exact USD amount in cents (e.g. 85000 for $850.00)
+  label: string; // e.g. "Office Rent"
+  category: ReceiptCategory;
+  scheduleCLine: number; // e.g. 21 for Office Rent/Lease
+  includedInScheduleC: boolean;
+  matchType: "check_only" | "any_debit";
+  updatedAt: number;
+}
+
+export interface Contractor1099Expense {
+  id: string;
+  year: string; // YYYY (e.g. "2021")
+  contractorName: string;
+  roleOrService: string;
+  tinLast4: string; // Last 4 digits only (never store full SSN/EIN)
+  amount: number; // Positive USD total paid for that tax year
+  scheduleCLine: number; // Default 10 (Contract Labor) or 29 (Wages)
+  includedInScheduleC: boolean;
+  verified: boolean;
+  notes: string;
+  updatedAt: number;
+}
+
 export interface PersistedSessionState {
   version: number;
   updatedAt: number;
@@ -349,10 +374,14 @@ export interface PersistedSessionState {
   >;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
   deletedPhotoIds?: string[];
   deletedRowIds?: string[];
   deletedStatementIds?: string[];
   deletedBankTxIds?: string[];
+  deletedCheckAmountRuleIds?: string[];
+  deletedContractor1099Ids?: string[];
 }
 
 export interface FailedBatchInfo {

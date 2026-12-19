@@ -1,0 +1,202 @@
+{
+  "entities": {
+    "BankStatement": {
+      "title": "BankStatement",
+      "description": "Uploaded bank statement PDF metadata and reconciliation totals.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Deterministic statement ID." },
+        "ownerId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "fileName": { "type": "string", "description": "Uploaded PDF filename." },
+        "bankName": { "type": "string", "description": "Detected bank name (e.g., BBVA, PNC Bank)." },
+        "accountName": { "type": "string", "description": "Account display name." },
+        "accountNumberLast4": { "type": "string", "description": "Last 4 digits of account number only." },
+        "businessName": { "type": "string", "description": "Business name on statement." },
+        "statementStart": { "type": "string", "description": "YYYY-MM-DD start date or empty string." },
+        "statementEnd": { "type": "string", "description": "YYYY-MM-DD end date or empty string." },
+        "statementYear": { "type": "string", "description": "Tax year string." },
+        "statementMonth": { "type": "string", "description": "YYYY-MM month string." },
+        "beginningBalance": { "type": "number", "description": "Optional beginning balance." },
+        "endingBalance": { "type": "number", "description": "Optional ending balance." },
+        "summaryDepositsTotal": { "type": "number", "description": "Optional printed deposits total." },
+        "summaryDepositsCount": { "type": "number", "description": "Optional printed deposits count." },
+        "summaryWithdrawalsTotal": { "type": "number", "description": "Optional printed withdrawals total." },
+        "summaryWithdrawalsCount": { "type": "number", "description": "Optional printed withdrawals count." },
+        "extractedDepositsTotal": { "type": "number", "description": "Sum of extracted credit rows." },
+        "extractedDepositsCount": { "type": "number", "description": "Count of extracted credit rows." },
+        "extractedWithdrawalsTotal": { "type": "number", "description": "Sum of extracted debit rows." },
+        "extractedWithdrawalsCount": { "type": "number", "description": "Count of extracted debit rows." },
+        "reconciles": { "type": "boolean", "description": "Whether extracted totals match printed summary." },
+        "reconcileDelta": { "type": "number", "description": "Absolute difference in USD." },
+        "pageCount": { "type": "number", "description": "Number of PDF pages." },
+        "txCount": { "type": "number", "description": "Count of parsed line items." },
+        "parseMethod": { "type": "string", "enum": ["local_pdf", "ai_fallback"] },
+        "uploadedAt": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "firestoreCreatedAt": { "type": "string", "format": "date-time" },
+        "firestoreUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "fileName",
+        "bankName",
+        "accountName",
+        "accountNumberLast4",
+        "businessName",
+        "statementYear",
+        "statementMonth",
+        "extractedDepositsTotal",
+        "extractedDepositsCount",
+        "extractedWithdrawalsTotal",
+        "extractedWithdrawalsCount",
+        "reconciles",
+        "reconcileDelta",
+        "pageCount",
+        "txCount",
+        "parseMethod",
+        "uploadedAt",
+        "updatedAt"
+      ]
+    },
+    "BankTransaction": {
+      "title": "BankTransaction",
+      "description": "Individual parsed bank statement line item with Schedule C deduction mapping.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "statementId": { "type": "string" },
+        "statementFileName": { "type": "string" },
+        "pageNumber": { "type": "number" },
+        "date": { "type": "string" },
+        "monthKey": { "type": "string" },
+        "year": { "type": "string" },
+        "checkNumber": { "type": "string" },
+        "rawDescription": { "type": "string" },
+        "merchant": { "type": "string" },
+        "amount": { "type": "number" },
+        "direction": { "type": "string", "enum": ["debit", "credit"] },
+        "kind": { "type": "string", "enum": ["expense", "check", "fee", "deposit", "refund", "transfer", "personal"] },
+        "category": { "type": "string", "enum": ["Meals", "Fuel & Auto", "Travel", "Lodging", "Supplies & Tools", "Office & Utilities", "Other"] },
+        "scheduleCLine": { "type": "number" },
+        "runningBalance": { "type": "number" },
+        "includedInScheduleC": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "needsReview": { "type": "boolean" },
+        "reviewReason": { "type": "string" },
+        "matchedReceiptRowId": { "type": "string" },
+        "note": { "type": "string" },
+        "updatedAt": { "type": "number" },
+        "firestoreCreatedAt": { "type": "string", "format": "date-time" },
+        "firestoreUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "statementId",
+        "statementFileName",
+        "pageNumber",
+        "monthKey",
+        "year",
+        "rawDescription",
+        "merchant",
+        "amount",
+        "direction",
+        "kind",
+        "category",
+        "scheduleCLine",
+        "includedInScheduleC",
+        "verified",
+        "needsReview",
+        "note",
+        "updatedAt"
+      ]
+    },
+    "CheckAmountRule": {
+      "title": "CheckAmountRule",
+      "description": "User rule matching recurring checks or debits by exact USD cent amount.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "amountCents": { "type": "number" },
+        "label": { "type": "string" },
+        "category": { "type": "string", "enum": ["Meals", "Fuel & Auto", "Travel", "Lodging", "Supplies & Tools", "Office & Utilities", "Other"] },
+        "scheduleCLine": { "type": "number" },
+        "includedInScheduleC": { "type": "boolean" },
+        "matchType": { "type": "string", "enum": ["check_only", "any_debit"] },
+        "updatedAt": { "type": "number" },
+        "firestoreCreatedAt": { "type": "string", "format": "date-time" },
+        "firestoreUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "amountCents",
+        "label",
+        "category",
+        "scheduleCLine",
+        "includedInScheduleC",
+        "matchType",
+        "updatedAt"
+      ]
+    },
+    "Contractor1099Expense": {
+      "title": "Contractor1099Expense",
+      "description": "Annual 1099 contractor / non-employee compensation deduction entry (TIN last 4 only).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "ownerId": { "type": "string" },
+        "year": { "type": "string" },
+        "contractorName": { "type": "string" },
+        "roleOrService": { "type": "string" },
+        "tinLast4": { "type": "string" },
+        "amount": { "type": "number" },
+        "scheduleCLine": { "type": "number" },
+        "includedInScheduleC": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "notes": { "type": "string" },
+        "updatedAt": { "type": "number" },
+        "firestoreCreatedAt": { "type": "string", "format": "date-time" },
+        "firestoreUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "year",
+        "contractorName",
+        "roleOrService",
+        "tinLast4",
+        "amount",
+        "scheduleCLine",
+        "includedInScheduleC",
+        "verified",
+        "notes",
+        "updatedAt"
+      ]
+    }
+  },
+  "auth": {
+    "providers": ["google.com"]
+  },
+  "firestore": {
+    "/users/{userId}/bankStatements/{statementId}": {
+      "schema": { "$ref": "#/entities/BankStatement" },
+      "description": "Owner-private bank statement PDF metadata."
+    },
+    "/users/{userId}/bankTransactions/{txId}": {
+      "schema": { "$ref": "#/entities/BankTransaction" },
+      "description": "Owner-private parsed bank statement line items."
+    },
+    "/users/{userId}/checkAmountRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/CheckAmountRule" },
+      "description": "Owner-private exact-amount auto-identify rules for checks and debits."
+    },
+    "/users/{userId}/contractor1099Expenses/{entryId}": {
+      "schema": { "$ref": "#/entities/Contractor1099Expense" },
+      "description": "Owner-private annual 1099 contractor deduction records."
+    }
+  }
+}

@@ -1,6 +1,8 @@
 import type {
   BankStatementDoc,
   BankTransaction,
+  CheckAmountRule,
+  Contractor1099Expense,
   PersistedPhotoMeta,
   PersistedSessionState,
   ReceiptRow,
@@ -24,10 +26,14 @@ interface LocalSnapshotRecord {
   vendorRules: VendorCategoryRuleMap;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
   deletedPhotoIds: string[];
   deletedRowIds: string[];
   deletedStatementIds?: string[];
   deletedBankTxIds?: string[];
+  deletedCheckAmountRuleIds?: string[];
+  deletedContractor1099Ids?: string[];
 }
 
 interface LocalPhotoBlobRecord {
@@ -148,10 +154,14 @@ export async function loadLocalSessionSnapshot(): Promise<{
   vendorRules: VendorCategoryRuleMap;
   statements: BankStatementDoc[];
   bankTransactions: BankTransaction[];
+  checkAmountRules: CheckAmountRule[];
+  contractor1099Expenses: Contractor1099Expense[];
   deletedPhotoIds: string[];
   deletedRowIds: string[];
   deletedStatementIds: string[];
   deletedBankTxIds: string[];
+  deletedCheckAmountRuleIds: string[];
+  deletedContractor1099Ids: string[];
 } | null> {
   try {
     const db = await openLocalDb();
@@ -226,6 +236,12 @@ export async function loadLocalSessionSnapshot(): Promise<{
       bankTransactions: Array.isArray(record.bankTransactions)
         ? record.bankTransactions
         : [],
+      checkAmountRules: Array.isArray(record.checkAmountRules)
+        ? record.checkAmountRules
+        : [],
+      contractor1099Expenses: Array.isArray(record.contractor1099Expenses)
+        ? record.contractor1099Expenses
+        : [],
       deletedPhotoIds: Array.isArray(record.deletedPhotoIds)
         ? record.deletedPhotoIds
         : [],
@@ -237,6 +253,12 @@ export async function loadLocalSessionSnapshot(): Promise<{
         : [],
       deletedBankTxIds: Array.isArray(record.deletedBankTxIds)
         ? record.deletedBankTxIds
+        : [],
+      deletedCheckAmountRuleIds: Array.isArray(record.deletedCheckAmountRuleIds)
+        ? record.deletedCheckAmountRuleIds
+        : [],
+      deletedContractor1099Ids: Array.isArray(record.deletedContractor1099Ids)
+        ? record.deletedContractor1099Ids
         : [],
     };
   } catch {
@@ -251,10 +273,14 @@ export async function saveLocalSessionSnapshot(snapshot: {
   vendorRules: VendorCategoryRuleMap;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
   deletedPhotoIds?: string[];
   deletedRowIds?: string[];
   deletedStatementIds?: string[];
   deletedBankTxIds?: string[];
+  deletedCheckAmountRuleIds?: string[];
+  deletedContractor1099Ids?: string[];
 }): Promise<void> {
   const record: LocalSnapshotRecord = {
     version: snapshot.version,
@@ -264,10 +290,14 @@ export async function saveLocalSessionSnapshot(snapshot: {
     vendorRules: snapshot.vendorRules,
     statements: snapshot.statements || [],
     bankTransactions: snapshot.bankTransactions || [],
+    checkAmountRules: snapshot.checkAmountRules || [],
+    contractor1099Expenses: snapshot.contractor1099Expenses || [],
     deletedPhotoIds: snapshot.deletedPhotoIds || [],
     deletedRowIds: snapshot.deletedRowIds || [],
     deletedStatementIds: snapshot.deletedStatementIds || [],
     deletedBankTxIds: snapshot.deletedBankTxIds || [],
+    deletedCheckAmountRuleIds: snapshot.deletedCheckAmountRuleIds || [],
+    deletedContractor1099Ids: snapshot.deletedContractor1099Ids || [],
   };
 
   if (typeof window !== "undefined") {
@@ -388,11 +418,15 @@ export async function pushServerSessionState(payload: {
   vendorRules?: VendorCategoryRuleMap;
   statements?: BankStatementDoc[];
   bankTransactions?: BankTransaction[];
+  checkAmountRules?: CheckAmountRule[];
+  contractor1099Expenses?: Contractor1099Expense[];
   removePhotoIds?: string[];
   removeRowIds?: string[];
   removeRuleKeys?: string[];
   removeStatementIds?: string[];
   removeBankTxIds?: string[];
+  removeCheckAmountRuleIds?: string[];
+  removeContractor1099Ids?: string[];
 }): Promise<PersistedSessionState | null> {
   try {
     const res = await fetch("/api/store/state", {
