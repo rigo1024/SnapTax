@@ -163,6 +163,7 @@ interface ResultsViewProps {
     options?: { learnVendorRule?: boolean }
   ) => void;
   onDeleteBankStatement?: (statementId: string) => void;
+  onDeleteBankStatements?: (statementIds: string[]) => void;
 }
 
 const CATEGORIES: ReceiptCategory[] = ALL_RECEIPT_CATEGORIES;
@@ -277,6 +278,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
   onUpdateBankTransaction,
   onBulkUpdateBankTransactions,
   onDeleteBankStatement,
+  onDeleteBankStatements,
 }) => {
   const addFilesInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -3268,6 +3270,13 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
                 onBulkUpdateBankTransactions?.(txIds, patch, opts)
               }
               onDeleteStatement={(stmtId) => onDeleteBankStatement?.(stmtId)}
+              onDeleteStatements={(stmtIds) => {
+                if (onDeleteBankStatements) {
+                  onDeleteBankStatements(stmtIds);
+                } else {
+                  stmtIds.forEach((id) => onDeleteBankStatement?.(id));
+                }
+              }}
               onOpenScheduleC={(yr) => {
                 setSelectedTaxYear(yr);
                 setIsScheduleCModalOpen(true);

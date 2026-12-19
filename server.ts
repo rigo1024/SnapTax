@@ -32,6 +32,7 @@ import {
 import { parseBankStatementPdfLocally } from "./src/server/bankStatementParser.ts";
 import {
   classifyBankTransaction,
+  extractBankReferenceDetails,
   inferBankTxDirection,
 } from "./src/utils/categorizer.ts";
 import crypto from "crypto";
@@ -1302,6 +1303,8 @@ async function startServer() {
                   properties: {
                     date: { type: "string" },
                     checkNumber: { type: "string" },
+                    referenceNumber: { type: "string" },
+                    transactionNumber: { type: "string" },
                     rawDescription: { type: "string" },
                     direction: { type: "string", enum: ["debit", "credit"] },
                     amount: { type: "number" },
@@ -1317,7 +1320,7 @@ async function startServer() {
 
           const hasText = localResult.rawText.trim().length > 120;
           const promptText =
-            "Extract every single transaction line item from this business bank statement PDF (do NOT include duplicate rows from 'Summary of Checks', 'Daily Balance Summary', or 'How to Balance Your Account'). Return dates as YYYY-MM-DD and positive USD amounts. IMPORTANT for direction: set 'debit' for ALL money going OUT — including Debit Card Purchase, Recurring Debit Card, POS Purchase, Checkcard Purchase, Check Cleared, Withdrawal, ATM Withdrawal, ACH Debit, Bill Pay, and bank fees — even when printed without a minus sign! Set 'credit' ONLY for money coming IN (Branch Deposit, Mobile Deposit, ACH Credit/Deposit, Direct Deposit, Interest Paid, Refunds, Credit for Checkcard). Also include activity summary totals.";
+            "Extract every single transaction line item from this business bank statement PDF (do NOT include duplicate rows from 'Summary of Checks', 'Daily Balance Summary', or 'How to Balance Your Account'). Return dates as YYYY-MM-DD and positive USD amounts. For IRS audit traceability, also extract referenceNumber (e.g. REF-, POS code, invoice/confirmation #) and transactionNumber (trace/auth/card sequence/withdrawal ID) whenever printed in the description. IMPORTANT for direction: set 'debit' for ALL money going OUT — including Debit Card Purchase, Recurring Debit Card, POS Purchase, Checkcard Purchase, Check Cleared, Withdrawal, ATM Withdrawal, ACH Debit, Bill Pay, and bank fees — even when printed without a minus sign! Set 'credit' ONLY for money coming IN (Branch Deposit, Mobile Deposit, ACH Credit/Deposit, Direct Deposit, Interest Paid, Refunds, Credit for Checkcard). Also include activity summary totals.";
 
           const interaction = await ai.interactions.create({
             model: "gemini-helium",
@@ -1353,6 +1356,8 @@ async function startServer() {
             transactions?: Array<{
               date?: string;
               checkNumber?: string;
+              referenceNumber?: string;
+              transactionNumber?: string;
               rawDescription?: string;
               direction?: "debit" | "credit";
               amount?: number;
@@ -1404,6 +1409,16 @@ async function startServer() {
                 seenOcc.set(baseKey, occ);
                 const txId = `btx_${crypto.createHash("sha256").update(`${baseKey}|#${occ}`).digest("hex").slice(0, 18)}`;
 
+                const extractedRefs = extractBankReferenceDetails(t.rawDescription!);
+                const referenceNumber =
+                  typeof t.referenceNumber === "string" && t.referenceNumber.trim()
+                    ? t.referenceNumber.trim().slice(0, 120)
+                    : extractedRefs.referenceNumber;
+                const transactionNumber =
+                  typeof t.transactionNumber === "string" && t.transactionNumber.trim()
+                    ? t.transactionNumber.trim().slice(0, 120)
+                    : extractedRefs.transactionNumber;
+
                 return {
                   id: txId,
                   statementId: stmtId,
@@ -1413,6 +1428,8 @@ async function startServer() {
                   monthKey: d ? d.slice(0, 7) : stmtMonth,
                   year: d ? d.slice(0, 4) : stmtYear,
                   checkNumber: checkNum,
+                  referenceNumber,
+                  transactionNumber,
                   rawDescription: t.rawDescription!.trim(),
                   merchant: classified.merchant,
                   amount: amt,

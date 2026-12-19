@@ -24,7 +24,7 @@ import {
 } from "./utils/bankStatementUtils";
 import {
   deleteFirestoreDoc,
-  deleteStatementCascadeInFirestore,
+  deleteStatementsCascadeInFirestore,
   loadBankDataFromFirestore,
   syncBankDataToFirestore,
   testFirestoreConnection,
@@ -3963,30 +3963,48 @@ export default function App() {
     [schedulePersistenceSync]
   );
 
-  const handleDeleteBankStatement = useCallback(
-    (statementId: string) => {
-      pendingDeletedStatementIdsRef.current.add(statementId);
+  const handleDeleteBankStatements = useCallback(
+    (statementIds: string[]) => {
+      const uniqueIds = Array.from(new Set(statementIds.filter(Boolean)));
+      if (uniqueIds.length === 0) return;
+      const idSet = new Set(uniqueIds);
+      for (const id of uniqueIds) {
+        pendingDeletedStatementIdsRef.current.add(id);
+      }
       const removedTxIds = bankTransactionsRef.current
-        .filter((t) => t.statementId === statementId)
+        .filter((t) => idSet.has(t.statementId))
         .map((t) => t.id);
       for (const id of removedTxIds) {
         pendingDeletedBankTxIdsRef.current.add(id);
       }
-      const nextStmts = bankStatementsRef.current.filter((s) => s.id !== statementId);
+      const nextStmts = bankStatementsRef.current.filter((s) => !idSet.has(s.id));
       const nextTxs = bankTransactionsRef.current.filter(
-        (t) => t.statementId !== statementId
+        (t) => !idSet.has(t.statementId)
       );
       bankStatementsRef.current = nextStmts;
       bankTransactionsRef.current = nextTxs;
       setBankStatements(nextStmts);
       setBankTransactions(nextTxs);
+      setBankParseStatusText(
+        `Deleted ${uniqueIds.length} statement${uniqueIds.length === 1 ? "" : "s"} and ${removedTxIds.length} linked line item${removedTxIds.length === 1 ? "" : "s"}.`
+      );
+      setBankParseError(null);
       void flushPersistNow();
       const uid = firebaseUidRef.current;
       if (uid) {
-        void deleteStatementCascadeInFirestore(uid, statementId, removedTxIds).catch(() => {});
+        void deleteStatementsCascadeInFirestore(uid, uniqueIds, removedTxIds).catch(
+          () => {}
+        );
       }
     },
     [flushPersistNow]
+  );
+
+  const handleDeleteBankStatement = useCallback(
+    (statementId: string) => {
+      handleDeleteBankStatements([statementId]);
+    },
+    [handleDeleteBankStatements]
   );
 
   const handleRepairMisreadDebits = useCallback(() => {
@@ -4368,6 +4386,7 @@ export default function App() {
           onUpdateBankTransaction={handleUpdateBankTransaction}
           onBulkUpdateBankTransactions={handleBulkUpdateBankTransactions}
           onDeleteBankStatement={handleDeleteBankStatement}
+          onDeleteBankStatements={handleDeleteBankStatements}
         />
       ) : (
         <LandingView

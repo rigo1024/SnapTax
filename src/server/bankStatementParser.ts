@@ -2,6 +2,7 @@ import crypto from "crypto";
 import type { BankStatementDoc, BankTransaction } from "../types.ts";
 import {
   classifyBankTransaction,
+  extractBankReferenceDetails,
   inferBankTxDirection,
   type VendorCategoryRuleMap,
 } from "../utils/categorizer.ts";
@@ -800,6 +801,10 @@ export async function parseBankStatementPdfLocally(
       .digest("hex")
       .slice(0, 18)}`;
 
+    const finalRawDescription =
+      rawDescription || (raw.checkNumber ? `CHECK CLEARED #${raw.checkNumber}` : "Bank Transaction");
+    const refDetails = extractBankReferenceDetails(finalRawDescription);
+
     transactions.push({
       id: txId,
       statementId: meta.statementId,
@@ -809,7 +814,9 @@ export async function parseBankStatementPdfLocally(
       monthKey: resolvedDate.monthKey,
       year: resolvedDate.year,
       checkNumber: raw.checkNumber,
-      rawDescription: rawDescription || (raw.checkNumber ? `CHECK CLEARED #${raw.checkNumber}` : "Bank Transaction"),
+      referenceNumber: refDetails.referenceNumber,
+      transactionNumber: refDetails.transactionNumber,
+      rawDescription: finalRawDescription,
       merchant: classification.merchant,
       amount,
       direction: finalDirection,

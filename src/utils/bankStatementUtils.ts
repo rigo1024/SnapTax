@@ -8,6 +8,7 @@ import type {
 } from "../types";
 import {
   classifyBankTransaction,
+  extractBankReferenceDetails,
   getScheduleCSectionInfo,
   inferBankTxDirection,
   SCHEDULE_C_SECTIONS,
@@ -171,9 +172,12 @@ export function repairMiscategorizedBankTransactions(
         checkNumber: tx.checkNumber,
         customRules,
       });
+      const refs = extractBankReferenceDetails(tx.rawDescription);
       return {
         ...tx,
         direction: "debit" as const,
+        referenceNumber: tx.referenceNumber ?? refs.referenceNumber,
+        transactionNumber: tx.transactionNumber ?? refs.transactionNumber,
         merchant: classified.merchant,
         kind: classified.kind,
         category: classified.category,
@@ -183,6 +187,18 @@ export function repairMiscategorizedBankTransactions(
         reviewReason: classified.reviewReason,
         updatedAt: Math.max(now, (tx.updatedAt || 0) + 1),
       };
+    }
+    if (tx.referenceNumber === undefined || tx.transactionNumber === undefined) {
+      const refs = extractBankReferenceDetails(tx.rawDescription);
+      const nextRef = tx.referenceNumber === undefined ? refs.referenceNumber : tx.referenceNumber;
+      const nextTxn = tx.transactionNumber === undefined ? refs.transactionNumber : tx.transactionNumber;
+      if (nextRef !== tx.referenceNumber || nextTxn !== tx.transactionNumber) {
+        return {
+          ...tx,
+          referenceNumber: nextRef,
+          transactionNumber: nextTxn,
+        };
+      }
     }
     return tx;
   });
@@ -553,10 +569,13 @@ export function buildBankAuditCsv(params: {
 }): string {
   const stmtMap = new Map(params.statements.map((s) => [s.id, s]));
   const headers = [
+    "Statement ID",
     "Tax Year",
     "Month",
     "Date",
     "Check #",
+    "Reference #",
+    "Transaction / Trace #",
     "Type",
     "Vendor / Payee",
     "Raw Bank Statement Description",
@@ -570,7 +589,9 @@ export function buildBankAuditCsv(params: {
     "Receipt Matched",
     "Running Balance (USD)",
     "Bank",
+    "Account Name",
     "Account (Last 4)",
+    "Statement Period",
     "Source Statement File",
     "Page #",
     "Audit Notes / Checkbook Memo",
@@ -586,6 +607,12 @@ export function buildBankAuditCsv(params: {
   const rows = sorted.map((tx) => {
     const stmt = stmtMap.get(tx.statementId);
     const lineInfo = getScheduleCSectionInfo(tx.scheduleCLine);
+    const fallbackRefs =
+      tx.referenceNumber || tx.transactionNumber
+        ? null
+        : extractBankReferenceDetails(tx.rawDescription);
+    const refNumber = tx.referenceNumber || fallbackRefs?.referenceNumber || "";
+    const txnNumber = tx.transactionNumber || fallbackRefs?.transactionNumber || "";
     const status = tx.verified
       ? "Verified"
       : tx.needsReview
@@ -611,12 +638,19 @@ export function buildBankAuditCsv(params: {
               : tx.kind === "personal"
                 ? "Personal / Non-Deductible (Excluded)"
                 : "Manually Excluded";
+    const stmtPeriod =
+      stmt?.statementStart && stmt?.statementEnd
+        ? `${stmt.statementStart} to ${stmt.statementEnd}`
+        : stmt?.statementMonth || "";
 
     return [
+      tx.statementId,
       tx.year,
       tx.monthKey,
       tx.date || "",
       tx.checkNumber || "",
+      refNumber,
+      txnNumber,
       tx.kind,
       tx.merchant,
       tx.rawDescription,
@@ -630,7 +664,9 @@ export function buildBankAuditCsv(params: {
       tx.matchedReceiptRowId ? "Yes" : "No",
       tx.runningBalance !== null ? tx.runningBalance.toFixed(2) : "",
       stmt?.bankName || "",
+      stmt?.accountName || "",
       stmt?.accountNumberLast4 || "",
+      stmtPeriod,
       tx.statementFileName,
       tx.pageNumber,
       tx.note || tx.reviewReason || "",
@@ -642,9 +678,12 @@ export function buildBankAuditCsv(params: {
   const contractorRows = (params.contractor1099Expenses || []).map((c) => {
     const lineInfo = getScheduleCSectionInfo(c.scheduleCLine || 10);
     return [
+      "1099-MANUAL",
       c.year,
       `${c.year}-12`,
       `${c.year}-12-31`,
+      "",
+      "",
       "",
       "1099-NEC",
       c.contractorName,
@@ -659,7 +698,9 @@ export function buildBankAuditCsv(params: {
       "N/A",
       "",
       "1099 Entry",
+      "Non-Employee Compensation",
       c.tinLast4 || "",
+      `Tax Year ${c.year}`,
       "1099 Contractors Log",
       "",
       c.notes || (c.amount >= 600 ? "Form 1099-NEC required ($600+)" : ""),

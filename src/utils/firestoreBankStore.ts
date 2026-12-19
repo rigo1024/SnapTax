@@ -282,6 +282,8 @@ export async function syncBankDataToFirestore(
       monthKey: (t.monthKey || "Unknown").slice(0, 16),
       year: (t.year || "Unknown").slice(0, 16),
       checkNumber: t.checkNumber ? t.checkNumber.slice(0, 32) : null,
+      referenceNumber: t.referenceNumber ? t.referenceNumber.slice(0, 120) : null,
+      transactionNumber: t.transactionNumber ? t.transactionNumber.slice(0, 120) : null,
       rawDescription: (t.rawDescription || "").slice(0, 1200),
       merchant: (t.merchant || "").slice(0, 200),
       amount: Math.max(0, t.amount ?? 0),
@@ -351,11 +353,26 @@ export async function deleteStatementCascadeInFirestore(
   statementId: string,
   txIds: string[]
 ): Promise<void> {
+  await deleteStatementsCascadeInFirestore(userId, [statementId], txIds);
+}
+
+export async function deleteStatementsCascadeInFirestore(
+  userId: string,
+  statementIds: string[],
+  txIds: string[]
+): Promise<void> {
   const db = getSnapTaxDb();
-  const stmtPath = `users/${userId}/bankStatements/${sanitizeId(statementId)}`;
-  await deleteDoc(doc(db, stmtPath)).catch((err) =>
-    handleFirestoreError(err, OperationType.DELETE, stmtPath)
-  );
+  const stmtBasePath = `users/${userId}/bankStatements`;
+  for (let i = 0; i < statementIds.length; i += BATCH_LIMIT) {
+    const chunk = statementIds.slice(i, i + BATCH_LIMIT);
+    const batch = writeBatch(db);
+    for (const id of chunk) {
+      batch.delete(doc(db, stmtBasePath, sanitizeId(id)));
+    }
+    await batch
+      .commit()
+      .catch((err) => handleFirestoreError(err, OperationType.DELETE, stmtBasePath));
+  }
   const txBasePath = `users/${userId}/bankTransactions`;
   for (let i = 0; i < txIds.length; i += BATCH_LIMIT) {
     const chunk = txIds.slice(i, i + BATCH_LIMIT);

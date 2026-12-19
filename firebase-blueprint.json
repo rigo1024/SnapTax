@@ -73,6 +73,8 @@
         "monthKey": { "type": "string" },
         "year": { "type": "string" },
         "checkNumber": { "type": "string" },
+        "referenceNumber": { "type": "string", "description": "Bank reference / POS / confirmation number for IRS audit trail." },
+        "transactionNumber": { "type": "string", "description": "Bank transaction / trace / auth ID for IRS audit trail." },
         "rawDescription": { "type": "string" },
         "merchant": { "type": "string" },
         "amount": { "type": "number" },

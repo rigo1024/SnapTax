@@ -821,6 +821,85 @@ export function inferBankTxDirection(
   return statedDirection;
 }
 
+/**
+ * Extracts bank reference numbers and transaction/trace/POS IDs from raw statement
+ * descriptions (BBVA, PNC, Chase, Wells Fargo, BoA, etc.) for IRS audit packages.
+ */
+export function extractBankReferenceDetails(
+  rawDescription: string
+): { referenceNumber: string | null; transactionNumber: string | null } {
+  const s = (rawDescription || "").replace(/\s+/g, " ").trim();
+  if (!s) return { referenceNumber: null, transactionNumber: null };
+
+  let referenceNumber: string | null = null;
+  let transactionNumber: string | null = null;
+
+  // 1. Explicit REF- / REF # / Reference: tokens (e.g. "CO REF- XXXXX3459", "CO REF- 12846322", "REF# 123456")
+  const explicitRef = s.match(
+    /\b(?:CO\s+)?REF(?:ERENCE)?(?:\s*#|\s*NO\.?|\s*:|\s*-)\s*([A-Z0-9][A-Z0-9-]{2,28})\b/i
+  );
+  if (explicitRef && explicitRef[1] && !/^(?:FOR|TO|AT|TX|THE|OF)$/i.test(explicitRef[1])) {
+    referenceNumber = explicitRef[1].trim();
+  }
+
+  // 2. Trace / Auth / Confirmation / Sequence numbers
+  const traceMatch = s.match(
+    /\b(?:TRACE|TRN|TXN|TRANS(?:ACTION)?|AUTH|APPR|CONF(?:IRMATION)?|SEQ)(?:\s*#|\s*NO\.?|\s*ID|\s*:|\s*-)\s*([A-Z0-9][A-Z0-9-]{3,28})\b/i
+  );
+  if (traceMatch && traceMatch[1] && !/^REFERENCE$/i.test(traceMatch[1])) {
+    transactionNumber = traceMatch[1].trim();
+  }
+
+  // 3. POS code patterns (e.g. "POS03950033 1753429", "POS64316102 1753428", "POS24388601 2173985")
+  const posPair = s.match(/\b(POS\d{5,14})(?:\s+(\d{5,14}))?\b/i);
+  if (posPair) {
+    if (!referenceNumber) referenceNumber = posPair[1].toUpperCase();
+    if (!transactionNumber && posPair[2]) transactionNumber = posPair[2];
+  }
+
+  // 4. Withdrawal ID (e.g. "Withdrawal 036086913 Volume Amount ...")
+  if (!transactionNumber) {
+    const wdMatch = s.match(/\bwithdrawal\s+(\d{6,18})\b/i);
+    if (wdMatch) transactionNumber = wdMatch[1];
+  }
+
+  // 5. VISA / Card purchase auth/date code (e.g. "VISA 1331910101/05/21", "VISA 5165005601/10/21")
+  if (!transactionNumber) {
+    const visaMatch = s.match(/\bVISA\s+([A-Z0-9]{6,18})(?:\/\d{2}\/\d{2})?\b/i);
+    if (visaMatch) transactionNumber = visaMatch[1];
+  }
+
+  // 6. PNC / Bank long debit card trace numbers (12-24 digits, e.g. "93855609220883200363")
+  if (!transactionNumber) {
+    const longDigits = s.match(/\b(\d{12,24})\b/);
+    if (longDigits) transactionNumber = longDigits[1];
+  }
+
+  // 7. Trailing numeric transaction reference if we have "Transaction Reference" phrasing
+  if (!referenceNumber && /\btransaction\s+reference\b/i.test(s)) {
+    const numBefore = s.match(/\b(\d{6,14})\s+transaction\s+reference\b/i);
+    if (numBefore) referenceNumber = numBefore[1];
+  }
+
+  // 8. Secondary fallback: check standalone 7-11 digit ID (not a phone number)
+  if (!referenceNumber && !transactionNumber) {
+    const standalone = s.match(/(?:^|\s)(\d{7,11})(?:\s|$)/);
+    if (standalone) {
+      referenceNumber = standalone[1];
+    }
+  }
+
+  // 9. Avoid duplicate identical values across both columns if a single token was caught
+  if (referenceNumber && transactionNumber && referenceNumber === transactionNumber) {
+    transactionNumber = null;
+  }
+
+  return {
+    referenceNumber: referenceNumber ? referenceNumber.slice(0, 120) : null,
+    transactionNumber: transactionNumber ? transactionNumber.slice(0, 120) : null,
+  };
+}
+
 export function cleanBankMerchantName(rawDescription: string): string {
   let s = (rawDescription || "").replace(/\s+/g, " ").trim();
   if (!s) return "Unknown Transaction";

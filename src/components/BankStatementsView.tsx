@@ -10,6 +10,7 @@ import type {
 import {
   ALL_RECEIPT_CATEGORIES,
   SCHEDULE_C_SECTIONS,
+  extractBankReferenceDetails,
   getScheduleCSectionInfo,
 } from "../utils/categorizer";
 import {
@@ -83,6 +84,7 @@ interface BankStatementsViewProps {
     options?: { learnVendorRule?: boolean }
   ) => void;
   onDeleteStatement: (statementId: string) => void;
+  onDeleteStatements?: (statementIds: string[]) => void;
   onOpenScheduleC: (year: string) => void;
 }
 
@@ -132,6 +134,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   onUpdateTransaction,
   onBulkUpdateTransactions,
   onDeleteStatement,
+  onDeleteStatements,
   onOpenScheduleC,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -144,12 +147,16 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   const [expandedMonths, setExpandedMonths] = useState<Record<string, boolean>>({});
   const [expandedCategoryLines, setExpandedCategoryLines] = useState<Record<number, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectedStmtIds, setSelectedStmtIds] = useState<Set<string>>(new Set());
+  const [confirmBulkDeleteStmts, setConfirmBulkDeleteStmts] = useState(false);
   const [bulkCategory, setBulkCategory] = useState<ReceiptCategory | "">("");
   const [bulkLine, setBulkLine] = useState<string>("");
   const [confirmDeleteStmtId, setConfirmDeleteStmtId] = useState<string | null>(null);
   const [activeTxId, setActiveTxId] = useState<string | null>(null);
   const [detailNoteDraft, setDetailNoteDraft] = useState<string>("");
   const [detailMerchantDraft, setDetailMerchantDraft] = useState<string>("");
+  const [detailRefDraft, setDetailRefDraft] = useState<string>("");
+  const [detailTxnDraft, setDetailTxnDraft] = useState<string>("");
 
   // Check Amount Rule form state
   const [ruleEditingId, setRuleEditingId] = useState<string | null>(null);
@@ -241,10 +248,107 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     [activeTxId, transactions]
   );
 
+  const statementYears = useMemo(() => {
+    const yrs = new Set<string>();
+    for (const s of statements) {
+      yrs.add(s.statementYear || "Unknown");
+    }
+    return Array.from(yrs).sort((a, b) => {
+      if (a === "Unknown") return 1;
+      if (b === "Unknown") return -1;
+      return b.localeCompare(a);
+    });
+  }, [statements]);
+
+  const effectiveStmtYear =
+    selectedYear !== "all" && statementYears.includes(selectedYear)
+      ? selectedYear
+      : effectiveYear;
+
+  const filteredStatements = useMemo(() => {
+    return statements
+      .filter((s) =>
+        effectiveStmtYear === "all"
+          ? true
+          : (s.statementYear || "Unknown") === effectiveStmtYear
+      )
+      .sort((a, b) =>
+        (b.statementEnd || b.statementStart || b.statementMonth || "").localeCompare(
+          a.statementEnd || a.statementStart || a.statementMonth || ""
+        )
+      );
+  }, [statements, effectiveStmtYear]);
+
+  const selectedStmtVisibleIds = useMemo(
+    () => filteredStatements.map((s) => s.id).filter((id) => selectedStmtIds.has(id)),
+    [filteredStatements, selectedStmtIds]
+  );
+
+  const selectedStmtTxCount = useMemo(() => {
+    const idSet = new Set(selectedStmtVisibleIds);
+    if (idSet.size === 0) return 0;
+    return transactions.filter((t) => idSet.has(t.statementId)).length;
+  }, [selectedStmtVisibleIds, transactions]);
+
+  const toggleSelectStatement = (id: string) => {
+    setConfirmBulkDeleteStmts(false);
+    setSelectedStmtIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAllFilteredStatements = () => {
+    setConfirmBulkDeleteStmts(false);
+    if (
+      filteredStatements.length > 0 &&
+      filteredStatements.every((s) => selectedStmtIds.has(s.id))
+    ) {
+      setSelectedStmtIds(new Set());
+    } else {
+      setSelectedStmtIds(new Set(filteredStatements.map((s) => s.id)));
+    }
+  };
+
+  const handleConfirmBulkDeleteStatements = () => {
+    if (selectedStmtVisibleIds.length === 0) return;
+    const deletedSet = new Set(selectedStmtVisibleIds);
+    if (activeTx && deletedSet.has(activeTx.statementId)) {
+      setActiveTxId(null);
+    }
+    if (onDeleteStatements) {
+      onDeleteStatements(selectedStmtVisibleIds);
+    } else {
+      selectedStmtVisibleIds.forEach((id) => onDeleteStatement(id));
+    }
+    setSelectedStmtIds(new Set());
+    setConfirmBulkDeleteStmts(false);
+  };
+
+  const handleExportSingleStatementCsv = (stmt: BankStatementDoc) => {
+    const rows = transactions.filter((t) => t.statementId === stmt.id);
+    const safeName = stmt.fileName.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/\.pdf$/i, "");
+    const csv = buildBankAuditCsv({
+      transactions: rows,
+      statements: [stmt],
+      contractor1099Expenses: [],
+      yearLabel: stmt.statementMonth || stmt.statementYear || "statement",
+    });
+    triggerCsvDownload(csv, `snaptax-irs-audit-${safeName}.csv`);
+  };
+
   const openDetailForTx = (tx: BankTransaction) => {
+    const fallbackRefs =
+      tx.referenceNumber || tx.transactionNumber
+        ? null
+        : extractBankReferenceDetails(tx.rawDescription);
     setActiveTxId(tx.id);
     setDetailMerchantDraft(tx.merchant);
     setDetailNoteDraft(tx.note || "");
+    setDetailRefDraft(tx.referenceNumber ?? fallbackRefs?.referenceNumber ?? "");
+    setDetailTxnDraft(tx.transactionNumber ?? fallbackRefs?.transactionNumber ?? "");
   };
 
   const prefillCheckRuleFromTx = (tx: BankTransaction) => {
@@ -293,10 +397,18 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
       })
       .filter((tx) => {
         if (!q) return true;
+        const fallbackRefs =
+          tx.referenceNumber || tx.transactionNumber
+            ? null
+            : extractBankReferenceDetails(tx.rawDescription);
+        const refStr = (tx.referenceNumber || fallbackRefs?.referenceNumber || "").toLowerCase();
+        const txnStr = (tx.transactionNumber || fallbackRefs?.transactionNumber || "").toLowerCase();
         return (
           tx.merchant.toLowerCase().includes(q) ||
           tx.rawDescription.toLowerCase().includes(q) ||
           (tx.checkNumber && tx.checkNumber.toLowerCase().includes(q)) ||
+          (refStr && refStr.includes(q)) ||
+          (txnStr && txnStr.includes(q)) ||
           (tx.date && tx.date.includes(q)) ||
           (tx.note && tx.note.toLowerCase().includes(q)) ||
           tx.category.toLowerCase().includes(q) ||
@@ -486,6 +598,12 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
         ? receiptById.get(tx.matchedReceiptRowId)
         : undefined;
       const isCheck = tx.kind === "check" || Boolean(tx.checkNumber);
+      const rowFallbackRefs =
+        tx.referenceNumber || tx.transactionNumber
+          ? null
+          : extractBankReferenceDetails(tx.rawDescription);
+      const rowRefNum = tx.referenceNumber || rowFallbackRefs?.referenceNumber || null;
+      const rowTxnNum = tx.transactionNumber || rowFallbackRefs?.transactionNumber || null;
 
       return (
         <tr
@@ -543,6 +661,16 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
               <span className="truncate max-w-[160px]" title={tx.statementFileName}>
                 {tx.statementFileName} · p.{tx.pageNumber}
               </span>
+              {rowRefNum && (
+                <span className="font-mono text-slate-500">
+                  · Ref: {rowRefNum}
+                </span>
+              )}
+              {rowTxnNum && (
+                <span className="font-mono text-slate-500">
+                  · Txn: {rowTxnNum}
+                </span>
+              )}
               {matchedReceipt && (
                 <span className="text-emerald-700 font-medium">
                   · Receipt #{matchedReceipt.row}
@@ -803,15 +931,53 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           </div>
         </div>
 
-        {/* Raw Bank Statement Audit Source */}
-        <div className="bg-white border border-slate-200 rounded-[10px] p-3 space-y-1.5 text-[12px]">
+        {/* Raw Bank Statement Audit Source & Reference Numbers */}
+        <div className="bg-white border border-slate-200 rounded-[10px] p-3 space-y-2 text-[12px]">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-            Raw Bank Statement Text
+            IRS Audit Source &amp; Reference IDs
           </div>
           <div className="font-mono text-[11.5px] text-slate-800 break-words leading-relaxed bg-slate-50 rounded p-2 border border-slate-100">
             {activeTx.rawDescription}
           </div>
-          <div className="flex flex-wrap justify-between gap-2 pt-1 text-[11px] text-slate-500">
+          <div className="grid grid-cols-2 gap-2 pt-0.5">
+            <div>
+              <label className="block text-[10.5px] font-medium text-slate-500 mb-0.5">
+                Reference #
+              </label>
+              <input
+                type="text"
+                value={detailRefDraft}
+                onChange={(e) => setDetailRefDraft(e.target.value)}
+                placeholder="e.g. POS03950033"
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[11.5px] font-mono text-slate-800 outline-none focus:border-[#006EFF]"
+              />
+            </div>
+            <div>
+              <label className="block text-[10.5px] font-medium text-slate-500 mb-0.5">
+                Transaction / Trace #
+              </label>
+              <input
+                type="text"
+                value={detailTxnDraft}
+                onChange={(e) => setDetailTxnDraft(e.target.value)}
+                placeholder="e.g. 1753429"
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[11.5px] font-mono text-slate-800 outline-none focus:border-[#006EFF]"
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() =>
+              onUpdateTransaction(activeTx.id, {
+                referenceNumber: detailRefDraft.trim() || null,
+                transactionNumber: detailTxnDraft.trim() || null,
+              })
+            }
+            className="w-full py-1 bg-[#F2F7FF] hover:bg-[#E5F0FF] text-[#006EFF] border border-[#006EFF]/25 rounded text-[11.5px] font-medium cursor-pointer"
+          >
+            Save Reference &amp; Transaction #
+          </button>
+          <div className="flex flex-wrap justify-between gap-2 pt-1 border-t border-slate-100 text-[11px] text-slate-500">
             <span>{stmt ? `${stmt.bankName} (••${stmt.accountNumberLast4 || "—"})` : activeTx.statementFileName}</span>
             <span>
               Balance:{" "}
@@ -819,7 +985,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             </span>
           </div>
           {matchedReceipt && (
-            <div className="text-[11.5px] text-emerald-700 font-medium pt-1">
+            <div className="text-[11.5px] text-emerald-700 font-medium pt-0.5">
               Matched to Receipt #{matchedReceipt.row} ({matchedReceipt.merchant || "Unnamed"})
             </div>
           )}
@@ -1109,8 +1275,9 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
               type="button"
               onClick={() => handleExportAuditCsv()}
               className="whitespace-nowrap shrink-0 bg-white border border-slate-200 hover:border-[#006EFF]/40 text-slate-700 hover:text-[#006EFF] rounded-[8px] px-3 py-1.5 text-[13px] font-medium cursor-pointer transition"
+              title="Download detailed IRS audit CSV including Statement ID, Reference #, Transaction #, Raw Description, Schedule C Lines, and 1099 Contractors"
             >
-              Export Audit CSV
+              Export IRS Audit CSV
             </button>
           )}
 
@@ -2244,112 +2411,248 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
             {/* VIEW 6: Uploaded Statements & Reconciliation */}
             {viewMode === "statements" && (
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-[13px]">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-[11.5px] font-semibold uppercase tracking-wider text-slate-500">
-                      <th className="px-4 py-2.5">Statement / File</th>
-                      <th className="px-3 py-2.5 whitespace-nowrap">Period</th>
-                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Beg. Bal</th>
-                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Deposits</th>
-                      <th className="px-3 py-2.5 text-right whitespace-nowrap">Withdrawals</th>
-                      <th className="px-3 py-2.5 text-right whitespace-nowrap">End. Bal</th>
-                      <th className="px-3 py-2.5 text-center whitespace-nowrap">Reconciled</th>
-                      <th className="px-4 py-2.5 text-right whitespace-nowrap">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {yearStatements.map((stmt) => (
-                      <tr key={stmt.id} className="hover:bg-[#F2F7FF]/50">
-                        <td className="px-4 py-3">
-                          <div className="font-medium text-slate-900">
-                            {stmt.bankName} · {stmt.accountName}
-                            {stmt.accountNumberLast4 ? ` (••${stmt.accountNumberLast4})` : ""}
-                          </div>
-                          <div className="text-[11.5px] text-slate-500 mt-0.5">
-                            {stmt.businessName} · {stmt.fileName} · {stmt.txCount} transactions · {stmt.pageCount} pages
-                            {stmt.parseMethod === "ai_fallback" ? " · AI fallback" : " · Local PDF"}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 whitespace-nowrap font-mono text-[12px] text-slate-700">
-                          {stmt.statementStart && stmt.statementEnd
-                            ? `${stmt.statementStart} → ${stmt.statementEnd}`
-                            : stmt.statementMonth}
-                        </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-700">
-                          {stmt.beginningBalance !== null
-                            ? formatUsd(stmt.beginningBalance)
-                            : "—"}
-                        </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-emerald-700">
-                          +{formatUsd(stmt.extractedDepositsTotal)}
-                          <div className="text-[10.5px] text-slate-400">
-                            {stmt.extractedDepositsCount}
-                            {stmt.summaryDepositsCount !== null
-                              ? ` / ${stmt.summaryDepositsCount}`
-                              : ""}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-800">
-                          -{formatUsd(stmt.extractedWithdrawalsTotal)}
-                          <div className="text-[10.5px] text-slate-400">
-                            {stmt.extractedWithdrawalsCount}
-                            {stmt.summaryWithdrawalsCount !== null
-                              ? ` / ${stmt.summaryWithdrawalsCount}`
-                              : ""}
-                          </div>
-                        </td>
-                        <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-700">
-                          {stmt.endingBalance !== null
-                            ? formatUsd(stmt.endingBalance)
-                            : "—"}
-                        </td>
-                        <td className="px-3 py-3 text-center whitespace-nowrap">
-                          {stmt.reconciles ? (
-                            <span className="text-[12px] font-medium text-emerald-700">
-                              Exact Match
-                            </span>
-                          ) : (
-                            <span className="text-[12px] font-medium text-amber-700">
-                              Diff {formatUsd(stmt.reconcileDelta)}
-                            </span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3 text-right whitespace-nowrap">
-                          {confirmDeleteStmtId === stmt.id ? (
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onDeleteStatement(stmt.id);
-                                  setConfirmDeleteStmtId(null);
-                                }}
-                                className="text-[12px] font-medium text-red-700 bg-red-50 border border-red-200 rounded px-2 py-0.5 cursor-pointer"
-                              >
-                                Confirm
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setConfirmDeleteStmtId(null)}
-                                className="text-[12px] text-slate-500 cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteStmtId(stmt.id)}
-                              className="text-[12px] text-red-600 hover:underline cursor-pointer"
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </td>
+              <div>
+                {/* Statements Filter & Bulk Delete Toolbar */}
+                <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2.5 text-[12.5px]">
+                    <label className="text-slate-600 font-medium" htmlFor="stmt-year-filter">
+                      Year:
+                    </label>
+                    <select
+                      id="stmt-year-filter"
+                      value={effectiveStmtYear}
+                      onChange={(e) => {
+                        setSelectedYear(e.target.value);
+                        setSelectedStmtIds(new Set());
+                        setConfirmBulkDeleteStmts(false);
+                      }}
+                      className="bg-white border border-slate-200 text-slate-800 rounded-[7px] px-2.5 py-1 text-[12.5px] font-medium outline-none focus:border-[#006EFF]"
+                    >
+                      <option value="all">All Years ({statements.length})</option>
+                      {statementYears.map((yr) => {
+                        const cnt = statements.filter((s) => (s.statementYear || "Unknown") === yr).length;
+                        return (
+                          <option key={yr} value={yr}>
+                            {yr === "Unknown" ? "Unknown Year" : `Tax Year ${yr}`} ({cnt})
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <span className="text-slate-500">
+                      Showing <strong className="text-slate-800">{filteredStatements.length}</strong> statement{filteredStatements.length === 1 ? "" : "s"}
+                    </span>
+                    {filteredStatements.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllFilteredStatements}
+                        className="text-[#006EFF] hover:underline font-medium cursor-pointer"
+                      >
+                        {filteredStatements.every((s) => selectedStmtIds.has(s.id))
+                          ? "Clear selection"
+                          : `Select all (${filteredStatements.length})`}
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedStmtVisibleIds.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[12px] text-slate-700 font-medium">
+                        {selectedStmtVisibleIds.length} selected ({selectedStmtTxCount} line item{selectedStmtTxCount === 1 ? "" : "s"})
+                      </span>
+                      {confirmBulkDeleteStmts ? (
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleConfirmBulkDeleteStatements}
+                            className="bg-red-600 hover:bg-red-700 text-white rounded-[7px] px-3 py-1 text-[12px] font-medium cursor-pointer"
+                          >
+                            Confirm Delete ({selectedStmtVisibleIds.length})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDeleteStmts(false)}
+                            className="bg-white border border-slate-200 text-slate-600 hover:text-slate-800 rounded-[7px] px-2.5 py-1 text-[12px] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkDeleteStmts(true)}
+                          className="bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 rounded-[7px] px-3 py-1 text-[12px] font-medium cursor-pointer"
+                        >
+                          Delete Selected ({selectedStmtVisibleIds.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-[11.5px] font-semibold uppercase tracking-wider text-slate-500">
+                        <th className="px-3 py-2.5 w-9">
+                          <input
+                            type="checkbox"
+                            checked={
+                              filteredStatements.length > 0 &&
+                              filteredStatements.every((s) => selectedStmtIds.has(s.id))
+                            }
+                            onChange={toggleSelectAllFilteredStatements}
+                            className="rounded border-slate-300 text-[#006EFF] cursor-pointer"
+                            aria-label="Select all visible statements"
+                          />
+                        </th>
+                        <th className="px-3 py-2.5">Statement / File</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">Period</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Beg. Bal</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Deposits</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">Withdrawals</th>
+                        <th className="px-3 py-2.5 text-right whitespace-nowrap">End. Bal</th>
+                        <th className="px-3 py-2.5 text-center whitespace-nowrap">Reconciled</th>
+                        <th className="px-4 py-2.5 text-right whitespace-nowrap">Actions</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredStatements.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="px-4 py-10 text-center text-[13.5px] text-slate-500">
+                            No statements uploaded for this year filter.
+                          </td>
+                        </tr>
+                      ) : (
+                        filteredStatements.map((stmt) => {
+                          const isChecked = selectedStmtIds.has(stmt.id);
+                          return (
+                            <tr
+                              key={stmt.id}
+                              className={
+                                isChecked
+                                  ? "bg-[#E5F0FF]/55 hover:bg-[#E5F0FF]/70"
+                                  : "hover:bg-[#F2F7FF]/50"
+                              }
+                            >
+                              <td className="px-3 py-3 align-top">
+                                <input
+                                  type="checkbox"
+                                  checked={isChecked}
+                                  onChange={() => toggleSelectStatement(stmt.id)}
+                                  className="rounded border-slate-300 text-[#006EFF] cursor-pointer mt-1"
+                                  aria-label={`Select statement ${stmt.fileName}`}
+                                />
+                              </td>
+                              <td className="px-3 py-3">
+                                <div className="font-medium text-slate-900">
+                                  {stmt.bankName} · {stmt.accountName}
+                                  {stmt.accountNumberLast4 ? ` (••${stmt.accountNumberLast4})` : ""}
+                                </div>
+                                <div className="text-[11.5px] text-slate-500 mt-0.5">
+                                  {stmt.businessName} · {stmt.fileName} · {stmt.txCount} transactions · {stmt.pageCount} pages
+                                  {stmt.parseMethod === "ai_fallback" ? " · AI fallback" : " · Local PDF"}
+                                </div>
+                              </td>
+                              <td className="px-3 py-3 whitespace-nowrap font-mono text-[12px] text-slate-700">
+                                {stmt.statementStart && stmt.statementEnd
+                                  ? `${stmt.statementStart} → ${stmt.statementEnd}`
+                                  : stmt.statementMonth}
+                              </td>
+                              <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-700">
+                                {stmt.beginningBalance !== null
+                                  ? formatUsd(stmt.beginningBalance)
+                                  : "—"}
+                              </td>
+                              <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-emerald-700">
+                                +{formatUsd(stmt.extractedDepositsTotal)}
+                                <div className="text-[10.5px] text-slate-400">
+                                  {stmt.extractedDepositsCount}
+                                  {stmt.summaryDepositsCount !== null
+                                    ? ` / ${stmt.summaryDepositsCount}`
+                                    : ""}
+                                </div>
+                              </td>
+                              <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-800">
+                                -{formatUsd(stmt.extractedWithdrawalsTotal)}
+                                <div className="text-[10.5px] text-slate-400">
+                                  {stmt.extractedWithdrawalsCount}
+                                  {stmt.summaryWithdrawalsCount !== null
+                                    ? ` / ${stmt.summaryWithdrawalsCount}`
+                                    : ""}
+                                </div>
+                              </td>
+                              <td className="px-3 py-3 text-right whitespace-nowrap font-mono tabular-nums text-slate-700">
+                                {stmt.endingBalance !== null
+                                  ? formatUsd(stmt.endingBalance)
+                                  : "—"}
+                              </td>
+                              <td className="px-3 py-3 text-center whitespace-nowrap">
+                                {stmt.reconciles ? (
+                                  <span className="text-[12px] font-medium text-emerald-700">
+                                    Exact Match
+                                  </span>
+                                ) : (
+                                  <span className="text-[12px] font-medium text-amber-700">
+                                    Diff {formatUsd(stmt.reconcileDelta)}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 text-right whitespace-nowrap">
+                                {confirmDeleteStmtId === stmt.id ? (
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (activeTx && activeTx.statementId === stmt.id) {
+                                          setActiveTxId(null);
+                                        }
+                                        onDeleteStatement(stmt.id);
+                                        setSelectedStmtIds((prev) => {
+                                          const next = new Set(prev);
+                                          next.delete(stmt.id);
+                                          return next;
+                                        });
+                                        setConfirmDeleteStmtId(null);
+                                      }}
+                                      className="text-[12px] font-medium text-red-700 bg-red-50 border border-red-200 rounded px-2 py-0.5 cursor-pointer"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteStmtId(null)}
+                                      className="text-[12px] text-slate-500 cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="inline-flex items-center gap-3">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleExportSingleStatementCsv(stmt)}
+                                      className="text-[12px] text-[#006EFF] hover:underline cursor-pointer"
+                                      title="Export detailed IRS audit CSV for this statement only"
+                                    >
+                                      Audit CSV
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmDeleteStmtId(stmt.id)}
+                                      className="text-[12px] text-red-600 hover:underline cursor-pointer"
+                                    >
+                                      Delete
+                                    </button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
           </div>

@@ -316,6 +316,8 @@ export interface BankTransaction {
   monthKey: string; // YYYY-MM or "Unknown"
   year: string; // YYYY or "Unknown"
   checkNumber: string | null;
+  referenceNumber?: string | null;
+  transactionNumber?: string | null;
   rawDescription: string;
   merchant: string;
   amount: number; // Always positive USD amount

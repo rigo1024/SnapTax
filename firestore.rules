@@ -106,7 +106,8 @@ service cloud.firestore {
     function isValidBankTransaction(data, userId) {
       return data.keys().hasOnly([
         'id', 'ownerId', 'statementId', 'statementFileName', 'pageNumber',
-        'date', 'monthKey', 'year', 'checkNumber', 'rawDescription',
+        'date', 'monthKey', 'year', 'checkNumber', 'referenceNumber',
+        'transactionNumber', 'rawDescription',
         'merchant', 'amount', 'direction', 'kind', 'category',
         'scheduleCLine', 'runningBalance', 'includedInScheduleC',
         'verified', 'needsReview', 'reviewReason', 'matchedReceiptRowId',
@@ -121,6 +122,8 @@ service cloud.firestore {
       && isBoundedString(data.monthKey, 16)
       && isBoundedString(data.year, 16)
       && isOptionalBoundedString(data, 'checkNumber', 32)
+      && isOptionalBoundedString(data, 'referenceNumber', 120)
+      && isOptionalBoundedString(data, 'transactionNumber', 120)
       && isBoundedString(data.rawDescription, 1200)
       && isBoundedString(data.merchant, 200)
       && data.amount is number && data.amount >= 0 && data.amount < 100000000
@@ -228,7 +231,8 @@ service cloud.firestore {
           && request.resource.data.firestoreCreatedAt == resource.data.firestoreCreatedAt
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
             'statementId', 'statementFileName', 'pageNumber', 'date', 'monthKey',
-            'year', 'checkNumber', 'rawDescription', 'merchant', 'amount',
+            'year', 'checkNumber', 'referenceNumber', 'transactionNumber',
+            'rawDescription', 'merchant', 'amount',
             'direction', 'kind', 'category', 'scheduleCLine', 'runningBalance',
             'includedInScheduleC', 'verified', 'needsReview', 'reviewReason',
             'matchedReceiptRowId', 'note', 'updatedAt', 'firestoreUpdatedAt'
