@@ -138,6 +138,8 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   onOpenScheduleC,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const ruleFormRef = useRef<HTMLFormElement | null>(null);
+  const ruleLabelInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [selectedYear, setSelectedYear] = useState<string>("all");
   const [viewMode, setViewMode] = useState<BankViewMode>("master");
@@ -1184,7 +1186,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
   return (
     <div
-      className="space-y-5"
+      className="space-y-5 text-slate-900"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -1880,6 +1882,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 </div>
 
                 <form
+                  ref={ruleFormRef}
                   onSubmit={handleSaveCheckRule}
                   className="bg-[#F8FBFF] border border-[#006EFF]/20 rounded-[10px] p-4 grid grid-cols-1 md:grid-cols-6 gap-3 items-end"
                 >
@@ -1888,13 +1891,12 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       Exact Amount ($)
                     </label>
                     <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
+                      type="text"
+                      inputMode="decimal"
                       placeholder="850.00"
                       value={ruleAmountInput}
                       onChange={(e) => setRuleAmountInput(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 font-mono outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div className="md:col-span-2">
@@ -1902,11 +1904,12 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       Payee / Label
                     </label>
                     <input
+                      ref={ruleLabelInputRef}
                       type="text"
                       placeholder="e.g. Office Rent, Landlord, Dental Lab"
                       value={ruleLabelInput}
                       onChange={(e) => setRuleLabelInput(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div>
@@ -2128,6 +2131,11 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                                     setRuleMatchType(grp.existingRule?.matchType || "check_only");
                                     setRuleIncluded(grp.existingRule?.includedInScheduleC ?? true);
                                     setRuleFormMsg(null);
+                                    ruleFormRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+                                    setTimeout(() => {
+                                      ruleLabelInputRef.current?.focus();
+                                      ruleLabelInputRef.current?.select();
+                                    }, 120);
                                   }}
                                   className="text-[12px] font-medium text-[#006EFF] hover:underline cursor-pointer"
                                 >
@@ -2180,7 +2188,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       placeholder="2021"
                       value={cYear}
                       onChange={(e) => setCYear(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 font-mono outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div className="md:col-span-2">
@@ -2192,7 +2200,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       placeholder="e.g. Maria Lopez"
                       value={cName}
                       onChange={(e) => setCName(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div>
@@ -2204,7 +2212,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       placeholder="Dental Assistant"
                       value={cRole}
                       onChange={(e) => setCRole(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div>
@@ -2217,7 +2225,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       placeholder="1234"
                       value={cTinLast4}
                       onChange={(e) => setCTinLast4(e.target.value.replace(/\D/g, "").slice(0, 4))}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 font-mono outline-none focus:border-[#006EFF]"
                     />
                   </div>
                   <div>
@@ -2225,13 +2233,12 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       Annual Amount ($)
                     </label>
                     <input
-                      type="number"
-                      step="0.01"
-                      min="0.01"
+                      type="text"
+                      inputMode="decimal"
                       placeholder="12000.00"
                       value={cAmount}
                       onChange={(e) => setCAmount(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] font-mono outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 font-mono outline-none focus:border-[#006EFF]"
                     />
                   </div>
 
@@ -2260,7 +2267,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                       placeholder="Optional memo or check reference"
                       value={cNotes}
                       onChange={(e) => setCNotes(e.target.value)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2.5 py-1.5 text-[13px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-[#006EFF]"
                     />
                   </div>
 

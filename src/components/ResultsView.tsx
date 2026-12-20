@@ -1240,7 +1240,7 @@ export const ResultsView: React.FC<ResultsViewProps> = ({
       </aside>
 
       {/* Main SaaS Content Area */}
-      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white relative">
+      <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white text-slate-900 relative">
         {isDraggingOver && (
           <div className="absolute inset-0 z-40 bg-[#006EFF]/15 border-4 border-dashed border-[#006EFF] flex items-center justify-center pointer-events-none">
             <div className="bg-white text-[#006EFF] px-6 py-4 rounded-[14px] shadow-xl text-[18px] font-medium">
