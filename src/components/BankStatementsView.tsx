@@ -843,7 +843,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     ).length;
 
     return (
-      <aside className="w-full xl:w-[360px] shrink-0 border-t xl:border-t-0 xl:border-l border-slate-200 bg-[#F8FBFF] p-4 flex flex-col gap-4">
+      <aside className="w-full xl:w-[350px] shrink-0 border-t xl:border-t-0 xl:border-l border-slate-200 bg-[#F8FBFF] p-4 flex flex-col gap-3.5 xl:sticky xl:top-2 xl:self-start xl:max-h-[calc(100vh-104px)] xl:overflow-y-auto xl:rounded-br-[12px] z-10">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="text-[11px] font-mono uppercase tracking-wider text-[#006EFF]">
@@ -1036,7 +1036,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                         : activeTx.includedInScheduleC,
                   });
                 }}
-                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 min-h-[30px] text-[12px] text-slate-900 outline-none focus:border-[#006EFF]"
               >
                 <option value="expense">Expense</option>
                 <option value="check">Check</option>
@@ -1061,7 +1061,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     { learnVendorRule: activeTx.kind === "expense" }
                   )
                 }
-                className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+                className="w-full bg-white border border-slate-200 rounded px-2 py-1 min-h-[30px] text-[12px] text-slate-900 outline-none focus:border-[#006EFF]"
               >
                 {ALL_RECEIPT_CATEGORIES.map((cat) => (
                   <option key={cat} value={cat}>
@@ -1087,7 +1087,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   { learnVendorRule: activeTx.kind === "expense" }
                 );
               }}
-              className="w-full bg-white border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-[#006EFF]"
+              className="w-full bg-white border border-slate-200 rounded px-2 py-1 min-h-[30px] text-[12px] text-slate-900 outline-none focus:border-[#006EFF]"
             >
               {SCHEDULE_C_SECTIONS.map((sec) => (
                 <option key={sec.line} value={sec.line}>
@@ -1477,9 +1477,9 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
             </div>
           </div>
 
-          {/* Sub-view tabs & search */}
-          <div className="bg-white border border-slate-200 rounded-[12px] overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          {/* Sub-view tabs & search (no overflow-hidden here so the right-hand Line Item Inspector stays sticky while scrolling) */}
+          <div className="bg-white border border-slate-200 rounded-[12px]">
+            <div className="px-4 py-3 border-b border-slate-200 rounded-t-[12px] flex flex-col xl:flex-row xl:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
@@ -1615,7 +1615,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 <select
                   value={bulkCategory}
                   onChange={(e) => setBulkCategory(e.target.value as ReceiptCategory | "")}
-                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] outline-none"
+                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
                 >
                   <option value="">Set Category…</option>
                   {ALL_RECEIPT_CATEGORIES.map((c) => (
@@ -1627,7 +1627,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                 <select
                   value={bulkLine}
                   onChange={(e) => setBulkLine(e.target.value)}
-                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] outline-none"
+                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
                 >
                   <option value="">Set Schedule C Line…</option>
                   {SCHEDULE_C_SECTIONS.map((s) => (
@@ -1656,7 +1656,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
 
             {/* Split View Body for Master / Monthly */}
             {(viewMode === "master" || viewMode === "monthly") && (
-              <div className="flex flex-col xl:flex-row">
+              <div className="flex flex-col xl:flex-row items-stretch">
                 <div className="flex-1 min-w-0">
                   {viewMode === "master" ? (
                     <div className="overflow-x-auto">
@@ -1916,7 +1916,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     <select
                       value={ruleCategoryInput}
                       onChange={(e) => setRuleCategoryInput(e.target.value as ReceiptCategory)}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] text-slate-900 outline-none focus:border-[#006EFF]"
                     >
                       {ALL_RECEIPT_CATEGORIES.map((cat) => (
                         <option key={cat} value={cat}>
@@ -1932,7 +1932,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     <select
                       value={ruleLineInput}
                       onChange={(e) => setRuleLineInput(Number(e.target.value))}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] text-slate-900 outline-none focus:border-[#006EFF]"
                     >
                       {SCHEDULE_C_SECTIONS.map((s) => (
                         <option key={s.line} value={s.line}>
@@ -2242,7 +2242,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     <select
                       value={cLine}
                       onChange={(e) => setCLine(Number(e.target.value))}
-                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] outline-none focus:border-[#006EFF]"
+                      className="w-full bg-white border border-slate-200 rounded-[7px] px-2 py-1.5 text-[12.5px] text-slate-900 outline-none focus:border-[#006EFF]"
                     >
                       <option value={10}>10. Contract Labor (1099-NEC)</option>
                       <option value={29}>29. Wages (Employees)</option>
