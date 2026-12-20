@@ -12,14 +12,19 @@ import {
   SCHEDULE_C_SECTIONS,
   extractBankReferenceDetails,
   getScheduleCSectionInfo,
+  normalizeVendorKey,
 } from "../utils/categorizer";
 import {
   buildBankAuditCsv,
   computeBankSummary,
+  findMatchingBankTransactionsByMerchant,
   formatMonthKeyLabel,
   formatUsd,
   getRecurringCheckAmounts,
+  groupNeedsReviewByMerchant,
+  isGenericCheckMerchantLabel,
   isLikelyMisreadDebit,
+  matchesBankMerchant,
   toAmountCents,
   triggerCsvDownload,
 } from "../utils/bankStatementUtils";
@@ -76,12 +81,22 @@ interface BankStatementsViewProps {
   onUpdateTransaction: (
     txId: string,
     patch: Partial<BankTransaction>,
-    options?: { learnVendorRule?: boolean }
+    options?: {
+      learnVendorRule?: boolean;
+      applyToMatchingMerchants?: boolean;
+      merchantMatchText?: string;
+      clearNeedsReview?: boolean;
+    }
   ) => void;
   onBulkUpdateTransactions: (
     txIds: string[],
     patch: Partial<BankTransaction>,
-    options?: { learnVendorRule?: boolean }
+    options?: {
+      learnVendorRule?: boolean;
+      applyToMatchingMerchants?: boolean;
+      merchantMatchText?: string;
+      clearNeedsReview?: boolean;
+    }
   ) => void;
   onDeleteStatement: (statementId: string) => void;
   onDeleteStatements?: (statementIds: string[]) => void;
@@ -153,12 +168,21 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   const [confirmBulkDeleteStmts, setConfirmBulkDeleteStmts] = useState(false);
   const [bulkCategory, setBulkCategory] = useState<ReceiptCategory | "">("");
   const [bulkLine, setBulkLine] = useState<string>("");
+  const [bulkIncluded, setBulkIncluded] = useState<"" | "include" | "exclude">("");
+  const [bulkApplyToMerchant, setBulkApplyToMerchant] = useState<boolean>(true);
+  const [merchantActionNotice, setMerchantActionNotice] = useState<string | null>(null);
+  const [showReviewByMerchant, setShowReviewByMerchant] = useState<boolean>(false);
+  const [merchantDrafts, setMerchantDrafts] = useState<
+    Record<string, { category: ReceiptCategory; scheduleCLine: number; included: boolean }>
+  >({});
   const [confirmDeleteStmtId, setConfirmDeleteStmtId] = useState<string | null>(null);
   const [activeTxId, setActiveTxId] = useState<string | null>(null);
   const [detailNoteDraft, setDetailNoteDraft] = useState<string>("");
   const [detailMerchantDraft, setDetailMerchantDraft] = useState<string>("");
   const [detailRefDraft, setDetailRefDraft] = useState<string>("");
   const [detailTxnDraft, setDetailTxnDraft] = useState<string>("");
+  const [detailMatchTextDraft, setDetailMatchTextDraft] = useState<string>("");
+  const [detailApplyVerify, setDetailApplyVerify] = useState<boolean>(false);
 
   // Check Amount Rule form state
   const [ruleEditingId, setRuleEditingId] = useState<string | null>(null);
@@ -351,6 +375,8 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     setDetailNoteDraft(tx.note || "");
     setDetailRefDraft(tx.referenceNumber ?? fallbackRefs?.referenceNumber ?? "");
     setDetailTxnDraft(tx.transactionNumber ?? fallbackRefs?.transactionNumber ?? "");
+    setDetailMatchTextDraft(isGenericCheckMerchantLabel(tx.merchant) ? "" : tx.merchant);
+    setDetailApplyVerify(false);
   };
 
   const prefillCheckRuleFromTx = (tx: BankTransaction) => {
@@ -469,6 +495,41 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     });
   };
 
+  const selectedMerchantMatchInfo = useMemo(() => {
+    if (selectedIds.size === 0) {
+      return { merchantLabels: [] as string[], matchCount: 0, extraMatchCount: 0 };
+    }
+    const labelByKey = new Map<string, string>();
+    for (const tx of transactions) {
+      if (!selectedIds.has(tx.id)) continue;
+      if (tx.kind === "deposit" || tx.kind === "refund") continue;
+      if (isGenericCheckMerchantLabel(tx.merchant)) continue;
+      const key = normalizeVendorKey(tx.merchant);
+      if (key && key.length >= 2 && !labelByKey.has(key)) {
+        labelByKey.set(key, tx.merchant);
+      }
+    }
+    const merchantLabels = Array.from(labelByKey.values());
+    if (merchantLabels.length === 0) {
+      return { merchantLabels, matchCount: 0, extraMatchCount: 0 };
+    }
+    let matchCount = 0;
+    let extraMatchCount = 0;
+    for (const tx of transactions) {
+      if (tx.kind === "deposit" || tx.kind === "refund") continue;
+      if (merchantLabels.some((m) => matchesBankMerchant(tx, m))) {
+        matchCount += 1;
+        if (!selectedIds.has(tx.id)) extraMatchCount += 1;
+      }
+    }
+    return { merchantLabels, matchCount, extraMatchCount };
+  }, [selectedIds, transactions]);
+
+  const needsReviewMerchantData = useMemo(() => {
+    const needsReviewTxs = yearTransactions.filter((t) => t.needsReview && !t.verified);
+    return groupNeedsReviewByMerchant(needsReviewTxs, transactions);
+  }, [yearTransactions, transactions]);
+
   const toggleSelectAllFiltered = () => {
     if (
       filteredTransactions.length > 0 &&
@@ -480,15 +541,73 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     }
   };
 
-  const handleApplyBulkUpdate = () => {
+  const runBulkPatch = (
+    patch: Partial<BankTransaction>,
+    opts?: { clearNeedsReview?: boolean; label?: string }
+  ) => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
+    const applyWide =
+      bulkApplyToMerchant && selectedMerchantMatchInfo.merchantLabels.length > 0;
+    const finalPatch: Partial<BankTransaction> = opts?.clearNeedsReview
+      ? { ...patch, needsReview: false, reviewReason: null }
+      : patch;
+    onBulkUpdateTransactions(ids, finalPatch, {
+      applyToMatchingMerchants: applyWide,
+      learnVendorRule:
+        applyWide &&
+        (finalPatch.category !== undefined || finalPatch.scheduleCLine !== undefined),
+      clearNeedsReview: opts?.clearNeedsReview,
+    });
+    const affectedCount = applyWide
+      ? Math.max(selectedIds.size, selectedMerchantMatchInfo.matchCount)
+      : selectedIds.size;
+    const targetDesc =
+      applyWide && selectedMerchantMatchInfo.merchantLabels.length === 1
+        ? ` matching "${selectedMerchantMatchInfo.merchantLabels[0]}"`
+        : applyWide && selectedMerchantMatchInfo.merchantLabels.length > 1
+          ? ` across ${selectedMerchantMatchInfo.merchantLabels.length} merchants`
+          : "";
+    setMerchantActionNotice(
+      `Applied${opts?.label ? ` ${opts.label}` : ""} to ${affectedCount} charge${affectedCount === 1 ? "" : "s"}${targetDesc}${
+        applyWide && (finalPatch.category !== undefined || finalPatch.scheduleCLine !== undefined)
+          ? " and saved auto-rule for future statements."
+          : "."
+      }`
+    );
+    setSelectedIds(new Set());
+  };
+
+  const handleApplyBulkUpdate = () => {
     const patch: Partial<BankTransaction> = {};
     if (bulkCategory) patch.category = bulkCategory;
-    if (bulkLine) patch.scheduleCLine = Number(bulkLine);
+    if (bulkLine) {
+      patch.scheduleCLine = Number(bulkLine);
+      if (!bulkCategory) {
+        patch.category = getScheduleCSectionInfo(Number(bulkLine)).defaultCategory;
+      }
+    }
+    if (bulkIncluded === "include") {
+      patch.includedInScheduleC = true;
+      patch.direction = "debit";
+    } else if (bulkIncluded === "exclude") {
+      patch.includedInScheduleC = false;
+    }
     if (Object.keys(patch).length === 0) return;
-    onBulkUpdateTransactions(ids, patch, { learnVendorRule: false });
-    setSelectedIds(new Set());
+
+    const parts: string[] = [];
+    if (patch.category) parts.push(patch.category);
+    if (patch.scheduleCLine) parts.push(`Line ${patch.scheduleCLine}`);
+    if (bulkIncluded === "include") parts.push("Deduction (Included)");
+    if (bulkIncluded === "exclude") parts.push("Excluded");
+
+    runBulkPatch(patch, {
+      clearNeedsReview: true,
+      label: parts.join(" · "),
+    });
+    setBulkCategory("");
+    setBulkLine("");
+    setBulkIncluded("");
   };
 
   const handleExportAuditCsv = (monthKeyOverride?: string) => {
@@ -1156,6 +1275,99 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           </div>
         </div>
 
+        {/* Shortcut to auto-apply Category / Line / Deduction across ALL charges from this merchant */}
+        {activeTx.kind !== "deposit" &&
+          activeTx.kind !== "refund" &&
+          !isGenericCheckMerchantLabel(activeTx.merchant) && (() => {
+            const matchQuery = detailMatchTextDraft.trim();
+            const matchingTxs = findMatchingBankTransactionsByMerchant(
+              transactions,
+              activeTx.merchant,
+              matchQuery
+            );
+            const matchingReviewCount = matchingTxs.filter(
+              (t) => t.needsReview && !t.verified
+            ).length;
+            const totalMatchedUsd = matchingTxs.reduce((s, t) => s + t.amount, 0);
+            return (
+              <div className="bg-emerald-50/70 border border-emerald-200 rounded-[10px] p-3 space-y-2 text-[12px]">
+                <div className="font-semibold text-emerald-900">
+                  Auto-Apply to All Charges from Merchant
+                </div>
+                <div className="text-[11.5px] text-emerald-800/90 leading-snug">
+                  Apply <strong>{activeTx.category}</strong> ·{" "}
+                  <strong>Line {activeTx.scheduleCLine}</strong> ·{" "}
+                  <strong>{activeTx.includedInScheduleC ? "Deduction" : "Excluded"}</strong>{" "}
+                  to every matching charge and save as an auto-rule for future uploads.
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-medium text-emerald-900/80 mb-0.5">
+                    Match merchant or keyword (editable)
+                  </label>
+                  <input
+                    type="text"
+                    value={detailMatchTextDraft}
+                    onChange={(e) => setDetailMatchTextDraft(e.target.value)}
+                    placeholder={activeTx.merchant}
+                    className="w-full bg-white border border-emerald-300 rounded px-2 py-1 text-[12px] text-slate-900 placeholder:text-slate-400 outline-none focus:border-emerald-600"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-emerald-800">
+                  <span>
+                    {matchingTxs.length} matching charge{matchingTxs.length === 1 ? "" : "s"} (
+                    {formatUsd(totalMatchedUsd)})
+                  </span>
+                  {matchingReviewCount > 0 && (
+                    <span className="font-medium text-amber-700">
+                      {matchingReviewCount} in Needs Review
+                    </span>
+                  )}
+                </div>
+                <label className="flex items-center gap-1.5 text-[11.5px] text-emerald-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={detailApplyVerify}
+                    onChange={(e) => setDetailApplyVerify(e.target.checked)}
+                    className="rounded border-emerald-400 text-emerald-600 cursor-pointer"
+                  />
+                  Also mark all matching charges as Verified
+                </label>
+                <button
+                  type="button"
+                  disabled={matchingTxs.length === 0}
+                  onClick={() => {
+                    const patch: Partial<BankTransaction> = {
+                      category: activeTx.category,
+                      scheduleCLine: activeTx.scheduleCLine,
+                      includedInScheduleC: activeTx.includedInScheduleC,
+                      kind: activeTx.kind,
+                      direction: activeTx.direction,
+                      needsReview: false,
+                      reviewReason: null,
+                    };
+                    if (detailApplyVerify) patch.verified = true;
+                    onUpdateTransaction(activeTx.id, patch, {
+                      applyToMatchingMerchants: true,
+                      learnVendorRule: true,
+                      merchantMatchText: matchQuery,
+                      clearNeedsReview: true,
+                    });
+                    setMerchantActionNotice(
+                      `Auto-applied ${activeTx.category} · Line ${activeTx.scheduleCLine} · ${
+                        activeTx.includedInScheduleC ? "Included" : "Excluded"
+                      } to ${matchingTxs.length} charge${matchingTxs.length === 1 ? "" : "s"} matching "${
+                        matchQuery || activeTx.merchant
+                      }" and saved auto-rule.`
+                    );
+                  }}
+                  className="w-full py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded text-[12px] font-medium cursor-pointer"
+                >
+                  Apply to All {matchingTxs.length} Charge{matchingTxs.length === 1 ? "" : "s"}
+                </button>
+              </div>
+            );
+          })()}
+
         {/* Shortcut to auto-identify recurring exact check/debit amount */}
         {activeTx.direction === "debit" && onUpsertCheckAmountRule && (
           <div className="bg-[#E5F0FF]/60 border border-[#006EFF]/20 rounded-[10px] p-3 space-y-2 text-[12px]">
@@ -1549,110 +1761,371 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                     </button>
                   ))}
                 </div>
-                <span className="text-[11.5px] text-slate-400">
-                  Click any row to inspect &amp; edit details
-                </span>
+                <div className="flex items-center gap-2">
+                  {filterMode === "needs_review" && needsReviewMerchantData.groups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowReviewByMerchant((v) => !v)}
+                      className={`whitespace-nowrap shrink-0 px-2.5 py-1 rounded-[6px] text-[12px] font-medium border cursor-pointer transition ${
+                        showReviewByMerchant
+                          ? "bg-[#006EFF] border-[#006EFF] text-white"
+                          : "bg-white border-[#006EFF]/35 text-[#006EFF] hover:bg-[#E5F0FF]"
+                      }`}
+                    >
+                      {showReviewByMerchant
+                        ? "Hide Merchant Grouping"
+                        : `Group by Merchant (${needsReviewMerchantData.groups.length})`}
+                    </button>
+                  )}
+                  <span className="text-[11.5px] text-slate-400">
+                    Click any row to inspect &amp; edit details
+                  </span>
+                </div>
               </div>
             )}
 
+            {/* Inline Merchant Auto-Apply Confirmation Banner */}
+            {merchantActionNotice && (
+              <div className="px-4 py-2 bg-emerald-50 border-b border-emerald-200 flex items-center justify-between gap-3 text-[12.5px] text-emerald-900">
+                <span>{merchantActionNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setMerchantActionNotice(null)}
+                  className="text-emerald-700 hover:underline text-[12px] font-medium cursor-pointer whitespace-nowrap"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Needs Review: Group by Merchant Quick-Apply Table */}
+            {(viewMode === "master" || viewMode === "monthly") &&
+              filterMode === "needs_review" &&
+              showReviewByMerchant &&
+              needsReviewMerchantData.groups.length > 0 && (
+                <div className="border-b border-slate-200 bg-[#F8FBFF]">
+                  <div className="px-4 py-2.5 border-b border-slate-200/80 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-[13px] font-semibold text-slate-900">
+                        Needs Review — Grouped by Merchant ({needsReviewMerchantData.groups.length}{" "}
+                        vendors)
+                      </div>
+                      <div className="text-[11.5px] text-slate-500">
+                        Pick a category, Schedule C line, and deduction status once per vendor to
+                        apply to every matching charge across all statements and future imports.
+                        {needsReviewMerchantData.genericCheckCount > 0 && (
+                          <>
+                            {" "}
+                            ({needsReviewMerchantData.genericCheckCount} check rows stay under{" "}
+                            <button
+                              type="button"
+                              onClick={() => setViewMode("check_rules")}
+                              className="text-[#006EFF] hover:underline font-medium cursor-pointer"
+                            >
+                              Check Rules
+                            </button>
+                            .)
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="max-h-[340px] overflow-y-auto overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-[12px]">
+                      <thead className="sticky top-0 bg-slate-100/95 z-[1]">
+                        <tr className="border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                          <th className="px-3 py-2">Merchant</th>
+                          <th className="px-2.5 py-2 text-right whitespace-nowrap">Charges</th>
+                          <th className="px-2.5 py-2 text-right whitespace-nowrap">Review Total</th>
+                          <th className="px-2.5 py-2">Category</th>
+                          <th className="px-2.5 py-2">Schedule C Line</th>
+                          <th className="px-2.5 py-2 text-center whitespace-nowrap">Deduction</th>
+                          <th className="px-3 py-2 text-right whitespace-nowrap">Auto-Apply</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 bg-white">
+                        {needsReviewMerchantData.groups.map((grp) => {
+                          const draft = merchantDrafts[grp.vendorKey] || {
+                            category: grp.defaultCategory,
+                            scheduleCLine: grp.defaultScheduleCLine,
+                            included: grp.defaultIncluded,
+                          };
+                          return (
+                            <tr key={grp.vendorKey} className="hover:bg-[#F2F7FF]/50">
+                              <td className="px-3 py-2 max-w-[260px]">
+                                <div className="font-medium text-slate-900 truncate">
+                                  {grp.merchant}
+                                </div>
+                                <div className="text-[11px] text-slate-400 truncate">
+                                  {grp.sampleRaw}
+                                </div>
+                              </td>
+                              <td className="px-2.5 py-2 text-right whitespace-nowrap tabular-nums">
+                                <span className="font-semibold text-slate-900">{grp.count}</span>
+                                {grp.totalAllCount > grp.count && (
+                                  <span className="text-slate-400">
+                                    {" "}
+                                    / {grp.totalAllCount} total
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-2.5 py-2 text-right whitespace-nowrap font-mono tabular-nums text-slate-800">
+                                {formatUsd(grp.totalAmount)}
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <select
+                                  value={draft.category}
+                                  onChange={(e) => {
+                                    const nextCat = e.target.value as ReceiptCategory;
+                                    setMerchantDrafts((prev) => ({
+                                      ...prev,
+                                      [grp.vendorKey]: { ...draft, category: nextCat },
+                                    }));
+                                  }}
+                                  className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-900 outline-none focus:border-[#006EFF] w-[124px]"
+                                >
+                                  {ALL_RECEIPT_CATEGORIES.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                              <td className="px-2.5 py-2">
+                                <select
+                                  value={draft.scheduleCLine}
+                                  onChange={(e) => {
+                                    const nextLine = Number(e.target.value);
+                                    const sec = getScheduleCSectionInfo(nextLine);
+                                    setMerchantDrafts((prev) => ({
+                                      ...prev,
+                                      [grp.vendorKey]: {
+                                        ...draft,
+                                        scheduleCLine: nextLine,
+                                        category: sec.defaultCategory,
+                                      },
+                                    }));
+                                  }}
+                                  className="bg-white border border-slate-200 rounded px-1.5 py-1 text-[12px] text-slate-900 outline-none focus:border-[#006EFF] max-w-[172px]"
+                                >
+                                  {SCHEDULE_C_SECTIONS.map((s) => (
+                                    <option key={s.line} value={s.line}>
+                                      {s.line}. {s.name}
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+                              <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setMerchantDrafts((prev) => ({
+                                      ...prev,
+                                      [grp.vendorKey]: { ...draft, included: !draft.included },
+                                    }))
+                                  }
+                                  className={`px-2 py-0.5 rounded border text-[11px] font-medium cursor-pointer ${
+                                    draft.included
+                                      ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                                      : "bg-slate-50 border-slate-200 text-slate-500"
+                                  }`}
+                                >
+                                  {draft.included ? "Included" : "Excluded"}
+                                </button>
+                              </td>
+                              <td className="px-3 py-2 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSearchQuery(grp.merchant)}
+                                    className="text-[11.5px] text-slate-500 hover:text-[#006EFF] px-1.5 py-1 cursor-pointer"
+                                    title="Filter list to this merchant"
+                                  >
+                                    Filter
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onBulkUpdateTransactions(
+                                        grp.txIds,
+                                        {
+                                          category: draft.category,
+                                          scheduleCLine: draft.scheduleCLine,
+                                          includedInScheduleC: draft.included,
+                                          needsReview: false,
+                                          reviewReason: null,
+                                        },
+                                        {
+                                          applyToMatchingMerchants: true,
+                                          learnVendorRule: true,
+                                          clearNeedsReview: true,
+                                        }
+                                      );
+                                      setMerchantActionNotice(
+                                        `Applied ${draft.category} · Line ${draft.scheduleCLine} · ${
+                                          draft.included ? "Included" : "Excluded"
+                                        } to all ${grp.totalAllCount} charge${
+                                          grp.totalAllCount === 1 ? "" : "s"
+                                        } for "${grp.merchant}" and saved auto-rule for future imports.`
+                                      );
+                                    }}
+                                    className="bg-[#006EFF] hover:bg-[#0057CC] text-white rounded px-2.5 py-1 text-[11.5px] font-medium cursor-pointer"
+                                  >
+                                    Apply to All ({grp.totalAllCount})
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
             {/* Bulk actions bar */}
             {selectedIds.size > 0 && (viewMode === "master" || viewMode === "monthly") && (
-              <div className="px-4 py-2.5 bg-[#E5F0FF]/70 border-b border-[#006EFF]/20 flex flex-wrap items-center gap-2 text-[12.5px]">
-                <span className="font-semibold text-[#006EFF] mr-1">
-                  {selectedIds.size} selected
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onBulkUpdateTransactions(Array.from(selectedIds), {
-                      verified: true,
-                      needsReview: false,
-                    });
-                    setSelectedIds(new Set());
-                  }}
-                  className="bg-white border border-[#006EFF]/30 text-[#006EFF] rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-[#F2F7FF]"
-                >
-                  Verify
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onBulkUpdateTransactions(Array.from(selectedIds), {
-                      direction: "debit",
-                      kind: "expense",
-                      includedInScheduleC: true,
-                      needsReview: false,
-                      reviewReason: null,
-                    });
-                    setSelectedIds(new Set());
-                  }}
-                  className="bg-white border border-amber-300 text-amber-800 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-amber-50"
-                >
-                  Mark as Deduction (-)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onBulkUpdateTransactions(Array.from(selectedIds), {
-                      includedInScheduleC: true,
-                    });
-                    setSelectedIds(new Set());
-                  }}
-                  className="bg-white border border-emerald-300 text-emerald-700 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-emerald-50"
-                >
-                  Include
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onBulkUpdateTransactions(Array.from(selectedIds), {
-                      includedInScheduleC: false,
-                    });
-                    setSelectedIds(new Set());
-                  }}
-                  className="bg-white border border-slate-300 text-slate-600 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-slate-50"
-                >
-                  Exclude
-                </button>
-                <select
-                  value={bulkCategory}
-                  onChange={(e) => setBulkCategory(e.target.value as ReceiptCategory | "")}
-                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
-                >
-                  <option value="">Set Category…</option>
-                  {ALL_RECEIPT_CATEGORIES.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={bulkLine}
-                  onChange={(e) => setBulkLine(e.target.value)}
-                  className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
-                >
-                  <option value="">Set Schedule C Line…</option>
-                  {SCHEDULE_C_SECTIONS.map((s) => (
-                    <option key={s.line} value={String(s.line)}>
-                      {s.line}. {s.name}
-                    </option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={handleApplyBulkUpdate}
-                  disabled={!bulkCategory && !bulkLine}
-                  className="bg-[#006EFF] disabled:opacity-50 text-white rounded px-2.5 py-1 font-medium cursor-pointer"
-                >
-                  Apply
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setSelectedIds(new Set())}
-                  className="text-slate-600 hover:text-slate-900 ml-auto cursor-pointer"
-                >
-                  Clear
-                </button>
+              <div className="px-4 py-2.5 bg-[#E5F0FF]/70 border-b border-[#006EFF]/20 flex flex-col gap-2 text-[12.5px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-[#006EFF] mr-1">
+                    {selectedIds.size} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runBulkPatch(
+                        { verified: true, needsReview: false, reviewReason: null },
+                        { clearNeedsReview: true, label: "Verified" }
+                      )
+                    }
+                    className="bg-white border border-[#006EFF]/30 text-[#006EFF] rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-[#F2F7FF]"
+                  >
+                    Verify
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runBulkPatch(
+                        {
+                          direction: "debit",
+                          kind: "expense",
+                          includedInScheduleC: true,
+                          needsReview: false,
+                          reviewReason: null,
+                        },
+                        { clearNeedsReview: true, label: "Deduction (-)" }
+                      )
+                    }
+                    className="bg-white border border-amber-300 text-amber-800 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-amber-50"
+                  >
+                    Mark as Deduction (-)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runBulkPatch(
+                        { includedInScheduleC: true },
+                        { clearNeedsReview: true, label: "Included" }
+                      )
+                    }
+                    className="bg-white border border-emerald-300 text-emerald-700 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-emerald-50"
+                  >
+                    Include
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      runBulkPatch(
+                        { includedInScheduleC: false },
+                        { clearNeedsReview: true, label: "Excluded" }
+                      )
+                    }
+                    className="bg-white border border-slate-300 text-slate-600 rounded px-2.5 py-1 font-medium cursor-pointer hover:bg-slate-50"
+                  >
+                    Exclude
+                  </button>
+                  <select
+                    value={bulkCategory}
+                    onChange={(e) => setBulkCategory(e.target.value as ReceiptCategory | "")}
+                    className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
+                  >
+                    <option value="">Set Category…</option>
+                    {ALL_RECEIPT_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={bulkLine}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setBulkLine(val);
+                      if (val && !bulkCategory) {
+                        setBulkCategory(getScheduleCSectionInfo(Number(val)).defaultCategory);
+                      }
+                    }}
+                    className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
+                  >
+                    <option value="">Set Schedule C Line…</option>
+                    {SCHEDULE_C_SECTIONS.map((s) => (
+                      <option key={s.line} value={String(s.line)}>
+                        {s.line}. {s.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={bulkIncluded}
+                    onChange={(e) => setBulkIncluded(e.target.value as "" | "include" | "exclude")}
+                    className="bg-white border border-slate-300 rounded px-2 py-1 text-[12px] text-slate-900 outline-none"
+                  >
+                    <option value="">Deduction status…</option>
+                    <option value="include">Include as Deduction</option>
+                    <option value="exclude">Exclude (Personal/Transfer)</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleApplyBulkUpdate}
+                    disabled={!bulkCategory && !bulkLine && !bulkIncluded}
+                    className="bg-[#006EFF] disabled:opacity-50 text-white rounded px-2.5 py-1 font-medium cursor-pointer"
+                  >
+                    {bulkApplyToMerchant && selectedMerchantMatchInfo.extraMatchCount > 0
+                      ? `Apply to All (${selectedMerchantMatchInfo.matchCount})`
+                      : "Apply"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-slate-600 hover:text-slate-900 ml-auto cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                {selectedMerchantMatchInfo.merchantLabels.length > 0 && (
+                  <label className="inline-flex items-center gap-2 text-[12px] text-slate-800 cursor-pointer w-fit">
+                    <input
+                      type="checkbox"
+                      checked={bulkApplyToMerchant}
+                      onChange={(e) => setBulkApplyToMerchant(e.target.checked)}
+                      className="rounded border-[#006EFF]/50 text-[#006EFF] cursor-pointer"
+                    />
+                    <span>
+                      Auto-apply to all{" "}
+                      <strong>{selectedMerchantMatchInfo.matchCount}</strong> charge
+                      {selectedMerchantMatchInfo.matchCount === 1 ? "" : "s"} from{" "}
+                      {selectedMerchantMatchInfo.merchantLabels.length === 1 ? (
+                        <strong>&ldquo;{selectedMerchantMatchInfo.merchantLabels[0]}&rdquo;</strong>
+                      ) : (
+                        <strong>
+                          {selectedMerchantMatchInfo.merchantLabels.length} selected merchants
+                        </strong>
+                      )}{" "}
+                      &amp; remember for future statements
+                    </span>
+                  </label>
+                )}
               </div>
             )}
 

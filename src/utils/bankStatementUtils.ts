@@ -11,6 +11,7 @@ import {
   extractBankReferenceDetails,
   getScheduleCSectionInfo,
   inferBankTxDirection,
+  normalizeVendorKey,
   SCHEDULE_C_SECTIONS,
   type VendorCategoryRuleMap,
 } from "./categorizer";
@@ -58,6 +59,121 @@ export function isBankTxDeductibleExpense(tx: BankTransaction): boolean {
     tx.kind !== "deposit" &&
     tx.kind !== "refund"
   );
+}
+
+/**
+ * Generic check labels like "Check #2159" or "Check Cleared (Unnumbered)" should NOT
+ * be grouped as the same merchant — recurring checks should use Check Amount Rules instead.
+ */
+export function isGenericCheckMerchantLabel(merchant: string | null | undefined): boolean {
+  const m = (merchant || "").trim();
+  if (!m) return true;
+  return /^check\s*(cleared|#\s*\d+|unnumbered|\(unnumbered\))/i.test(m);
+}
+
+export function matchesBankMerchant(
+  tx: BankTransaction,
+  targetMerchant: string,
+  customMatchText?: string
+): boolean {
+  const trimmedCustom = (customMatchText || "").trim();
+  if (trimmedCustom.length >= 3) {
+    const q = trimmedCustom.toLowerCase();
+    const targetNorm = normalizeVendorKey(trimmedCustom);
+    if (tx.merchant.toLowerCase().includes(q)) return true;
+    if (tx.rawDescription.toLowerCase().includes(q)) return true;
+    if (targetNorm.length >= 3 && normalizeVendorKey(tx.merchant) === targetNorm) return true;
+    return false;
+  }
+
+  if (isGenericCheckMerchantLabel(targetMerchant) || isGenericCheckMerchantLabel(tx.merchant)) {
+    return false;
+  }
+  const key = normalizeVendorKey(targetMerchant);
+  if (!key || key.length < 2) return false;
+  return normalizeVendorKey(tx.merchant) === key;
+}
+
+export function findMatchingBankTransactionsByMerchant(
+  transactions: BankTransaction[],
+  targetMerchant: string,
+  customMatchText?: string
+): BankTransaction[] {
+  return transactions.filter((tx) => {
+    if (tx.kind === "deposit" || tx.kind === "refund") return false;
+    return matchesBankMerchant(tx, targetMerchant, customMatchText);
+  });
+}
+
+export interface NeedsReviewMerchantGroup {
+  vendorKey: string;
+  merchant: string;
+  count: number;
+  totalAllCount: number;
+  totalAmount: number;
+  sampleRaw: string;
+  defaultCategory: ReceiptCategory;
+  defaultScheduleCLine: number;
+  defaultIncluded: boolean;
+  txIds: string[];
+}
+
+export function groupNeedsReviewByMerchant(
+  needsReviewTxs: BankTransaction[],
+  allTxs: BankTransaction[]
+): { groups: NeedsReviewMerchantGroup[]; genericCheckCount: number } {
+  const allCountByKey = new Map<string, number>();
+  for (const tx of allTxs) {
+    if (tx.kind === "deposit" || tx.kind === "refund") continue;
+    if (isGenericCheckMerchantLabel(tx.merchant)) continue;
+    const key = normalizeVendorKey(tx.merchant);
+    if (!key || key.length < 2) continue;
+    allCountByKey.set(key, (allCountByKey.get(key) || 0) + 1);
+  }
+
+  const map = new Map<string, NeedsReviewMerchantGroup>();
+  let genericCheckCount = 0;
+
+  for (const tx of needsReviewTxs) {
+    if (tx.kind === "deposit" || tx.kind === "refund") continue;
+    if (isGenericCheckMerchantLabel(tx.merchant) || (tx.kind === "check" && !tx.merchant.replace(/^check.*$/i, "").trim())) {
+      genericCheckCount += 1;
+      continue;
+    }
+    const key = normalizeVendorKey(tx.merchant);
+    if (!key || key.length < 2) {
+      genericCheckCount += 1;
+      continue;
+    }
+    const existing = map.get(key);
+    if (existing) {
+      existing.count += 1;
+      existing.totalAmount = Math.round((existing.totalAmount + tx.amount) * 100) / 100;
+      existing.txIds.push(tx.id);
+    } else {
+      map.set(key, {
+        vendorKey: key,
+        merchant: tx.merchant,
+        count: 1,
+        totalAllCount: allCountByKey.get(key) || 1,
+        totalAmount: Math.round(tx.amount * 100) / 100,
+        sampleRaw: tx.rawDescription,
+        defaultCategory: tx.category,
+        defaultScheduleCLine: tx.scheduleCLine,
+        defaultIncluded: tx.includedInScheduleC,
+        txIds: [tx.id],
+      });
+    }
+  }
+
+  const groups = Array.from(map.values()).sort(
+    (a, b) =>
+      b.totalAllCount - a.totalAllCount ||
+      b.count - a.count ||
+      b.totalAmount - a.totalAmount
+  );
+
+  return { groups, genericCheckCount };
 }
 
 export function isLikelyMisreadDebit(tx: BankTransaction): boolean {

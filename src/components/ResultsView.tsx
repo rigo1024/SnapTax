@@ -155,12 +155,22 @@ interface ResultsViewProps {
   onUpdateBankTransaction?: (
     txId: string,
     patch: Partial<BankTransaction>,
-    options?: { learnVendorRule?: boolean }
+    options?: {
+      learnVendorRule?: boolean;
+      applyToMatchingMerchants?: boolean;
+      merchantMatchText?: string;
+      clearNeedsReview?: boolean;
+    }
   ) => void;
   onBulkUpdateBankTransactions?: (
     txIds: string[],
     patch: Partial<BankTransaction>,
-    options?: { learnVendorRule?: boolean }
+    options?: {
+      learnVendorRule?: boolean;
+      applyToMatchingMerchants?: boolean;
+      merchantMatchText?: string;
+      clearNeedsReview?: boolean;
+    }
   ) => void;
   onDeleteBankStatement?: (statementId: string) => void;
   onDeleteBankStatements?: (statementIds: string[]) => void;

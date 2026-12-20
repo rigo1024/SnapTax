@@ -19,7 +19,9 @@ import type {
 } from "./types";
 import {
   applyCheckAmountRules,
+  isGenericCheckMerchantLabel,
   matchBankTransactionsToReceipts,
+  matchesBankMerchant,
   repairMiscategorizedBankTransactions,
 } from "./utils/bankStatementUtils";
 import {
@@ -3871,30 +3873,46 @@ export default function App() {
     (
       txId: string,
       patch: Partial<BankTransaction>,
-      options?: { learnVendorRule?: boolean }
+      options?: {
+        learnVendorRule?: boolean;
+        applyToMatchingMerchants?: boolean;
+        merchantMatchText?: string;
+        clearNeedsReview?: boolean;
+      }
     ) => {
       const now = Date.now();
       const target = bankTransactionsRef.current.find((t) => t.id === txId);
       if (!target) return;
 
+      const effectivePatch: Partial<BankTransaction> = options?.clearNeedsReview
+        ? { ...patch, needsReview: false, reviewReason: null }
+        : patch;
+
       const updatedTarget: BankTransaction = {
         ...target,
-        ...patch,
+        ...effectivePatch,
         updatedAt: Math.max((target.updatedAt ?? 0) + 1, now),
       };
 
+      const applyWide = Boolean(options?.applyToMatchingMerchants);
+      const customMatch = options?.merchantMatchText?.trim() || "";
+      const isGenericCheck = isGenericCheckMerchantLabel(target.merchant);
+
       const shouldLearn =
-        options?.learnVendorRule &&
-        target.kind === "expense" &&
-        (patch.category !== undefined || patch.scheduleCLine !== undefined);
+        Boolean(options?.learnVendorRule || applyWide) &&
+        target.kind !== "deposit" &&
+        target.kind !== "refund" &&
+        (!isGenericCheck || customMatch.length >= 3) &&
+        (effectivePatch.category !== undefined || effectivePatch.scheduleCLine !== undefined);
 
       let vendorKey = "";
+      const learnedLabel = customMatch.length >= 3 ? customMatch : target.merchant;
       if (shouldLearn) {
-        vendorKey = normalizeVendorKey(target.merchant);
+        vendorKey = normalizeVendorKey(learnedLabel);
         if (vendorKey) {
           const saved = upsertVendorCategoryRule(
             vendorRulesRef.current,
-            target.merchant,
+            learnedLabel,
             updatedTarget.category,
             updatedTarget.scheduleCLine
           );
@@ -3906,14 +3924,28 @@ export default function App() {
         }
       }
 
+      const changedIds = new Set<string>([txId]);
       const nextTxs = bankTransactionsRef.current.map((t) => {
         if (t.id === txId) return updatedTarget;
+        if (t.kind === "deposit" || t.kind === "refund") return t;
+
+        if (applyWide && matchesBankMerchant(t, target.merchant, customMatch)) {
+          changedIds.add(t.id);
+          return {
+            ...t,
+            ...effectivePatch,
+            updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
+          };
+        }
+
         if (
           shouldLearn &&
           vendorKey &&
+          !isGenericCheck &&
           t.kind === "expense" &&
           normalizeVendorKey(t.merchant) === vendorKey
         ) {
+          changedIds.add(t.id);
           return {
             ...t,
             category: updatedTarget.category,
@@ -3926,11 +3958,17 @@ export default function App() {
 
       bankTransactionsRef.current = nextTxs;
       setBankTransactions(nextTxs);
+      if (applyWide || (shouldLearn && changedIds.size > 1)) {
+        setBankParseStatusText(
+          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"} matching "${learnedLabel}"${shouldLearn ? " and saved auto-rule for future statements." : "."}`
+        );
+        setBankParseError(null);
+      }
       schedulePersistenceSync(250);
       const uid = firebaseUidRef.current;
       if (uid) {
         void syncBankDataToFirestore(uid, {
-          bankTransactions: nextTxs.filter((t) => t.id === txId || (shouldLearn && vendorKey && normalizeVendorKey(t.merchant) === vendorKey)),
+          bankTransactions: nextTxs.filter((t) => changedIds.has(t.id)),
         }).catch(() => {});
       }
     },
@@ -3938,25 +3976,109 @@ export default function App() {
   );
 
   const handleBulkUpdateBankTransactions = useCallback(
-    (txIds: string[], patch: Partial<BankTransaction>) => {
+    (
+      txIds: string[],
+      patch: Partial<BankTransaction>,
+      options?: {
+        learnVendorRule?: boolean;
+        applyToMatchingMerchants?: boolean;
+        merchantMatchText?: string;
+        clearNeedsReview?: boolean;
+      }
+    ) => {
       if (txIds.length === 0) return;
       const idSet = new Set(txIds);
       const now = Date.now();
+      const effectivePatch: Partial<BankTransaction> = options?.clearNeedsReview
+        ? { ...patch, needsReview: false, reviewReason: null }
+        : patch;
+
+      const selectedTxs = bankTransactionsRef.current.filter((t) => idSet.has(t.id));
+      const applyWide = Boolean(options?.applyToMatchingMerchants);
+      const customMatch = options?.merchantMatchText?.trim() || "";
+
+      // Collect non-generic merchant names from the selection for merchant-wide apply & rule learning
+      const targetMerchants = new Map<string, string>();
+      if (applyWide || options?.learnVendorRule) {
+        if (customMatch.length >= 3) {
+          const k = normalizeVendorKey(customMatch);
+          if (k) targetMerchants.set(k, customMatch);
+        } else {
+          for (const t of selectedTxs) {
+            if (t.kind === "deposit" || t.kind === "refund") continue;
+            if (isGenericCheckMerchantLabel(t.merchant)) continue;
+            const k = normalizeVendorKey(t.merchant);
+            if (k && k.length >= 2 && !targetMerchants.has(k)) {
+              targetMerchants.set(k, t.merchant);
+            }
+          }
+        }
+      }
+
+      const shouldLearn =
+        Boolean(options?.learnVendorRule || applyWide) &&
+        targetMerchants.size > 0 &&
+        (effectivePatch.category !== undefined || effectivePatch.scheduleCLine !== undefined);
+
+      if (shouldLearn) {
+        let nextRules = vendorRulesRef.current;
+        for (const [, label] of targetMerchants) {
+          const sampleTx = selectedTxs.find(
+            (t) =>
+              customMatch.length >= 3 ||
+              normalizeVendorKey(t.merchant) === normalizeVendorKey(label)
+          );
+          const nextCat = effectivePatch.category ?? sampleTx?.category ?? "Other";
+          const nextLine = effectivePatch.scheduleCLine ?? sampleTx?.scheduleCLine;
+          const saved = upsertVendorCategoryRule(nextRules, label, nextCat, nextLine);
+          if (saved) nextRules = saved.rules;
+        }
+        vendorRulesRef.current = nextRules;
+        setVendorRules(nextRules);
+        persistVendorCategoryRules(nextRules);
+      }
+
+      const changedIds = new Set<string>();
+      const merchantNames = Array.from(targetMerchants.values());
       const nextTxs = bankTransactionsRef.current.map((t) => {
-        if (!idSet.has(t.id)) return t;
+        const directlySelected = idSet.has(t.id);
+        const matchesWide =
+          !directlySelected &&
+          applyWide &&
+          t.kind !== "deposit" &&
+          t.kind !== "refund" &&
+          (customMatch.length >= 3
+            ? matchesBankMerchant(t, customMatch, customMatch)
+            : merchantNames.some((m) => matchesBankMerchant(t, m)));
+
+        if (!directlySelected && !matchesWide) return t;
+        changedIds.add(t.id);
         return {
           ...t,
-          ...patch,
+          ...effectivePatch,
           updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
         };
       });
+
       bankTransactionsRef.current = nextTxs;
       setBankTransactions(nextTxs);
+      if (applyWide || (shouldLearn && changedIds.size > 0)) {
+        const labelSummary =
+          merchantNames.length === 1
+            ? ` matching "${merchantNames[0]}"`
+            : merchantNames.length > 1
+              ? ` across ${merchantNames.length} merchants`
+              : "";
+        setBankParseStatusText(
+          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"}${labelSummary}${shouldLearn ? " and saved auto-rule(s) for future statements." : "."}`
+        );
+        setBankParseError(null);
+      }
       schedulePersistenceSync(250);
       const uid = firebaseUidRef.current;
-      if (uid) {
+      if (uid && changedIds.size > 0) {
         void syncBankDataToFirestore(uid, {
-          bankTransactions: nextTxs.filter((t) => idSet.has(t.id)),
+          bankTransactions: nextTxs.filter((t) => changedIds.has(t.id)),
         }).catch(() => {});
       }
     },
