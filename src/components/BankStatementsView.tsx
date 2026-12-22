@@ -22,6 +22,7 @@ import {
   formatUsd,
   getRecurringCheckAmounts,
   groupNeedsReviewByMerchant,
+  isCheckBankTx,
   isGenericCheckMerchantLabel,
   isLikelyMisreadDebit,
   matchesBankMerchant,
@@ -171,6 +172,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   const [bulkIncluded, setBulkIncluded] = useState<"" | "include" | "exclude">("");
   const [bulkApplyToMerchant, setBulkApplyToMerchant] = useState<boolean>(true);
   const [merchantActionNotice, setMerchantActionNotice] = useState<string | null>(null);
+  const [bulkBarError, setBulkBarError] = useState<string | null>(null);
   const [showReviewByMerchant, setShowReviewByMerchant] = useState<boolean>(false);
   const [merchantDrafts, setMerchantDrafts] = useState<
     Record<string, { category: ReceiptCategory; scheduleCLine: number; included: boolean }>
@@ -375,7 +377,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     setDetailNoteDraft(tx.note || "");
     setDetailRefDraft(tx.referenceNumber ?? fallbackRefs?.referenceNumber ?? "");
     setDetailTxnDraft(tx.transactionNumber ?? fallbackRefs?.transactionNumber ?? "");
-    setDetailMatchTextDraft(isGenericCheckMerchantLabel(tx.merchant) ? "" : tx.merchant);
+    setDetailMatchTextDraft(isCheckBankTx(tx) ? "" : tx.merchant);
     setDetailApplyVerify(false);
   };
 
@@ -487,23 +489,45 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     yearStatements[0]?.businessName || statements[0]?.businessName || "";
 
   const toggleSelected = (id: string) => {
+    setBulkBarError(null);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
+
+      // When exactly 1 non-deposit/non-refund row is selected, pre-fill the bulk bar dropdowns
+      // so "Apply to All (N)" is immediately enabled and ready to use without silent clicks.
+      if (next.size === 1) {
+        const onlyId = Array.from(next)[0];
+        const onlyTx = transactions.find((t) => t.id === onlyId);
+        if (onlyTx && onlyTx.kind !== "deposit" && onlyTx.kind !== "refund") {
+          setBulkCategory(onlyTx.category);
+          setBulkLine(String(onlyTx.scheduleCLine));
+          setBulkIncluded(onlyTx.includedInScheduleC ? "include" : "exclude");
+        }
+      } else if (next.size === 0) {
+        setBulkCategory("");
+        setBulkLine("");
+        setBulkIncluded("");
+      }
       return next;
     });
   };
 
   const selectedMerchantMatchInfo = useMemo(() => {
     if (selectedIds.size === 0) {
-      return { merchantLabels: [] as string[], matchCount: 0, extraMatchCount: 0 };
+      return {
+        merchantLabels: [] as string[],
+        matchCount: 0,
+        extraMatchCount: 0,
+        reviewMatchCount: 0,
+      };
     }
     const labelByKey = new Map<string, string>();
     for (const tx of transactions) {
       if (!selectedIds.has(tx.id)) continue;
       if (tx.kind === "deposit" || tx.kind === "refund") continue;
-      if (isGenericCheckMerchantLabel(tx.merchant)) continue;
+      if (isCheckBankTx(tx)) continue;
       const key = normalizeVendorKey(tx.merchant);
       if (key && key.length >= 2 && !labelByKey.has(key)) {
         labelByKey.set(key, tx.merchant);
@@ -511,18 +535,24 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     }
     const merchantLabels = Array.from(labelByKey.values());
     if (merchantLabels.length === 0) {
-      return { merchantLabels, matchCount: 0, extraMatchCount: 0 };
+      const reviewMatchCount = transactions.filter(
+        (t) => selectedIds.has(t.id) && t.needsReview && !t.verified
+      ).length;
+      return { merchantLabels, matchCount: 0, extraMatchCount: 0, reviewMatchCount };
     }
     let matchCount = 0;
     let extraMatchCount = 0;
+    let reviewMatchCount = 0;
     for (const tx of transactions) {
       if (tx.kind === "deposit" || tx.kind === "refund") continue;
+      if (isCheckBankTx(tx)) continue;
       if (merchantLabels.some((m) => matchesBankMerchant(tx, m))) {
         matchCount += 1;
         if (!selectedIds.has(tx.id)) extraMatchCount += 1;
+        if (tx.needsReview && !tx.verified) reviewMatchCount += 1;
       }
     }
-    return { merchantLabels, matchCount, extraMatchCount };
+    return { merchantLabels, matchCount, extraMatchCount, reviewMatchCount };
   }, [selectedIds, transactions]);
 
   const needsReviewMerchantData = useMemo(() => {
@@ -531,13 +561,26 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   }, [yearTransactions, transactions]);
 
   const toggleSelectAllFiltered = () => {
+    setBulkBarError(null);
     if (
       filteredTransactions.length > 0 &&
       filteredTransactions.every((t) => selectedIds.has(t.id))
     ) {
       setSelectedIds(new Set());
+      setBulkCategory("");
+      setBulkLine("");
+      setBulkIncluded("");
     } else {
-      setSelectedIds(new Set(filteredTransactions.map((t) => t.id)));
+      const nextIds = new Set(filteredTransactions.map((t) => t.id));
+      setSelectedIds(nextIds);
+      if (nextIds.size === 1) {
+        const onlyTx = filteredTransactions[0];
+        if (onlyTx && onlyTx.kind !== "deposit" && onlyTx.kind !== "refund") {
+          setBulkCategory(onlyTx.category);
+          setBulkLine(String(onlyTx.scheduleCLine));
+          setBulkIncluded(onlyTx.includedInScheduleC ? "include" : "exclude");
+        }
+      }
     }
   };
 
@@ -547,6 +590,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
   ) => {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
+    setBulkBarError(null);
     const applyWide =
       bulkApplyToMerchant && selectedMerchantMatchInfo.merchantLabels.length > 0;
     const finalPatch: Partial<BankTransaction> = opts?.clearNeedsReview
@@ -562,20 +606,30 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     const affectedCount = applyWide
       ? Math.max(selectedIds.size, selectedMerchantMatchInfo.matchCount)
       : selectedIds.size;
+    const clearedReviewCount = opts?.clearNeedsReview
+      ? applyWide
+        ? selectedMerchantMatchInfo.reviewMatchCount
+        : transactions.filter((t) => selectedIds.has(t.id) && t.needsReview && !t.verified).length
+      : 0;
     const targetDesc =
       applyWide && selectedMerchantMatchInfo.merchantLabels.length === 1
         ? ` matching "${selectedMerchantMatchInfo.merchantLabels[0]}"`
         : applyWide && selectedMerchantMatchInfo.merchantLabels.length > 1
           ? ` across ${selectedMerchantMatchInfo.merchantLabels.length} merchants`
           : "";
+    const reviewSuffix =
+      clearedReviewCount > 0 ? ` · cleared ${clearedReviewCount} from Needs Review` : "";
     setMerchantActionNotice(
-      `Applied${opts?.label ? ` ${opts.label}` : ""} to ${affectedCount} charge${affectedCount === 1 ? "" : "s"}${targetDesc}${
+      `Applied${opts?.label ? ` ${opts.label}` : ""} to ${affectedCount} charge${affectedCount === 1 ? "" : "s"}${targetDesc}${reviewSuffix}${
         applyWide && (finalPatch.category !== undefined || finalPatch.scheduleCLine !== undefined)
           ? " and saved auto-rule for future statements."
           : "."
       }`
     );
     setSelectedIds(new Set());
+    setBulkCategory("");
+    setBulkLine("");
+    setBulkIncluded("");
   };
 
   const handleApplyBulkUpdate = () => {
@@ -593,21 +647,36 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
     } else if (bulkIncluded === "exclude") {
       patch.includedInScheduleC = false;
     }
-    if (Object.keys(patch).length === 0) return;
+
+    // If user clicked Apply while 1 row is selected and dropdowns were somehow empty,
+    // use that selected row's current classification instead of silently doing nothing.
+    if (Object.keys(patch).length === 0 && selectedIds.size === 1) {
+      const onlyId = Array.from(selectedIds)[0];
+      const onlyTx = transactions.find((t) => t.id === onlyId);
+      if (onlyTx && onlyTx.kind !== "deposit" && onlyTx.kind !== "refund") {
+        patch.category = onlyTx.category;
+        patch.scheduleCLine = onlyTx.scheduleCLine;
+        patch.includedInScheduleC = onlyTx.includedInScheduleC;
+      }
+    }
+
+    if (Object.keys(patch).length === 0) {
+      setBulkBarError(
+        "Pick a Category, Schedule C Line, or Deduction status above before clicking Apply (or click Verify / Include / Exclude)."
+      );
+      return;
+    }
 
     const parts: string[] = [];
     if (patch.category) parts.push(patch.category);
     if (patch.scheduleCLine) parts.push(`Line ${patch.scheduleCLine}`);
-    if (bulkIncluded === "include") parts.push("Deduction (Included)");
-    if (bulkIncluded === "exclude") parts.push("Excluded");
+    if (patch.includedInScheduleC === true) parts.push("Deduction (Included)");
+    if (patch.includedInScheduleC === false) parts.push("Excluded");
 
     runBulkPatch(patch, {
       clearNeedsReview: true,
       label: parts.join(" · "),
     });
-    setBulkCategory("");
-    setBulkLine("");
-    setBulkIncluded("");
   };
 
   const handleExportAuditCsv = (monthKeyOverride?: string) => {
@@ -1275,10 +1344,10 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
           </div>
         </div>
 
-        {/* Shortcut to auto-apply Category / Line / Deduction across ALL charges from this merchant */}
+        {/* Shortcut to auto-apply Category / Line / Deduction across ALL charges from this merchant (checks use Recurring Amount Rules below) */}
         {activeTx.kind !== "deposit" &&
           activeTx.kind !== "refund" &&
-          !isGenericCheckMerchantLabel(activeTx.merchant) && (() => {
+          !isCheckBankTx(activeTx) && (() => {
             const matchQuery = detailMatchTextDraft.trim();
             const matchingTxs = findMatchingBankTransactionsByMerchant(
               transactions,
@@ -2087,8 +2156,7 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   <button
                     type="button"
                     onClick={handleApplyBulkUpdate}
-                    disabled={!bulkCategory && !bulkLine && !bulkIncluded}
-                    className="bg-[#006EFF] disabled:opacity-50 text-white rounded px-2.5 py-1 font-medium cursor-pointer"
+                    className="bg-[#006EFF] hover:bg-[#0057CC] text-white rounded px-3 py-1 font-medium cursor-pointer"
                   >
                     {bulkApplyToMerchant && selectedMerchantMatchInfo.extraMatchCount > 0
                       ? `Apply to All (${selectedMerchantMatchInfo.matchCount})`
@@ -2096,12 +2164,24 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedIds(new Set())}
+                    onClick={() => {
+                      setSelectedIds(new Set());
+                      setBulkCategory("");
+                      setBulkLine("");
+                      setBulkIncluded("");
+                      setBulkBarError(null);
+                    }}
                     className="text-slate-600 hover:text-slate-900 ml-auto cursor-pointer"
                   >
                     Clear
                   </button>
                 </div>
+
+                {bulkBarError && (
+                  <div className="text-[12px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1">
+                    {bulkBarError}
+                  </div>
+                )}
 
                 {selectedMerchantMatchInfo.merchantLabels.length > 0 && (
                   <label className="inline-flex items-center gap-2 text-[12px] text-slate-800 cursor-pointer w-fit">
@@ -2123,6 +2203,12 @@ export const BankStatementsView: React.FC<BankStatementsViewProps> = ({
                         </strong>
                       )}{" "}
                       &amp; remember for future statements
+                      {selectedMerchantMatchInfo.reviewMatchCount > 0 && (
+                        <span className="text-amber-700 font-medium">
+                          {" "}
+                          (clears {selectedMerchantMatchInfo.reviewMatchCount} from Needs Review)
+                        </span>
+                      )}
                     </span>
                   </label>
                 )}

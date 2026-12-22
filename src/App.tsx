@@ -19,6 +19,7 @@ import type {
 } from "./types";
 import {
   applyCheckAmountRules,
+  isCheckBankTx,
   isGenericCheckMerchantLabel,
   matchBankTransactionsToReceipts,
   matchesBankMerchant,
@@ -3896,13 +3897,13 @@ export default function App() {
 
       const applyWide = Boolean(options?.applyToMatchingMerchants);
       const customMatch = options?.merchantMatchText?.trim() || "";
-      const isGenericCheck = isGenericCheckMerchantLabel(target.merchant);
+      const isGenericCheck = isCheckBankTx(target);
 
       const shouldLearn =
         Boolean(options?.learnVendorRule || applyWide) &&
         target.kind !== "deposit" &&
         target.kind !== "refund" &&
-        (!isGenericCheck || customMatch.length >= 3) &&
+        (!isGenericCheck || (customMatch.length >= 3 && !isGenericCheckMerchantLabel(customMatch))) &&
         (effectivePatch.category !== undefined || effectivePatch.scheduleCLine !== undefined);
 
       let vendorKey = "";
@@ -3925,17 +3926,25 @@ export default function App() {
       }
 
       const changedIds = new Set<string>([txId]);
+      let clearedReviewCount =
+        target.needsReview && !target.verified && (!updatedTarget.needsReview || updatedTarget.verified)
+          ? 1
+          : 0;
       const nextTxs = bankTransactionsRef.current.map((t) => {
         if (t.id === txId) return updatedTarget;
         if (t.kind === "deposit" || t.kind === "refund") return t;
 
         if (applyWide && matchesBankMerchant(t, target.merchant, customMatch)) {
           changedIds.add(t.id);
-          return {
+          const nextRow = {
             ...t,
             ...effectivePatch,
             updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
           };
+          if (t.needsReview && !t.verified && (!nextRow.needsReview || nextRow.verified)) {
+            clearedReviewCount += 1;
+          }
+          return nextRow;
         }
 
         if (
@@ -3959,8 +3968,10 @@ export default function App() {
       bankTransactionsRef.current = nextTxs;
       setBankTransactions(nextTxs);
       if (applyWide || (shouldLearn && changedIds.size > 1)) {
+        const reviewNote =
+          clearedReviewCount > 0 ? ` · cleared ${clearedReviewCount} from Needs Review` : "";
         setBankParseStatusText(
-          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"} matching "${learnedLabel}"${shouldLearn ? " and saved auto-rule for future statements." : "."}`
+          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"} matching "${learnedLabel}"${reviewNote}${shouldLearn ? " and saved auto-rule for future statements." : "."}`
         );
         setBankParseError(null);
       }
@@ -4000,13 +4011,13 @@ export default function App() {
       // Collect non-generic merchant names from the selection for merchant-wide apply & rule learning
       const targetMerchants = new Map<string, string>();
       if (applyWide || options?.learnVendorRule) {
-        if (customMatch.length >= 3) {
+        if (customMatch.length >= 3 && !isGenericCheckMerchantLabel(customMatch)) {
           const k = normalizeVendorKey(customMatch);
           if (k) targetMerchants.set(k, customMatch);
         } else {
           for (const t of selectedTxs) {
             if (t.kind === "deposit" || t.kind === "refund") continue;
-            if (isGenericCheckMerchantLabel(t.merchant)) continue;
+            if (isCheckBankTx(t)) continue;
             const k = normalizeVendorKey(t.merchant);
             if (k && k.length >= 2 && !targetMerchants.has(k)) {
               targetMerchants.set(k, t.merchant);
@@ -4039,6 +4050,7 @@ export default function App() {
       }
 
       const changedIds = new Set<string>();
+      let clearedReviewCount = 0;
       const merchantNames = Array.from(targetMerchants.values());
       const nextTxs = bankTransactionsRef.current.map((t) => {
         const directlySelected = idSet.has(t.id);
@@ -4047,17 +4059,22 @@ export default function App() {
           applyWide &&
           t.kind !== "deposit" &&
           t.kind !== "refund" &&
+          !isCheckBankTx(t) &&
           (customMatch.length >= 3
             ? matchesBankMerchant(t, customMatch, customMatch)
             : merchantNames.some((m) => matchesBankMerchant(t, m)));
 
         if (!directlySelected && !matchesWide) return t;
         changedIds.add(t.id);
-        return {
+        const nextRow = {
           ...t,
           ...effectivePatch,
           updatedAt: Math.max((t.updatedAt ?? 0) + 1, now),
         };
+        if (t.needsReview && !t.verified && (!nextRow.needsReview || nextRow.verified)) {
+          clearedReviewCount += 1;
+        }
+        return nextRow;
       });
 
       bankTransactionsRef.current = nextTxs;
@@ -4069,8 +4086,10 @@ export default function App() {
             : merchantNames.length > 1
               ? ` across ${merchantNames.length} merchants`
               : "";
+        const reviewNote =
+          clearedReviewCount > 0 ? ` · cleared ${clearedReviewCount} from Needs Review` : "";
         setBankParseStatusText(
-          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"}${labelSummary}${shouldLearn ? " and saved auto-rule(s) for future statements." : "."}`
+          `Updated ${changedIds.size} charge${changedIds.size === 1 ? "" : "s"}${labelSummary}${reviewNote}${shouldLearn ? " and saved auto-rule(s) for future statements." : "."}`
         );
         setBankParseError(null);
       }

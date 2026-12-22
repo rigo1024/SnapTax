@@ -62,13 +62,21 @@ export function isBankTxDeductibleExpense(tx: BankTransaction): boolean {
 }
 
 /**
- * Generic check labels like "Check #2159" or "Check Cleared (Unnumbered)" should NOT
- * be grouped as the same merchant — recurring checks should use Check Amount Rules instead.
+ * Generic check labels like "Check #2159", "Check Cleared (Unnumbered)", or rule-tagged
+ * checks like "Office Rent (Check #2163)" should NOT be grouped as the same merchant —
+ * recurring checks should be managed by exact dollar amount in Check Amount Rules.
  */
 export function isGenericCheckMerchantLabel(merchant: string | null | undefined): boolean {
   const m = (merchant || "").trim();
   if (!m) return true;
-  return /^check\s*(cleared|#\s*\d+|unnumbered|\(unnumbered\))/i.test(m);
+  if (/^check(?:\s*(?:cleared|#\s*\d+|unnumbered|\(unnumbered\)))?$/i.test(m)) return true;
+  if (/^check\s*(?:cleared|#\s*\d+|unnumbered|\(unnumbered\))/i.test(m)) return true;
+  if (/\(\s*check\s*#\s*\d+\s*\)\s*$/i.test(m)) return true;
+  return false;
+}
+
+export function isCheckBankTx(tx: Pick<BankTransaction, "kind" | "checkNumber" | "merchant">): boolean {
+  return tx.kind === "check" || Boolean(tx.checkNumber) || isGenericCheckMerchantLabel(tx.merchant);
 }
 
 export function matchesBankMerchant(
@@ -78,11 +86,21 @@ export function matchesBankMerchant(
 ): boolean {
   const trimmedCustom = (customMatchText || "").trim();
   if (trimmedCustom.length >= 3) {
+    // Prevent check-number labels like "Office Rent (Check #2163)" from matching all checks
+    if (isGenericCheckMerchantLabel(trimmedCustom)) {
+      return tx.merchant.trim().toLowerCase() === trimmedCustom.toLowerCase();
+    }
     const q = trimmedCustom.toLowerCase();
-    const targetNorm = normalizeVendorKey(trimmedCustom);
     if (tx.merchant.toLowerCase().includes(q)) return true;
     if (tx.rawDescription.toLowerCase().includes(q)) return true;
-    if (targetNorm.length >= 3 && normalizeVendorKey(tx.merchant) === targetNorm) return true;
+    const targetNorm = normalizeVendorKey(trimmedCustom);
+    if (
+      targetNorm.length >= 3 &&
+      !isGenericCheckMerchantLabel(tx.merchant) &&
+      normalizeVendorKey(tx.merchant) === targetNorm
+    ) {
+      return true;
+    }
     return false;
   }
 

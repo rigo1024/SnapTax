@@ -170,9 +170,20 @@ export function upsertVendorCategoryRule(
   category: ReceiptCategory,
   scheduleCLine?: number | null
 ): { rules: VendorCategoryRuleMap; vendorKey: string } | null {
-  const vendorKey = normalizeVendorKey(merchant);
+  const rawMerchant = (merchant || "").trim();
+  if (!rawMerchant) return null;
+  if (
+    /^check(?:\s*(?:cleared|#\s*\d+|unnumbered|\(unnumbered\)))?$/i.test(rawMerchant) ||
+    /\(\s*check\s*#\s*\d+\s*\)\s*$/i.test(rawMerchant)
+  ) {
+    return null;
+  }
+  const vendorKey = normalizeVendorKey(rawMerchant);
   if (!vendorKey || vendorKey.length < 2) return null;
-  const vendorName = (merchant || "").trim() || vendorKey;
+  if (vendorKey === "check" || vendorKey === "check cleared" || vendorKey === "check cleared unnumbered") {
+    return null;
+  }
+  const vendorName = rawMerchant || vendorKey;
   const resolvedLine = isValidScheduleCLine(scheduleCLine)
     ? scheduleCLine
     : inferScheduleCLine(vendorName, category);
@@ -207,6 +218,14 @@ export function findLearnedVendorRule(
   if (!customRules) return null;
   const mKey = normalizeVendorKey(merchant);
   if (!mKey || mKey.length < 2) return null;
+  if (
+    mKey === "check" ||
+    mKey === "check cleared" ||
+    mKey === "check cleared unnumbered" ||
+    mKey.endsWith(" check")
+  ) {
+    return null;
+  }
 
   const readEntry = (
     entry: ReceiptCategory | VendorCategoryRuleEntry | undefined
@@ -231,6 +250,14 @@ export function findLearnedVendorRule(
   let bestLen = 0;
   for (const [ruleKey, val] of Object.entries(customRules)) {
     if (!ruleKey || ruleKey.length < 4) continue;
+    if (
+      ruleKey === "check" ||
+      ruleKey === "check cleared" ||
+      ruleKey === "check cleared unnumbered" ||
+      ruleKey.endsWith(" check")
+    ) {
+      continue;
+    }
     const parsed = readEntry(val);
     if (!parsed) continue;
     const ruleRegex = new RegExp(`(?:^|\\s)${escapeRegExp(ruleKey)}(?:$|\\s)`);
@@ -1017,20 +1044,14 @@ export function classifyBankTransaction(params: {
     };
   }
 
-  // Checks cleared
+  // Checks cleared (never inherit generic merchant vendor rules; use Check Amount Rules instead)
   if (params.checkNumber || /^check\s+cleared/i.test(dl)) {
-    const learned = findLearnedVendorRule(merchant, params.customRules);
-    const cat = learned?.category ?? "Other";
-    const line =
-      learned && isValidScheduleCLine(learned.scheduleCLine)
-        ? learned.scheduleCLine
-        : 24;
     return {
       merchant: params.checkNumber ? `Check #${params.checkNumber}` : "Check Cleared (Unnumbered)",
       direction: "debit",
       kind: "check",
-      category: cat,
-      scheduleCLine: line,
+      category: "Other",
+      scheduleCLine: 24,
       includedInScheduleC: true,
       needsReview: true,
       reviewReason: params.checkNumber
